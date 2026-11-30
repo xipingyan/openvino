@@ -2173,6 +2173,25 @@ void primitive_inst::do_runtime_skip_broadcast() {
     set_can_be_optimized(true);
 }
 
+void primitive_inst::sync_assign_variable_layout() {
+    if (!get_node().is_type<assign>())
+        return;
+
+    OV_ITT_SCOPED_TASK(ov::intel_gpu::itt::domains::intel_gpu_plugin, openvino::itt::handle("sync_assign_variable_layout: " + id()));
+    const auto& output_layout = _impl_params->get_output_layout();
+    auto& variable = get_network().get_variable(get_node().as<assign>().get_primitive()->variable_id);
+    if (variable.get_layout() == output_layout)
+        return;
+
+    GPU_DEBUG_TRACE_DETAIL << id() << ": sync variable layout " << variable.get_layout().to_short_string() << " -> " << output_layout.to_short_string()
+                           << std::endl;
+    // set_layout() may reallocate the variable buffer, which earlier primitives of this inference (e.g. ReadValue and
+    // its users) may still access on the device. Finish that work first.
+    get_network().get_stream().finish();
+
+    variable.set_layout(output_layout);
+}
+
 void primitive_inst::do_runtime_in_place_concat() const {
     auto has_subgraph_dependency = [](std::vector<std::pair<const cldnn::primitive_inst*, int>> dependencies) {
         return std::any_of(dependencies.begin(), dependencies.end(), [](auto dependency) {
@@ -2568,6 +2587,7 @@ void primitive_inst::prepare_primitive() {
     if ((is_dynamic() || get_node().is_in_shape_of_subgraph()) && !has_inner_networks()) {
         do_runtime_in_place_concat();
         update_shape();
+        sync_assign_variable_layout();
 
         if (_impl_params->output_layouts[0].count() == 0) {
             GPU_DEBUG_TRACE_DETAIL << id() << " : Skipping because output data is empty " << std::endl;

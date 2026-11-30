@@ -34,7 +34,11 @@ add_executable(${TEST_TARGET}
     ${CMAKE_CURRENT_SOURCE_DIR}/test_discovery.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test_public_op.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test_lifecycle.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/test_ext_scale_add_gpu.cpp)
+    ${CMAKE_CURRENT_SOURCE_DIR}/test_ext_scale_add_gpu.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/flashvsr_test_utils.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/test_flashvsr_ops.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/test_flashvsr_ops_gpu.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/test_flashvsr_model_smoke.cpp)
 
 target_include_directories(${TEST_TARGET} PRIVATE
     ${OV_EXT_ROOT}/include
@@ -55,6 +59,8 @@ target_compile_definitions(${TEST_TARGET} PRIVATE
 target_sources(${TEST_TARGET} PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/test_provider_logic.cpp
     ${OV_EXT_ROOT}/src/ops/ve1/ext_scale_add.cpp
+    ${OV_EXT_ROOT}/src/ops/ve1/block_sparse_attention.cpp
+    ${OV_EXT_ROOT}/src/ops/ve1/draft_block_mask.cpp
     ${OV_EXT_ROOT}/src/gpu/providers/ext_scale_add_provider.cpp
     ${OV_EXT_ROOT}/src/gpu/passes/fuse_scale_add.cpp)
 add_dependencies(${TEST_TARGET} ${TARGET_NAME}_kernels)
