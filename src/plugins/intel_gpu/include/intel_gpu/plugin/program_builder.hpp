@@ -51,6 +51,10 @@ void __register ## _ ## op_name ## _ ## op_version() {                          
 
 namespace ov::intel_gpu {
 
+namespace ext {
+class IGpuKernelProvider;
+}  // namespace ext
+
 template<class T>
 struct is_smart_pointer : std::false_type {};
 template<class T>
@@ -188,6 +192,7 @@ private:
 };
 
 void CreateCustomOp(ProgramBuilder& p, const std::shared_ptr<ov::Node>& op, CustomLayerPtr customLayer);
+void CreateExternalOp(ProgramBuilder& p, const std::shared_ptr<ov::Node>& op, const std::shared_ptr<const ext::IGpuKernelProvider>& provider);
 void CreateUnaryEltwiseOp(ProgramBuilder& p, const std::shared_ptr<ov::Node>& op, cldnn::activation_func func, cldnn::activation_additional_params params);
 void CreateElementwiseOp(ProgramBuilder& p,
                          const std::shared_ptr<ov::Node>& op,

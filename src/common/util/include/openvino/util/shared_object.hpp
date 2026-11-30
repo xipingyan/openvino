@@ -29,4 +29,12 @@ std::shared_ptr<void> load_shared_object(const std::filesystem::path& path);
  * @throws Exception if the function is not found
  */
 void* get_symbol(const std::shared_ptr<void>& shared_object, const char* symbol_name);
+
+/**
+ * @brief Pins the shared object that contains the given address so that it is never unloaded
+ * for the rest of the process lifetime, even if all handles returned by load_shared_object are released.
+ * @param address_in_library Any address (e.g. a function pointer) that belongs to the shared object to pin
+ * @throws std::runtime_error if the shared object cannot be resolved or pinned
+ */
+void pin_shared_object(const void* address_in_library);
 }  // namespace ov::util

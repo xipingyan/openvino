@@ -1,0 +1,57 @@
+// Copyright (C) 2018-2026 Intel Corporation
+// SPDX-License-Identifier: Apache-2.0
+//
+
+#pragma once
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "intel_gpu/primitives/external_op.hpp"
+#include "openvino/runtime/extension/gpu_extension_api.hpp"
+#include "primitive_inst.h"
+
+namespace cldnn {
+
+template <>
+struct typed_program_node<external_op> : public typed_program_node_base<external_op> {
+    using parent = typed_program_node_base<external_op>;
+
+public:
+    using parent::parent;
+
+    std::vector<size_t> get_shape_infer_dependencies() const override {
+        const auto& idx = get_primitive()->host_read_inputs;
+        return std::vector<size_t>(idx.begin(), idx.end());
+    }
+};
+using external_op_node = typed_program_node<external_op>;
+
+template <>
+class typed_primitive_inst<external_op> : public typed_primitive_inst_base<external_op> {
+    using parent = typed_primitive_inst_base<external_op>;
+    using parent::parent;
+
+public:
+    template <typename ShapeType>
+    static std::vector<layout> calc_output_layouts(const external_op_node& node, const kernel_impl_params& impl_params);
+    static layout calc_output_layout(const external_op_node& node, const kernel_impl_params& impl_params) {
+        return calc_output_layouts<ov::PartialShape>(node, impl_params)[0];
+    }
+
+    static std::string to_string(const external_op_node& node);
+
+    typed_primitive_inst(network& network, const external_op_node& node);
+
+    /// @brief Finds the kernel provider of the primitive in the extension registry of the program config.
+    static std::shared_ptr<const ov::intel_gpu::ext::IGpuKernelProvider> get_provider(const kernel_impl_params& params);
+
+    /// @brief Device capabilities exposed to providers.
+    static ov::intel_gpu::ext::DeviceCaps get_device_caps(const kernel_impl_params& params);
+
+    /// @brief Compile time view; dynamic dimensions are reported as -1.
+    static ov::intel_gpu::ext::NodeView make_node_view(const kernel_impl_params& params);
+};
+
+using external_op_inst = typed_primitive_inst<external_op>;
+}  // namespace cldnn

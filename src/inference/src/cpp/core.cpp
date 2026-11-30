@@ -71,6 +71,8 @@ Core::Core(const std::filesystem::path& xml_config_file) : _impl(std::make_share
     }
     // Load plugins from the pre-compiled list
     OV_CORE_CALL_STATEMENT(_impl->register_compile_time_plugins();)
+    // Load runtime extensions installed next to OpenVINO (or in OV_RUNTIME_EXTENSIONS_DIR)
+    OV_CORE_CALL_STATEMENT(_impl->discover_runtime_extensions();)
 }
 
 std::map<std::string, Version> Core::get_versions(const std::string& device_name) const {
@@ -183,14 +185,19 @@ CompiledModel Core::compile_model(const std::shared_ptr<const ov::Model>& model,
 }
 
 void Core::add_extension(const std::filesystem::path& library_path) {
+    std::vector<ov::Extension::Ptr> extensions;
     try {
-        add_extension(ov::detail::load_extensions(library_path));
+        extensions = ov::detail::load_extensions(library_path);
+    } catch (const ov::Exception&) {
+        // Runtime extension handshake / validation errors already carry a precise diagnostic.
+        throw;
     } catch (const std::runtime_error& e) {
         OPENVINO_THROW(
             std::string(
                 "Cannot add extension. Cannot find entry point to the extension library. This error happened: ") +
             e.what());
     }
+    add_extension(extensions);
 }
 
 void Core::add_extension(const std::string& library_path) {
