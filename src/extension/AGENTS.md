@@ -8,9 +8,9 @@ Scope: everything under `src/extension/`. Read [README.md](README.md) and
 | Rule | Content | Check |
 |---|---|---|
 | R1 | OpenVINO code and binaries never reference the extension. Outside `src/extension/` only `cmake/features.cmake` (option) and `src/CMakeLists.txt` (gated `add_subdirectory(extension)`) may mention it. | `python3 src/extension/tools/check_purity.py --ov-tree` |
-| R2 | OFF build is identical to master. With ON, no OpenVINO binary has the extension in `NEEDED`; the extension exports exactly one symbol (`ov_create_runtime_extensions`). | `readelf -d`, `nm -D --defined-only` |
+| R2 | `ENABLE_OV_RUNTIME_EXTENSION` only controls building this directory; the infrastructure outside it (handshake, discovery, GPU `external_op`) is always built. With ON, no OpenVINO binary has the extension in `NEEDED`; the extension exports exactly one symbol (`ov_create_runtime_extensions`). | `readelf -d`, `nm -D --defined-only` |
 | R3 | The extension includes only public `openvino/**` headers and the `openvino::core::dev` / `openvino::runtime::dev` dev API (incl. `openvino/runtime/extension/*`). Never plugin internal headers. | `check_purity.py --ext-includes` |
-| R4 | GPU providers work only on `NodeView` / `RuntimeView`. Only `capture_attrs(const ov::Node&)` sees `ov::Node` (compile time only). | review + cache round-trip test |
+| R4 | GPU providers work only on `NodeView` / `RuntimeView`. Only `capture_attrs(const ov::Node&)` sees `ov::Node` (compile time only) and reads it through `visit_attributes` (`collect_attributes`), never `dynamic_cast`. | review + cache round-trip test |
 | R5 | Shared op helpers (attributes, shape inference) are header-only and depend on `openvino/core/**` only. | `check_purity.py --ext-includes` |
 | R6 | Every op registered in [ops.yaml](ops.yaml) has a header, sources, a public-op test and, if it has a GPU provider, provider logic and GPU tests. | `python3 src/extension/tools/check_op_completeness.py` |
 | R7 | Never change semantics of existing OpenVINO ops or core passes. Use a new `ve<N>` op, a plugin-side pass, or an upstream PR. | review |
@@ -34,6 +34,10 @@ plugin-side passes registered through `IGpuPassRegistry`.
 
 - Use only `openvino/runtime/extension/gpu_extension_api.hpp`.
 - `content_hash()` must come from the generated `<kernel>_hash` constants, never written by hand.
+- New sources / headers must be listed in `OV_EXT_SOURCES` / `OV_EXT_HEADERS`: they feed `kernels::sources_hash`,
+  the binder hash that invalidates cached GPU compiled models when passes or providers change.
+- Passes run on every model compiled by a core with the extension: match only what you fully recognize.
+- `internal_buffers()` depends on shapes / attributes only (no host values).
 - Global work size must be a multiple of the local work size.
 - Inputs listed in `mutated_inputs()` must be connected to `Parameter`s.
 

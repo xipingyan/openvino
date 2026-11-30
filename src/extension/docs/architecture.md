@@ -7,7 +7,7 @@ flowchart LR
         E --> KPE[KernelProviderExtension GPU]
         KPE --> B[IGpuExtensionBinder_v1]
         B --> P[IGpuKernelProvider]
-        B --> PS[plugin passes / pass configs]
+        B --> PS[plugin passes]
     end
     subgraph OV[OpenVINO]
         C[ov::Core] -- handshake + pin --> E
@@ -23,8 +23,14 @@ flowchart LR
 
 1. `ov::Core` discovers libraries (`OV_RUNTIME_EXTENSIONS_DIR` or
    `<libopenvino dir>/openvino_extensions`; disabled by
-   `OV_DISABLE_AUTO_RUNTIME_EXTENSIONS=1`). Directories that are world-writable
-   or owned by another user are skipped.
+   `OV_DISABLE_AUTO_RUNTIME_EXTENSIONS=1`). Paths writable by other users are
+   rejected; paths owned by another user (not root) produce a warning.
+   - `OV_RUNTIME_EXTENSIONS_DIR` (explicit): any failure throws from the
+     `ov::Core` constructor.
+   - Default directory: a library that cannot be used (e.g. a stale extension
+     built for another OpenVINO release) is skipped with a warning on stderr,
+     so that it does not prevent every `ov::Core` from being created.
+   - `core.add_extension(path)` always reports failures.
 2. `ov_create_runtime_extensions` returns a manifest
    (`openvino/core/extension_abi.h`). The loader validates struct size, C ABI
    version, toolchain flags, OpenVINO version window and payload, then pins the
@@ -38,22 +44,31 @@ flowchart LR
 ## GPU plugin
 
 - `Plugin::get_config_for_device()` attaches a frozen `GpuExtensionRegistry`
-  (providers by op type / id, passes, pass configs, content hash) to every
+  (providers by op type / id, passes, content hash) to every
   `ExecutionConfig` used for compile / import / query.
-- Transformations: pass configs are applied to the `Plugin:GPU` and
-  `GPU:PostLPT` managers; PRE passes run before the GPU pipeline, POST passes
-  just before `ResolveNameCollisions`.
+- Transformations: PRE passes run before the GPU pipeline, POST passes just
+  before `ResolveNameCollisions`. Passes run on every model compiled by a core
+  that loaded the extension, so they must only rewrite subgraphs they fully
+  recognize. Extensions cannot reconfigure built-in GPU passes.
 - Ops without a built-in factory whose type has a provider become
   `cldnn::external_op` (provider id, typed attribute blob, mutated / host-read
-  inputs). New shape inference is forced for such models.
+  inputs). The provider's `validate()` is checked when the program is built, so
+  `query_model` reports unsupported nodes. New shape inference is forced for
+  such models.
 - `ocl_v2::ExternalImpl` builds one stage per `StageSpec` (OpenCL C or CM,
   compiled as separate programs), calls `dispatch()` when shapes (or host-read
-  values) change, allocates `internal_buffers()` and follows
-  `execution_order()`.
+  values) change, allocates `internal_buffers()` (shape dependent only, host
+  values are not available there) and follows `execution_order()`.
 - Export stores `provider_id`, `content_hash` and the stage count; import fails
   (and Core recompiles) if the provider is missing or its hash changed.
+- Model cache compatibility: the registry content hash (binder hashes generated
+  from all extension sources, provider hashes, pass names) is part of the GPU
+  `compiled_model_runtime_properties` (`GPU_RUNTIME_EXTENSIONS`, `none` without
+  extensions). Adding, removing or changing an extension recompiles cached
+  models, even if they contain no extension operation.
 
 ## Lifetime
 
-The extension library is pinned after a successful handshake; compiled models
-may outlive the `ov::Core` that loaded it.
+The extension library is pinned after a successful handshake and is never
+unloaded: nodes, models and compiled models may outlive the `ov::Core` that
+loaded it. A new extension version requires a new process.

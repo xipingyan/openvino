@@ -4,7 +4,7 @@
 
 #include "intel_gpu/runtime/extension_registry.hpp"
 
-#include <functional>
+#include <cstdint>
 #include <sstream>
 
 #include "openvino/core/except.hpp"
@@ -13,6 +13,59 @@
 #include "openvino/runtime/extension/kernel_provider_extension.hpp"
 
 namespace ov::intel_gpu {
+
+ext::GpuArch to_ext_gpu_arch(cldnn::gpu_arch arch) {
+    switch (arch) {
+    case cldnn::gpu_arch::gen9:
+        return ext::GpuArch::GEN9;
+    case cldnn::gpu_arch::gen11:
+        return ext::GpuArch::GEN11;
+    case cldnn::gpu_arch::xe_lp:
+        return ext::GpuArch::XE_LP;
+    case cldnn::gpu_arch::xe_hp:
+        return ext::GpuArch::XE_HP;
+    case cldnn::gpu_arch::xe_hpg:
+        return ext::GpuArch::XE_HPG;
+    case cldnn::gpu_arch::xe_hpc:
+        return ext::GpuArch::XE_HPC;
+    case cldnn::gpu_arch::xe2:
+        return ext::GpuArch::XE2;
+    case cldnn::gpu_arch::xe3:
+        return ext::GpuArch::XE3;
+    case cldnn::gpu_arch::xe3p:
+        return ext::GpuArch::XE3P;
+    default:
+        return ext::GpuArch::UNKNOWN;
+    }
+}
+
+ext::DeviceCaps make_ext_device_caps(const cldnn::device_info& info, bool use_cm, bool cm_jit_supported) {
+    ext::DeviceCaps caps;
+    caps.arch = to_ext_gpu_arch(info.arch);
+    caps.supports_fp16 = info.supports_fp16;
+    caps.supports_bf16 = info.supports_bf16;
+    caps.supports_immad = info.supports_immad;
+    caps.use_cm = use_cm;
+    caps.cm_jit_supported = use_cm && cm_jit_supported;
+    caps.device_name = info.dev_name;
+    return caps;
+}
+
+namespace {
+
+// FNV-1a: deterministic across processes and builds (the value is stored in cached compiled models).
+std::string stable_hash(const std::string& s) {
+    uint64_t h = 14695981039346656037ull;
+    for (unsigned char c : s) {
+        h ^= c;
+        h *= 1099511628211ull;
+    }
+    std::ostringstream hex;
+    hex << std::hex << h;
+    return hex.str();
+}
+
+}  // namespace
 
 GpuExtensionRegistry::Ptr GpuExtensionRegistry::create(const std::vector<ov::Extension::Ptr>& gpu_extensions) {
     auto registry = std::make_shared<GpuExtensionRegistry>();
@@ -32,8 +85,13 @@ GpuExtensionRegistry::Ptr GpuExtensionRegistry::create(const std::vector<ov::Ext
                         " version ",
                         ext::kGpuExtensionBinderV1Version);
         const auto* binder = static_cast<const ext::IGpuExtensionBinder_v1*>(iface);
-        OPENVINO_ASSERT(binder->bind_kernels(*registry), "[GPU] Runtime extension failed to register kernel providers");
-        OPENVINO_ASSERT(binder->bind_passes(*registry), "[GPU] Runtime extension failed to register passes");
+        OPENVINO_ASSERT(binder->bind_kernels(*registry),
+                        "[GPU] Runtime extension failed to register kernel providers (duplicate operation type or provider id: "
+                        "is the same runtime extension loaded twice from different paths?)");
+        OPENVINO_ASSERT(binder->bind_passes(*registry),
+                        "[GPU] Runtime extension failed to register passes (duplicate pass name: is the same runtime "
+                        "extension loaded twice from different paths?)");
+        registry->m_binder_hashes.push_back(binder->content_hash());
         registry->m_owners.push_back(ext);
     }
     if (registry->m_owners.empty()) {
@@ -69,33 +127,18 @@ bool GpuExtensionRegistry::register_pass(const std::string& name, ext::GpuPassSt
     return true;
 }
 
-bool GpuExtensionRegistry::register_pass_config(const std::string& name, ext::GpuPassConfigFn fn) {
-    if (m_frozen || name.empty() || !fn) {
-        return false;
-    }
-    for (const auto& p : m_pass_configs) {
-        if (p.first == name) {
-            return false;
-        }
-    }
-    m_pass_configs.emplace_back(name, std::move(fn));
-    return true;
-}
-
 void GpuExtensionRegistry::freeze() {
     std::ostringstream ss;
+    for (const auto& h : m_binder_hashes) {
+        ss << "binder:" << h << ";";
+    }
     for (const auto& [id, provider] : m_by_id) {
         ss << "provider:" << id << ":" << provider->content_hash() << ";";
     }
     for (const auto& p : m_passes) {
         ss << "pass:" << std::get<0>(p) << ":" << static_cast<uint32_t>(std::get<1>(p)) << ";";
     }
-    for (const auto& p : m_pass_configs) {
-        ss << "pass_config:" << p.first << ";";
-    }
-    std::ostringstream hex;
-    hex << std::hex << std::hash<std::string>{}(ss.str());
-    m_content_hash = hex.str();
+    m_content_hash = stable_hash(ss.str());
     m_frozen = true;
 }
 
@@ -127,12 +170,6 @@ bool GpuExtensionRegistry::register_passes(ext::GpuPassStage stage, ov::pass::Ma
         }
     }
     return any;
-}
-
-void GpuExtensionRegistry::apply_pass_configs(ov::pass::PassConfig& config, const ext::GpuPassContext& ctx) const {
-    for (const auto& [name, fn] : m_pass_configs) {
-        fn(config, ctx);
-    }
 }
 
 }  // namespace ov::intel_gpu

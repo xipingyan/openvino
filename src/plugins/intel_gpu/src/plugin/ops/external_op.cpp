@@ -6,8 +6,13 @@
 
 #include "intel_gpu/plugin/common_utils.hpp"
 #include "intel_gpu/plugin/program_builder.hpp"
+#include "intel_gpu/runtime/extension_registry.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/runtime/extension/gpu_extension_api.hpp"
+
+namespace cldnn {
+extern bool check_cm_jit_support(cldnn::engine& e, const cldnn::ExecutionConfig& config);
+}  // namespace cldnn
 
 namespace ov::intel_gpu {
 
@@ -39,6 +44,15 @@ void CreateExternalOp(ProgramBuilder& p, const std::shared_ptr<ov::Node>& op, co
     for (size_t i = 0; i < op->get_output_size(); i++) {
         view.outputs.push_back(to_tensor_desc(op->get_output_element_type(i), op->get_output_partial_shape(i)));
     }
+    const bool use_cm = p.get_config().get_use_cm();
+    view.device = make_ext_device_caps(p.get_engine().get_device_info(), use_cm, use_cm && cldnn::check_cm_jit_support(p.get_engine(), p.get_config()));
+    // Rejected here (not only at implementation selection) so that query_model reports the node as unsupported.
+    OPENVINO_ASSERT(provider->validate(view),
+                    "[GPU] ",
+                    op->get_friendly_name(),
+                    ": runtime extension kernel provider ",
+                    view.provider_id,
+                    " does not support this node on the current device");
 
     auto mutated_inputs = provider->mutated_inputs(view);
     auto host_read_inputs = provider->host_read_inputs(view);

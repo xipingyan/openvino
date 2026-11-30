@@ -17,8 +17,9 @@
    - `provider_id()` = `"<Type>@ve<N>"`;
    - `content_hash()` = generated `kernels::<kernel>_hash` (combine several if
      needed);
-   - `capture_attrs()` returns only supported attribute types (bool, i32, i64,
-     u32, u64, f32, f64, string, element type, vectors of i32/i64/u64/f32);
+   - `capture_attrs()` returns `collect_attributes(node)`
+     (`src/gpu/providers/attribute_collector.hpp`, through `visit_attributes`;
+     float attributes become `double`);
    - keep geometry / dispatch math in pure functions testable without GPU;
    - register it in `GpuExtensionBinder::bind_kernels`.
 7. **Kernels**: `src/gpu/kernels/{ocl,cm}/...`, add the file to

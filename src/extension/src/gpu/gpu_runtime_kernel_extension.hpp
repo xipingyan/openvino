@@ -14,6 +14,7 @@ class GpuExtensionBinder final : public ov::intel_gpu::ext::IGpuExtensionBinder_
 public:
     bool bind_kernels(ov::intel_gpu::ext::IGpuKernelRegistry& registry) const override;
     bool bind_passes(ov::intel_gpu::ext::IGpuPassRegistry& registry) const override;
+    std::string content_hash() const override;
 };
 
 /// @brief KernelProviderExtension("GPU") exported by the runtime extension library.

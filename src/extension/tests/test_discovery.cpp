@@ -10,6 +10,7 @@
 #include "openvino/op/extension/ve1/ext_scale_add.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/runtime/core.hpp"
+#include "openvino/util/file_util.hpp"
 #include "test_utils.hpp"
 
 namespace fs = std::filesystem;
@@ -80,6 +81,26 @@ TEST(RuntimeExtensionDiscovery, LegacyLibraryIsNotAutoLoaded) {
     EnvGuard disable("OV_DISABLE_AUTO_RUNTIME_EXTENSIONS", std::nullopt);
     EnvGuard env("OV_RUNTIME_EXTENSIONS_DIR", dir.path().string());
     EXPECT_THROW(ov::Core{}, ov::Exception);
+}
+
+// A stale or broken library in the default directory must not prevent ov::Core from being created.
+TEST(RuntimeExtensionDiscovery, BrokenLibraryInDefaultDirectoryIsSkipped) {
+    const auto default_dir = ov::util::get_ov_lib_path() / "openvino_extensions";
+    if (!fs::is_directory(default_dir)) {
+        GTEST_SKIP() << "Default runtime extension directory does not exist: " << default_dir;
+    }
+    const auto broken = default_dir / ("zz_test_broken_" + mock_library("ov_next_minor").filename().string());
+    fs::copy_file(mock_library("ov_next_minor"), broken, fs::copy_options::overwrite_existing);
+    struct Remove {
+        fs::path p;
+        ~Remove() {
+            std::error_code ec;
+            fs::remove(p, ec);
+        }
+    } remove{broken};
+    EnvGuard disable("OV_DISABLE_AUTO_RUNTIME_EXTENSIONS", std::nullopt);
+    EnvGuard env("OV_RUNTIME_EXTENSIONS_DIR", std::nullopt);
+    EXPECT_NO_THROW(ov::Core{});
 }
 
 #ifndef _WIN32

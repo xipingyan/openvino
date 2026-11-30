@@ -34,6 +34,23 @@ else()
 endif()
 
 #
+# Sources
+#
+set(OV_EXT_SOURCES
+    ${OV_EXT_ROOT}/src/extension_entry.cpp
+    ${OV_EXT_ROOT}/src/ops/ve1/ext_scale_add.cpp
+    ${OV_EXT_ROOT}/src/gpu/gpu_runtime_kernel_extension.cpp
+    ${OV_EXT_ROOT}/src/gpu/providers/ext_scale_add_provider.cpp
+    ${OV_EXT_ROOT}/src/gpu/passes/fuse_scale_add.cpp)
+set(OV_EXT_HEADERS
+    ${OV_EXT_ROOT}/include/openvino/op/extension/ve1/ext_scale_add.hpp
+    ${OV_EXT_ROOT}/src/ops/legacy_alias.hpp
+    ${OV_EXT_ROOT}/src/gpu/gpu_runtime_kernel_extension.hpp
+    ${OV_EXT_ROOT}/src/gpu/providers/attribute_collector.hpp
+    ${OV_EXT_ROOT}/src/gpu/providers/ext_scale_add_provider.hpp
+    ${OV_EXT_ROOT}/src/gpu/passes/fuse_scale_add.hpp)
+
+#
 # Kernel sources -> self-contained C++ strings (+ content hash)
 #
 set(OV_EXT_KERNELS
@@ -49,6 +66,12 @@ foreach(dir IN LISTS OV_EXT_KERNEL_INCLUDE_DIRS)
 endforeach()
 # Private kernel headers (explicit list, no GLOB). They are inlined into the embedded sources.
 set(OV_EXT_KERNEL_HEADERS)
+# Every source and header of the library contributes to kernels::sources_hash (GpuExtensionBinder::content_hash),
+# so GPU compiled models cached with another version of the passes / providers are recompiled.
+set(embed_hash_args)
+foreach(file IN LISTS OV_EXT_SOURCES OV_EXT_HEADERS)
+    list(APPEND embed_hash_args --hash-file ${file})
+endforeach()
 
 add_custom_command(
     OUTPUT ${OV_EXT_EMBEDDED_HEADER}
@@ -56,8 +79,9 @@ add_custom_command(
             --out ${OV_EXT_EMBEDDED_HEADER}
             --namespace ov::op::extension::gpu::kernels
             ${embed_include_args}
+            ${embed_hash_args}
             ${OV_EXT_KERNELS}
-    DEPENDS ${OV_EXT_ROOT}/cmake/embed_kernels.py ${OV_EXT_KERNELS} ${OV_EXT_KERNEL_HEADERS}
+    DEPENDS ${OV_EXT_ROOT}/cmake/embed_kernels.py ${OV_EXT_KERNELS} ${OV_EXT_KERNEL_HEADERS} ${OV_EXT_SOURCES} ${OV_EXT_HEADERS}
     COMMENT "Embedding runtime extension kernels"
     VERBATIM)
 add_custom_target(${TARGET_NAME}_kernels DEPENDS ${OV_EXT_EMBEDDED_HEADER})
@@ -65,13 +89,6 @@ add_custom_target(${TARGET_NAME}_kernels DEPENDS ${OV_EXT_EMBEDDED_HEADER})
 #
 # Library
 #
-set(OV_EXT_SOURCES
-    ${OV_EXT_ROOT}/src/extension_entry.cpp
-    ${OV_EXT_ROOT}/src/ops/ve1/ext_scale_add.cpp
-    ${OV_EXT_ROOT}/src/gpu/gpu_runtime_kernel_extension.cpp
-    ${OV_EXT_ROOT}/src/gpu/providers/ext_scale_add_provider.cpp
-    ${OV_EXT_ROOT}/src/gpu/passes/fuse_scale_add.cpp)
-
 add_library(${TARGET_NAME} MODULE ${OV_EXT_SOURCES})
 add_dependencies(${TARGET_NAME} ${TARGET_NAME}_kernels)
 

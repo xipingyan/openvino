@@ -10,11 +10,18 @@
 #include <tuple>
 #include <vector>
 
+#include "intel_gpu/runtime/device_info.hpp"
 #include "openvino/core/extension.hpp"
 #include "openvino/core/model.hpp"
 #include "openvino/runtime/extension/gpu_extension_api.hpp"
 
 namespace ov::intel_gpu {
+
+/// @brief Maps the plugin GPU architecture to the extension SPI enumeration.
+ext::GpuArch to_ext_gpu_arch(cldnn::gpu_arch arch);
+
+/// @brief Device capabilities exposed to runtime extensions.
+ext::DeviceCaps make_ext_device_caps(const cldnn::device_info& info, bool use_cm, bool cm_jit_supported);
 
 /**
  * @brief Immutable (after freeze) snapshot of GPU runtime extensions registered in an ov::Core.
@@ -32,7 +39,6 @@ public:
 
     bool register_provider(const ov::DiscreteTypeInfo& op_type, std::shared_ptr<const ext::IGpuKernelProvider> provider) override;
     bool register_pass(const std::string& name, ext::GpuPassStage stage, ext::GpuPassRegisterFn fn) override;
-    bool register_pass_config(const std::string& name, ext::GpuPassConfigFn fn) override;
 
     void freeze();
 
@@ -45,10 +51,8 @@ public:
     /// @brief Registers passes for `stage` into an existing manager. Returns true if any pass was registered.
     bool register_passes(ext::GpuPassStage stage, ov::pass::Manager& manager, const ext::GpuPassContext& ctx) const;
 
-    /// @brief Applies pass configuration callbacks to the GPU plugin pass config.
-    void apply_pass_configs(ov::pass::PassConfig& config, const ext::GpuPassContext& ctx) const;
-
-    /// @brief Hash of all registered providers and passes (used to validate cached compiled models).
+    /// @brief Hash of all registered providers, passes and binders. Part of the GPU compiled model compatibility
+    /// info, so cached compiled models are recompiled when the set of extensions or their content changes.
     const std::string& content_hash() const {
         return m_content_hash;
     }
@@ -62,7 +66,7 @@ private:
     std::map<ov::DiscreteTypeInfo, std::shared_ptr<const ext::IGpuKernelProvider>> m_by_type;
     std::map<std::string, std::shared_ptr<const ext::IGpuKernelProvider>> m_by_id;
     std::vector<std::tuple<std::string, ext::GpuPassStage, ext::GpuPassRegisterFn>> m_passes;
-    std::vector<std::pair<std::string, ext::GpuPassConfigFn>> m_pass_configs;
+    std::vector<std::string> m_binder_hashes;
     std::vector<ov::Extension::Ptr> m_owners;
     std::string m_content_hash;
 };
