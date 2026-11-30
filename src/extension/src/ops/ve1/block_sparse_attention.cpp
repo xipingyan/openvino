@@ -484,6 +484,11 @@ bool BlockSparseAttention::has_evaluate() const {
     if (get_input_size() >= 6 && get_input_element_type(1) == element::u8) {
         return false;
     }
+    // evaluate() never performs the cache write-back: reporting it as available would let a reference
+    // execution (e.g. a CPU fallback) silently leave key_cache / value_cache stale. Fail explicitly instead.
+    if (m_write_to_cache) {
+        return false;
+    }
     switch (get_input_element_type(0)) {
     case element::f32:
     case element::f16:

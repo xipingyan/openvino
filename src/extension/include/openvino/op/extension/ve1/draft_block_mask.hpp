@@ -78,7 +78,7 @@ public:
     ///        are combined before scoring/top-k (see `flashvsr_mask_adapter.
     ///        build_draft_mask_gpu_multisource` in aboutSHW's research implementation this op's
     ///        semantics mirror). Output `block_mask`'s key-block columns are ring's windows first,
-    ///        cur's second -- same convention as `ov::op::internal::BlockSparseAttention`'s
+    ///        cur's second -- same convention as `BlockSparseAttention`'s
     ///        dual-source `block_mask` input.
     ///
     /// \param k_ring_windows  Windowed ring/history key blocks, shape [Nk_ring, block_s, D].
