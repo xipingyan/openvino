@@ -4,6 +4,7 @@
 
 #include "block_sparse_attention_provider.hpp"
 
+#include <algorithm>
 #include <cmath>
 
 #include "attribute_collector.hpp"
@@ -99,6 +100,12 @@ size_t ceil_div(size_t a, size_t b) {
     return (a + b - 1) / b;
 }
 
+// Split-KV partitions of the decode kernel. At least one, so that an empty key/value (Lk == 0) still produces
+// the zero output of the reference through the finalization kernel instead of an empty dispatch.
+size_t num_kv_partitions(size_t Lk) {
+    return std::max<size_t>(ceil_div(Lk, kKvPartitionSize), 1);
+}
+
 float read_scale(const RuntimeView& view, const Config& c) {
     return host_float(require_host_input(view, c.scale_idx));
 }
@@ -151,6 +158,9 @@ StageSpec decode_stage(const Geometry& g, const Config& c) {
     s.defines = attention_defines(g, c);
     s.defines.emplace_back("HAS_ATTN_MASK_INPUT", "0");
     s.defines.emplace_back("CMFLA_KV_PARTITION_SIZE", std::to_string(kKvPartitionSize));
+    // Same block-sparse and causal semantics as the prefill kernel and the op reference.
+    s.defines.emplace_back("CMFLA_IS_CAUSAL", c.causal ? "1" : "0");
+    s.defines.emplace_back("SPARSE_BLOCK_SIZE", std::to_string(c.block_size_kv));
     uint32_t scalar = 0;
     s.args = {{ArgKind::INPUT, 0}, {ArgKind::INPUT, 1}, {ArgKind::INPUT, 2}};
     if (c.has_scale) {
@@ -160,6 +170,8 @@ StageSpec decode_stage(const Geometry& g, const Config& c) {
     s.args.push_back({ArgKind::INTERNAL, MAX_LOGITS});
     s.args.push_back({ArgKind::INTERNAL, TMP_OUT});
     s.args.push_back({ArgKind::SCALAR, scalar++});  // kv_len
+    s.args.push_back({ArgKind::INPUT, c.mask_idx});
+    s.args.push_back({ArgKind::SCALAR, scalar++});  // num_k_blocks
     return s;
 }
 
@@ -323,6 +335,10 @@ bool BlockSparseAttentionProvider::validate(const NodeView& view) const {
     if (compressed && !c.write_to_cache) {
         return false;
     }
+    // The dual-source kernel has no causal mask (FlashVSR never needs it): reject instead of ignoring it.
+    if (c.multisource && c.causal) {
+        return false;
+    }
     if (q.type != ov::element::f16) {
         return false;
     }
@@ -415,7 +431,7 @@ std::vector<BufferSpec> BlockSparseAttentionProvider::internal_buffers(const Run
     }
     const auto g = get_geometry(view, c);
     const size_t bh = g.B * g.Hq;
-    const size_t num_partitions = ceil_div(g.Lk, kKvPartitionSize);
+    const size_t num_partitions = num_kv_partitions(g.Lk);
     return {BufferSpec{bh * num_partitions, ov::element::f32},
             BufferSpec{bh * num_partitions, ov::element::f32},
             BufferSpec{bh * num_partitions * g.head_size, ov::element::f16}};
@@ -464,7 +480,7 @@ void BlockSparseAttentionProvider::dispatch(uint32_t stage_idx, const RuntimeVie
         return;
     }
 
-    const size_t num_partitions = ceil_div(g.Lk, kKvPartitionSize);
+    const size_t num_partitions = num_kv_partitions(g.Lk);
     switch (stage_idx) {
     case PREFILL: {
         const size_t wg_count = ceil_div(g.Lq, wg_size * q_step);
@@ -486,6 +502,7 @@ void BlockSparseAttentionProvider::dispatch(uint32_t stage_idx, const RuntimeVie
             out.scalars.push_back(Scalar::make_f32(read_scale(view, c)));
         }
         out.scalars.push_back(Scalar::make_i32(static_cast<int32_t>(g.Lk)));
+        out.scalars.push_back(Scalar::make_i32(static_cast<int32_t>(ceil_div(g.Lk, c.block_size_kv))));
         return;
     case DECODE_FINALIZATION:
         out.gws = {1, g.B * g.Hq, 1};

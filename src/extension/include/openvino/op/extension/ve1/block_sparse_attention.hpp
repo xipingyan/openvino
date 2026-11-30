@@ -23,31 +23,13 @@ namespace ov::op::extension::ve1 {
 /// `block_mask` keeps the head dimension before the block dims
 /// (`[Bm, Hm, num_q_blocks, num_kv_blocks]`) regardless of that choice.
 ///
-/// The dual-source ("cache"+"cur") form optionally ALSO fuses a cache write-back as a GPU-side
-/// in-place side effect of this op's own execution (see the write-back constructors' doc comments
-/// and `get_write_to_cache()`) -- `key_cur`/`value_cur` get scattered (at `write_indices`) directly
-/// into `key_cache`/`value_cache`'s OWN physical buffer once this op's own attention compute has
-/// finished reading them, as a GPU-side plugin kernel stage. There is deliberately no separate
-/// `cache_k`/`cache_v` input: `key_cache`/`value_cache` serve BOTH as the attention read source AND
-/// the write-back target, mirroring `ov::op::internal::PagedAttention`'s `key_cache`/`value_cache`
-/// inputs exactly (PA likewise has no distinct "read view" vs "cache" input -- a single persistent
-/// cache buffer is simply a plain op input, read and written by that op's own internal kv-cache-
-/// update kernel stage). The plugin schedules the write as one more kernel stage of the SAME
-/// primitive instance (ordered strictly after the attention-compute stage via normal kernel-dispatch
-/// event dependencies), not as a second op output needing its own graph-level consumer. This
-/// replaces an earlier, now-removed standalone `RingCacheWrite` op, whose write had to be its own
-/// graph node (and therefore needed an explicit `.carry_out` `Result` just to avoid intel_gpu's
-/// dead-code elimination, since `trim_to_outputs.cpp` only recognizes real per-node data consumers)
-/// -- folding the write into this op's own multi-stage GPU execution sidesteps that requirement
-/// entirely, since the write is no longer a separate node at all. An even earlier revision of this
-/// design kept `cache_k`/`cache_v` as inputs separate from `key_cache`/`value_cache`, to support a
-/// host-side `Slice` narrowing `key_cache`/`value_cache` to "this chunk's valid cache length" while
-/// `cache_k`/`cache_v` stayed unsliced; that narrowing is now never done at all (narrowing to a
-/// possibly-zero-length tensor is what crashes the GPU plugin's kernel-argument binding at
-/// chunk 0/warmup -- callers instead pass a `valid_slots`-style runtime input to whichever op needs
-/// to know how much of the cache is real history, e.g. `ov::op::internal::DraftBlockMask`), so
-/// `key_cache`/`value_cache` are now always the one and only full, unsliced cache buffer and the
-/// `cache_k`/`cache_v` distinction serves no purpose.
+/// The dual-source ("cache"+"cur") form can also fuse a cache write-back (`get_write_to_cache()`):
+/// after the attention stage, `key_cur`/`value_cur` are scattered at `write_indices` into the
+/// physical buffers of `key_cache`/`value_cache`, which serve both as the attention read source and
+/// the write-back target (like `PagedAttention`'s `key_cache`/`value_cache`). On GPU the write is an
+/// extra kernel stage of the same primitive; `key_cache`/`value_cache` must be `Parameter`s bound to
+/// device (remote) tensors for the update to be observable. The whole cache is always passed
+/// (never sliced); the amount of valid history is given to `DraftBlockMask` through `valid_slots`.
 ///
 /// \ingroup ov_ops_cpp_api
 class BlockSparseAttention : public ov::op::Op {
@@ -93,8 +75,7 @@ public:
     ///        history) and cur (this step's own newly-computed K/V) are never physically
     ///        concatenated; the online-softmax accumulation simply visits cache's key/value blocks
     ///        then cur's, sharing one running max/sum/output accumulator (see
-    ///        `thirdparty/openvino`'s `block_sparse_attention_prefill_multisource.cm`-derived GPU
-    ///        kernel for the implementation this op's semantics mirror).
+    ///        `src/gpu/kernels/cm/block_sparse_attention_prefill_multisource.cm`).
     ///
     /// \param key_cache/value_cache  [B, Lk_cache, Hkv, E]/[B, Lk_cache, Hkv, Ev] -- cache/history
     ///                                source.
@@ -134,11 +115,9 @@ public:
     /// \brief Constructs a dual-source BlockSparseAttention op that ALSO fuses the cache
     ///        write-back as a GPU-side in-place side effect, without an explicit scale input.
     ///
-    /// After computing attention, writes `key_cur`/`value_cur` into `key_cache`/`value_cache`'s OWN
-    /// physical buffer at `write_indices` -- see the class doc comment for why there is no separate
-    /// `cache_k`/`cache_v` input (PagedAttention-style: one buffer serves as both the read source and
-    /// the write target). `key_cur`/`value_cur` double as the write-back's "updates" data (no
-    /// separate "updates" inputs needed).
+    /// After computing attention, writes `key_cur`/`value_cur` into `key_cache`/`value_cache`'s own
+    /// physical buffer at `write_indices` (see the class doc comment). `key_cur`/`value_cur` double as
+    /// the write-back's "updates" data (no separate "updates" inputs needed).
     ///
     /// \param write_indices  1-D int32/int64 slot ids into `key_cache`/`value_cache`'s leading
     ///                       (cache-slot) axis, shape `[n_new]` -- `n_new` must equal `key_cur`/
@@ -187,15 +166,11 @@ public:
     std::shared_ptr<ov::Node> clone_with_new_inputs(const ov::OutputVector& new_args) const override;
 
     // NOTE: evaluate() computes the attention OUTPUT ONLY -- it never performs the cache
-    // write-back described above, even when get_write_to_cache() is true. The write-back is a
-    // GPU-side-only physical-memory side effect (exactly as `RingCacheWrite`, the op this write-back
-    // capability replaces, was itself GPU-only: `has_evaluate() == false`); this op keeps a
-    // meaningful, checkable CPU reference for its PRIMARY purpose (the attention math), it just does
-    // not attempt to give that reference a CPU-meaningful notion of "the physical buffer behind
-    // key_cache/value_cache got mutated in place" -- there is no such buffer-identity concept at the
-    // `ov::Tensor` level evaluate() operates on. Use evaluate() only to check attention-output
-    // correctness; verify cache persistence at the functional/E2E level instead (actual GPU execution
-    // with a host-bound `RemoteTensor`, as FlashVSR's own streaming runtime exercises).
+    // write-back described above. has_evaluate() therefore returns false when get_write_to_cache()
+    // is true (and for the int8 cache), so a reference execution fails explicitly instead of
+    // silently leaving the cache stale. The write-back is a GPU-side-only physical-memory side
+    // effect; verify cache persistence at the functional/E2E level (actual GPU execution with a
+    // device-bound `RemoteTensor`, as FlashVSR's own streaming runtime exercises).
     bool has_evaluate() const override;
     bool evaluate(ov::TensorVector& outputs, const ov::TensorVector& inputs) const override;
 
@@ -215,8 +190,8 @@ public:
     bool is_multisource() const {
         return get_input_size() >= 6;
     }
-    /// \brief True when constructed via one of the write-back constructors above -- `cache_k`/
-    ///        `cache_v` are the GPU-side write target for `key_cur`/`value_cur` at `write_indices`,
+    /// \brief True when constructed via one of the write-back constructors above -- `key_cache`/
+    ///        `value_cache` are the GPU-side write target for `key_cur`/`value_cur` at `write_indices`,
     ///        executed as a side effect after this op's own attention compute.
     ///        Always false when `is_multisource()` is false (write-back requires dual-source).
     bool get_write_to_cache() const {

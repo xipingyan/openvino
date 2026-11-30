@@ -9,8 +9,13 @@ is an independent, extension-agnostic upstream candidate.
 |---|---|---|---|---|
 | B1 | `RoPE::visit_attributes` misses `cos_sin_ndims` (silently lost on IR round trip) | `src/common/transformations/src/ov_ops/rotary_positional_embeddings.cpp` | `src/common/transformations/tests/ov_ops/rope_attributes_test.cpp` | local |
 | B2 | GPU: `Assign` state layout not synchronized after shape update | `src/plugins/intel_gpu/src/graph/primitive_inst.cpp`, `include/primitive_inst.h` | `src/plugins/intel_gpu/tests/functional/behavior/infer_request.cpp` | local |
-| B3 | MarkRMS fp32 | — | — | pending A/B |
-| B4 | MVN SIMD32 | — | — | pending A/B |
+| B3 | MarkRMS fp32 | — | — | candidate, not in this branch (pending A/B) |
+| B4 | MVN SIMD32 | — | — | candidate, not in this branch (pending A/B) |
+
+FlashVSR IRs contain `RoPE` serialized with `cos_sin_ndims` and therefore depend on B1: on a released
+OpenVINO without B1 the extension loads but such IRs lose that attribute on read. B2 is a GPU state fix
+carried by this branch for streaming models. Both must be upstreamed and released before FlashVSR can run
+on an unmodified OpenVINO release.
 
 ## O — infrastructure (extension SPI)
 

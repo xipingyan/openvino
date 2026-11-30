@@ -29,11 +29,13 @@ tokens for K.
 
 - Requires CM JIT support and systolic arrays; f16 query/key/value; `block_size_q == block_size_kv` in {128, 256};
   dense `block_mask` (`Bm == B`, `Hm == Hq`); `Ev == E`.
-- Single source: prefill kernel, or split-KV decode + finalization when `Lq == 1` (decode ignores `block_mask`, as in
-  the fork).
+- Single source: prefill kernel, or split-KV decode + finalization when `Lq == 1`. Both honor `block_mask` and
+  `causal` (top-left aligned: query `i` attends keys `j <= i`).
 - Dual source: `prefill_multisource`, then `cache_write_k` / `cache_write_v` when `write_to_cache`.
+  `causal = true` is not supported (rejected, the node is reported as unsupported).
   `key_cache` / `value_cache` must be `Parameter`s (bind remote tensors to keep the cache on the device).
 
 ## CPU
 
-`evaluate()` implements the attention output for floating point K/V (no write-back, no int8 cache).
+`evaluate()` implements the attention output for floating point K/V. `has_evaluate()` is false for the int8
+cache and for the write-back form (`evaluate()` never writes the cache).
