@@ -4,6 +4,7 @@
 #pragma once
 
 #include "openvino/core/extension.hpp"
+#include "openvino/core/extension_abi.h"
 #include "openvino/core/visibility.hpp"
 #include "openvino/util/file_util.hpp"
 #include "openvino/util/shared_object.hpp"
@@ -35,19 +36,37 @@ inline std::filesystem::path resolve_extension_path(const std::filesystem::path&
     }
 }
 
-inline std::vector<Extension::Ptr> load_extensions(std::shared_ptr<void>& so) {
-    using CreateFunction = void(std::vector<Extension::Ptr>&);
-    std::vector<Extension::Ptr> extensions;
-    reinterpret_cast<CreateFunction*>(ov::util::get_symbol(so, "create_extensions"))(extensions);
+/**
+ * @brief Validates a runtime extension manifest against host parameters.
+ * Exposed separately so that version/toolchain combinations can be unit tested without rebuilding OpenVINO.
+ * @throws ov::Exception if the manifest is not acceptable.
+ */
+OPENVINO_API void validate_runtime_extension_manifest(const OvRuntimeExtensionManifest& manifest,
+                                                      uint32_t host_abi_major,
+                                                      uint32_t host_abi_minor,
+                                                      uint32_t host_ov_major,
+                                                      uint32_t host_ov_minor,
+                                                      uint32_t compat_prev_ov_major,
+                                                      uint32_t compat_prev_ov_minor,
+                                                      uint32_t expected_toolchain_flags);
 
-    std::vector<Extension::Ptr> so_extensions;
-    so_extensions.reserve(extensions.size());
+/**
+ * @brief Returns true if the library exports the runtime extension entry point (`ov_create_runtime_extensions`).
+ */
+OPENVINO_API bool has_runtime_extension_entry(const std::shared_ptr<void>& so);
 
-    for (auto&& ex : extensions) {
-        so_extensions.emplace_back(std::make_shared<SOExtension>(ex, so));
-    }
-    return so_extensions;
-}
+/**
+ * @brief Loads extensions from a runtime extension library through the C ABI handshake.
+ * On success the library is pinned for the process lifetime (never unloaded).
+ * @throws ov::Exception if the entry point is missing or the handshake fails.
+ */
+OPENVINO_API std::vector<Extension::Ptr> load_runtime_extensions(std::shared_ptr<void>& so);
+
+/**
+ * @brief Loads extensions from a library. Runtime extension libraries (with `ov_create_runtime_extensions`)
+ * go through the handshake and any failure is reported; otherwise the legacy `create_extensions` entry is used.
+ */
+OPENVINO_API std::vector<Extension::Ptr> load_extensions(std::shared_ptr<void>& so);
 
 inline std::vector<Extension::Ptr> load_extensions(const std::filesystem::path& path) {
     const auto resolved_path = resolve_extension_path(path);

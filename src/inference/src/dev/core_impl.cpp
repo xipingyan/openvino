@@ -24,6 +24,7 @@
 #include "openvino/pass/manager.hpp"
 #include "openvino/runtime/compilation_context.hpp"
 #include "openvino/runtime/device_id_parser.hpp"
+#include "openvino/runtime/extension/kernel_provider_extension.hpp"
 #include "openvino/runtime/hsm_format.hpp"
 #include "openvino/runtime/icompiled_model.hpp"
 #include "openvino/runtime/internal_properties.hpp"
@@ -41,6 +42,7 @@
 #include "openvino/util/variant_visitor.hpp"
 #include "openvino/util/xml_parse_utils.hpp"
 #include "ov_plugins.hpp"
+#include "runtime_extension_discovery.hpp"
 #include "shared_context_manager.hpp"
 #ifdef PROXY_PLUGIN_ENABLED
 #    include "openvino/proxy/plugin.hpp"
@@ -48,6 +50,14 @@
 #endif
 
 ov::ICore::~ICore() = default;
+
+std::vector<ov::Extension::Ptr> ov::ICore::get_extensions_for_device(const std::string&) const {
+    return {};
+}
+
+uint64_t ov::ICore::get_extensions_epoch() const {
+    return 0;
+}
 
 namespace {
 
@@ -1871,17 +1881,74 @@ void ov::CoreImpl::set_property_for_device(const ov::AnyMap& config, const std::
     }
 }
 void ov::CoreImpl::add_extensions_unsafe(const std::vector<ov::Extension::Ptr>& exts) const {
+    // Runtime extension libraries are registered once per core: loading the same library again (e.g. automatic
+    // discovery followed by an explicit add_extension) is idempotent.
+    std::unordered_set<const void*> new_runtime_handles;
+    bool added = false;
     for (const auto& ext : exts) {
-        m_extensions.emplace_back(ext);
         auto ext_obj = ext;
-        if (auto so_ext = std::dynamic_pointer_cast<ov::detail::SOExtension>(ext_obj))
+        if (auto so_ext = std::dynamic_pointer_cast<ov::detail::SOExtension>(ext_obj)) {
+            const auto so = so_ext->shared_object();
+            if (so && ov::detail::has_runtime_extension_entry(so)) {
+                if (m_loaded_runtime_extension_handles.count(so.get())) {
+                    continue;
+                }
+                new_runtime_handles.insert(so.get());
+            }
             ext_obj = so_ext->extension();
+        }
+        m_extensions.emplace_back(ext);
+        added = true;
         if (auto op_base_ext = std::dynamic_pointer_cast<ov::BaseOpExtension>(ext_obj)) {
             for (const auto& attached_ext : op_base_ext->get_attached_extensions()) {
                 m_extensions.emplace_back(attached_ext);
             }
         }
     }
+    m_loaded_runtime_extension_handles.insert(new_runtime_handles.begin(), new_runtime_handles.end());
+    if (added) {
+        ++m_extensions_epoch;
+    }
+}
+
+void ov::CoreImpl::discover_runtime_extensions() {
+    for (const auto& lib : ov::runtime_extension_discovery::find_runtime_extension_libraries()) {
+        try {
+            auto so = ov::util::load_shared_object(lib);
+            // Discovery never falls back to the legacy create_extensions entry point.
+            add_extension(ov::detail::load_runtime_extensions(so));
+        } catch (const std::exception& e) {
+            OPENVINO_THROW("Failed to load runtime extension ",
+                           ov::util::path_to_string(lib),
+                           ": ",
+                           e.what(),
+                           ". Set ",
+                           ov::runtime_extension_discovery::kDisableEnv,
+                           "=1 to disable automatic runtime extension loading.");
+        }
+    }
+}
+
+std::vector<ov::Extension::Ptr> ov::CoreImpl::get_extensions_for_device(const std::string& device_name) const {
+    const auto base_device = device_name.substr(0, device_name.find('.'));
+    std::vector<ov::Extension::Ptr> result;
+    for (const auto& ext : get_extensions_copy()) {
+        auto ext_obj = ext;
+        if (auto so_ext = std::dynamic_pointer_cast<ov::detail::SOExtension>(ext_obj)) {
+            ext_obj = so_ext->extension();
+        }
+        if (auto provider = ov::as_type_ptr<ov::KernelProviderExtension>(ext_obj)) {
+            const char* target = provider->get_target_device();
+            if (target && base_device == target) {
+                result.emplace_back(ext);
+            }
+        }
+    }
+    return result;
+}
+
+uint64_t ov::CoreImpl::get_extensions_epoch() const {
+    return m_extensions_epoch.load();
 }
 
 std::vector<ov::Extension::Ptr> ov::CoreImpl::get_extensions_copy() const {

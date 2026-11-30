@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include "intel_gpu/runtime/execution_config.hpp"
+
 #include <algorithm>
 #include <cstdlib>
 
@@ -11,11 +13,12 @@
 #include "intel_gpu/op/sdpa.hpp"
 #include "intel_gpu/plugin/remote_context.hpp"
 #include "intel_gpu/primitives/paged_attention.hpp"
-#include "intel_gpu/runtime/execution_config.hpp"
+#include "intel_gpu/runtime/extension_registry.hpp"
 #include "intel_gpu/runtime/internal_properties.hpp"
 #include "openvino/core/any.hpp"
 #include "openvino/core/except.hpp"
 #include "openvino/core/model.hpp"
+#include "openvino/op/gated_delta_net.hpp"
 #include "openvino/op/gru_sequence.hpp"
 #include "openvino/op/istft.hpp"
 #include "openvino/op/loop.hpp"
@@ -34,7 +37,6 @@
 #include "openvino/runtime/weightless_properties_utils.hpp"
 #include "ov_ops/dynamic_quantize.hpp"
 #include "ov_ops/rms.hpp"
-#include "openvino/op/gated_delta_net.hpp"
 #include "transformations/utils/utils.hpp"
 
 #ifdef ENABLE_ONEDNN_FOR_GPU
@@ -156,6 +158,7 @@ ExecutionConfig::ExecutionConfig() = default;
 ExecutionConfig::ExecutionConfig(const ExecutionConfig& other) : ExecutionConfig() {
     m_user_properties = other.m_user_properties;
     m_is_finalized = other.m_is_finalized;
+    m_extension_registry = other.m_extension_registry;
     for (const auto& kv : other.m_options_map) {
         m_options_map.at(kv.first)->set_any(kv.second->get_any());
     }
@@ -164,6 +167,7 @@ ExecutionConfig::ExecutionConfig(const ExecutionConfig& other) : ExecutionConfig
 ExecutionConfig& ExecutionConfig::operator=(const ExecutionConfig& other) {
     m_user_properties = other.m_user_properties;
     m_is_finalized = other.m_is_finalized;
+    m_extension_registry = other.m_extension_registry;
     for (const auto& kv : other.m_options_map) {
         m_options_map.at(kv.first)->set_any(kv.second->get_any());
     }
@@ -241,7 +245,7 @@ void ExecutionConfig::apply_model_specific_options(const IRemoteContext* context
     const auto& info = dynamic_cast<const RemoteContextImpl*>(context)->get_engine().get_device_info();
 
     std::function<void(std::shared_ptr<Node>)> process_op = [&, this](std::shared_ptr<Node> op) {
-        if (requires_new_shape_infer(op)) {
+        if (requires_new_shape_infer(op) || (m_extension_registry && m_extension_registry->find_provider(op->get_type_info()))) {
             m_allow_new_shape_infer = true;
         }
         // In the case of dynamic models, because most of the layers are mapped to shape agnostic kernels,
