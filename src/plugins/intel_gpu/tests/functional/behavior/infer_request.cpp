@@ -2,31 +2,37 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include <algorithm>
 #include <atomic>
+#include <cstdint>
+#include <numeric>
 #include <thread>
 #include <vector>
 
-#include "common_test_utils/ov_tensor_utils.hpp"
-#include "common_test_utils/test_common.hpp"
 #include "common_test_utils/common_utils.hpp"
 #include "common_test_utils/node_builders/activation.hpp"
+#include "common_test_utils/ov_tensor_utils.hpp"
+#include "common_test_utils/subgraph_builders/read_concat_split_assign.hpp"
+#include "common_test_utils/subgraph_builders/split_multi_conv_concat.hpp"
+#include "common_test_utils/test_common.hpp"
 #include "openvino/core/partial_shape.hpp"
 #include "openvino/core/preprocess/pre_post_process.hpp"
-#include "openvino/op/parameter.hpp"
-#include "openvino/op/relu.hpp"
-#include "openvino/op/result.hpp"
-#include "openvino/runtime/core.hpp"
-#include "transformations/utils/utils.hpp"
-#include "shared_test_classes/base/ov_subgraph.hpp"
-#include "common_test_utils/subgraph_builders/split_multi_conv_concat.hpp"
-#include "common_test_utils/subgraph_builders/read_concat_split_assign.hpp"
 #include "openvino/op/add.hpp"
-#include "openvino/op/unsqueeze.hpp"
+#include "openvino/op/assign.hpp"
+#include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/matmul.hpp"
+#include "openvino/op/parameter.hpp"
+#include "openvino/op/read_value.hpp"
+#include "openvino/op/relu.hpp"
+#include "openvino/op/result.hpp"
+#include "openvino/op/unsqueeze.hpp"
+#include "openvino/runtime/core.hpp"
 #include "openvino/runtime/intel_gpu/ocl/ocl.hpp"
 #include "openvino/runtime/intel_gpu/ocl/ocl_wrapper.hpp"
 #include "openvino/runtime/intel_gpu/properties.hpp"
+#include "shared_test_classes/base/ov_subgraph.hpp"
+#include "transformations/utils/utils.hpp"
 
 namespace {
 typedef std::tuple<
@@ -1510,6 +1516,128 @@ TEST(VariablesTest, smoke_padded_tensor_set_get_state_with_convert) {
             }
         }
     }
+}
+
+namespace {
+// Mirrors a streaming attention cache (e.g. MiniCPM-o DiT `dit_att_cache`): ReadValue is initialized from an empty
+// constant, the history grows through Concat and is written back by Assign. Several infer requests share one compiled
+// model, each one owning its own state.
+struct AssignStateHistory {
+    const ov::element::Type et = ov::element::f32;
+    const ov::Shape input_shape{1, 3, 4};
+    ov::Tensor input{et, input_shape};
+    ov::CompiledModel compiled_model;
+
+    AssignStateHistory() {
+        const ov::PartialShape state_shape{1, -1, 4};
+        auto param = std::make_shared<ov::op::v0::Parameter>(et, state_shape);
+        auto variable = std::make_shared<ov::op::util::Variable>(ov::op::util::VariableInfo{state_shape, et, "cache"});
+        auto init = ov::op::v0::Constant::create(et, ov::Shape{1, 0, 4}, std::vector<float>{});
+        auto read_value = std::make_shared<ov::op::v6::ReadValue>(init, variable);
+        auto concat = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{read_value, param}, 1);
+        auto assign = std::make_shared<ov::op::v6::Assign>(concat, variable);
+        auto result = std::make_shared<ov::op::v0::Result>(concat);
+        auto model = std::make_shared<ov::Model>(ov::ResultVector{result}, ov::SinkVector{assign}, ov::ParameterVector{param});
+
+        ov::Core core;
+        compiled_model = core.compile_model(model, ov::test::utils::DEVICE_GPU, ov::hint::inference_precision(et));
+        std::iota(input.data<float>(), input.data<float>() + input.get_size(), 1.f);
+    }
+
+    ov::InferRequest create_request() {
+        auto request = compiled_model.create_infer_request();
+        request.set_input_tensor(input);
+        return request;
+    }
+
+    // A tensor holding `steps` copies of the input, i.e. the state/output of a request after `steps` inferences.
+    ov::Tensor make_history(size_t steps) const {
+        ov::Tensor history(et, ov::Shape{1, input_shape[1] * steps, input_shape[2]});
+        for (size_t i = 0; i < history.get_size(); ++i) {
+            history.data<float>()[i] = input.data<const float>()[i % input.get_size()];
+        }
+        return history;
+    }
+
+    // After `steps` inferences a request's output and state both hold `steps` copies of the input.
+    void expect_history(const ov::Tensor& tensor, size_t steps) const {
+        ASSERT_EQ(tensor.get_shape(), (ov::Shape{1, input_shape[1] * steps, input_shape[2]}));
+        const auto* expected = input.data<const float>();
+        const auto* actual = tensor.data<const float>();
+        for (size_t i = 0; i < tensor.get_size(); ++i) {
+            ASSERT_EQ(actual[i], expected[i % input.get_size()]) << "index " << i;
+        }
+    }
+
+    void expect_state_history(ov::InferRequest& request, size_t steps) const {
+        auto states = request.query_state();
+        ASSERT_EQ(states.size(), 1);
+        ASSERT_NO_FATAL_FAILURE(expect_history(states.front().get_state(), steps));
+    }
+
+    void expect_request_history(ov::InferRequest& request, size_t steps) const {
+        ASSERT_NO_FATAL_FAILURE(expect_history(request.get_output_tensor(), steps));
+        ASSERT_NO_FATAL_FAILURE(expect_state_history(request, steps));
+    }
+};
+}  // namespace
+
+TEST(VariablesTest, smoke_new_infer_request_with_unchanged_input_shape_syncs_assign_state) {
+    AssignStateHistory test;
+
+    auto first_request = test.create_request();
+    OV_ASSERT_NO_THROW(first_request.infer());
+    ASSERT_NO_FATAL_FAILURE(test.expect_request_history(first_request, 1));
+
+    // The new request starts from an empty state while every input shape of the shared graph is unchanged.
+    // Assign's cached output layout (1x3x4) should align with the new request's state layout (1x0x4).
+    auto second_request = test.create_request();
+    OV_ASSERT_NO_THROW(second_request.infer());
+    ASSERT_NO_FATAL_FAILURE(test.expect_request_history(second_request, 1));
+    ASSERT_NO_FATAL_FAILURE(test.expect_state_history(first_request, 1));
+
+    // Interleave the requests like consecutive Euler steps of successive chunks.
+    for (size_t steps = 2; steps <= 3; ++steps) {
+        OV_ASSERT_NO_THROW(first_request.infer());
+        ASSERT_NO_FATAL_FAILURE(test.expect_request_history(first_request, steps));
+        OV_ASSERT_NO_THROW(second_request.infer());
+        ASSERT_NO_FATAL_FAILURE(test.expect_request_history(second_request, steps));
+    }
+}
+
+TEST(VariablesTest, smoke_infer_after_reset_with_unchanged_input_shape_syncs_assign_state) {
+    AssignStateHistory test;
+    auto request = test.create_request();
+
+    OV_ASSERT_NO_THROW(request.infer());
+    ASSERT_NO_FATAL_FAILURE(test.expect_request_history(request, 1));
+
+    // reset() brings the state back to the empty initial value (1x0x4) without touching any input shape, while
+    // Assign's cached output layout is still 1x3x4.
+    request.reset_state();
+    OV_ASSERT_NO_THROW(request.infer());
+    ASSERT_NO_FATAL_FAILURE(test.expect_request_history(request, 1));
+
+    OV_ASSERT_NO_THROW(request.infer());
+    ASSERT_NO_FATAL_FAILURE(test.expect_request_history(request, 2));
+}
+
+TEST(VariablesTest, smoke_infer_after_set_state_with_unchanged_input_shape_syncs_assign_state) {
+    AssignStateHistory test;
+    auto request = test.create_request();
+
+    OV_ASSERT_NO_THROW(request.infer());
+    OV_ASSERT_NO_THROW(request.infer());
+    ASSERT_NO_FATAL_FAILURE(test.expect_request_history(request, 2));
+
+    // Replace the 2-step state (1x6x4) with a 1-step one (1x3x4): the ReadValue layout seen by the next infer equals
+    // the one cached by the previous infer, while Assign's cached output layout (1x6x4) no longer matches the state.
+    request.query_state().front().set_state(test.make_history(1));
+    OV_ASSERT_NO_THROW(request.infer());
+    ASSERT_NO_FATAL_FAILURE(test.expect_request_history(request, 2));
+
+    OV_ASSERT_NO_THROW(request.infer());
+    ASSERT_NO_FATAL_FAILURE(test.expect_request_history(request, 3));
 }
 
 #if defined(_WIN32)
