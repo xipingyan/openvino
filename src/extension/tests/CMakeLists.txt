@@ -54,6 +54,7 @@ add_executable(${TEST_TARGET}
     ${CMAKE_CURRENT_SOURCE_DIR}/test_loaders.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test_multi_io.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test_derived_op_gpu.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/test_flashvsr_model_smoke.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test_ext_scale_add_gpu.cpp)
 
 target_link_libraries(${TEST_TARGET} PRIVATE gtest_main openvino::runtime openvino::runtime::dev openvino::util)
@@ -142,3 +143,28 @@ add_executable(${PREV_TEST_TARGET}
 target_include_directories(${PREV_TEST_TARGET} BEFORE PRIVATE ${SDK_PREV_INCLUDE_DIR})
 target_link_libraries(${PREV_TEST_TARGET} PRIVATE gtest_main ${PREV_OBJS_TARGET})
 install(TARGETS ${PREV_TEST_TARGET} RUNTIME DESTINATION tests COMPONENT tests EXCLUDE_FROM_ALL)
+
+#
+# FlashVSR operation tests: they build models with the ve1 BlockSparseAttention / DraftBlockMask classes and compare
+# the GPU result with the reference implementation. The operation classes come from the extension library (the
+# developer API, as for any consumer); the reference implementations are header-only (src/ops/reference) and the
+# library is loaded for the GPU provider.
+#
+set(FLASHVSR_TEST_TARGET ov_runtime_extension_flashvsr_tests)
+add_executable(${FLASHVSR_TEST_TARGET}
+    ${CMAKE_CURRENT_SOURCE_DIR}/test_utils.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/flashvsr_test_utils.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/test_flashvsr_ops.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/test_flashvsr_ops_gpu.cpp)
+
+target_include_directories(${FLASHVSR_TEST_TARGET} PRIVATE ${OV_EXT_ROOT}/src)
+
+target_link_libraries(${FLASHVSR_TEST_TARGET} PRIVATE gtest_main openvino::runtime::extension openvino::runtime::dev openvino::util)
+
+target_compile_definitions(${FLASHVSR_TEST_TARGET} PRIVATE
+    OV_EXT_LIBRARY_PATH="$<TARGET_FILE:${TARGET_NAME}>"
+    OV_EXT_MOCK_DIR="${CMAKE_CURRENT_BINARY_DIR}/mocks"
+    OV_EXT_MOCK_PREFIX="${CMAKE_SHARED_MODULE_PREFIX}"
+    OV_EXT_MOCK_SUFFIX="${CMAKE_SHARED_MODULE_SUFFIX}")
+
+install(TARGETS ${FLASHVSR_TEST_TARGET} RUNTIME DESTINATION tests COMPONENT tests EXCLUDE_FROM_ALL)

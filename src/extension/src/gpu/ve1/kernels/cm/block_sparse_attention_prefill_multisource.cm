@@ -1,0 +1,347 @@
+// Copyright (C) 2018-2026 Intel Corporation
+// SPDX-License-Identifier: Apache-2.0
+//
+
+// Two-source (cache + current) BlockSparseAttention prefill kernel -- ported from
+// aboutSHW/opencl/tests/sdpa_cm/cm_sdpa_opt_prefill_dualsource.cm, mirroring how
+// block_sparse_attention_prefill.cm itself was ported from that file's single-source sibling
+// (cm_sdpa_opt_prefill.cm): same include-path swap (block_sparse_attention/attention_layout.hpp
+// in place of cm_sdpa_opt_common.hpp) and provenance-comment convention, logic unchanged. The
+// shared impls/cm/include/cm_sdpa_common.hpp's sdpa_kernel_lsc_prefetch_2src/
+// sdpa_kernel_lsc_2src_slm (themselves ported verbatim from aboutSHW's own
+// flashattn/cm_sdpa_common.hpp, see that header's doc comment) do the actual dual-source
+// online-softmax work; this kernel is just the dense-[B,L,H,D]/BlockSparseAttention-ABI
+// addressing wrapper around it, same role block_sparse_attention_prefill.cm plays for the
+// single-source sdpa_kernel_lsc_prefetch/sdpa_kernel_lsc.
+//
+// Query/key_cache/value_cache/key_cur/value_cur/output all use BlockSparseAttention's declared
+// ABI: Q_TRANSPOSE_ORDER/K_TRANSPOSE_ORDER/V_TRANSPOSE_ORDER/OUTPUT_TRANSPOSE_ORDER are always
+// TRANSPOSE_ORDER_SWAPPED (set via jit constants by BlockSparseAttentionPrefillMultisourceGenerator
+// in block_sparse_attention.cpp, mirroring the single-source generator) -- K/V orders apply
+// identically to both the cache and current buffers (both addressed via the same
+// get_seq_pitch_bytes/get_head_byte_offset helpers, just with each source's own kv_len).
+//
+// KV_CACHE_COMPRESSION's `key_cache`/`value_cache` buffer is split into two contiguous regions
+// (see this file's KV_CACHE_COMPRESSION doc comment below): region A (quantized data, same
+// addressing as the plain fp16 path) and region B (scale/zp, head-major/token-contiguous). Only
+// the PER-BATCH stride (`k_batch_off_cache`/`v_batch_off_cache`, via get_batch_byte_stride) still
+// uses the full `head_size+4` width -- that is the true total per-batch buffer size (region A +
+// region B together). The intra-batch region-A seq-pitch/head-offset calls
+// (`k_seq_pitch_cache`/`k_off_cache` etc.) use the LOGICAL `head_size` alone, byte-identical to the
+// uncompressed path -- see `cache_head_size`/`cache_head_size_for_batch_stride` below.
+//
+// Deliberately narrower than block_sparse_attention_prefill.cm: no causal mask, no dense additive
+// attn_mask, SPARSE_BLOCK_SIZE is always required (>1) -- FlashVSR's own self-attention (the only
+// production user of this op) never needs the first two, and a dual-source *dense* kernel has no
+// behavior distinguishing it from the existing single-source one worth testing separately. See
+// cm_sdpa_common.hpp's sdpa_kernel_lsc_2src_slm file-header comment for the full rationale.
+//
+// KV_CACHE_COMPRESSION (default 0=NONE, 1=BY_TOKEN, 2=BY_CHANNEL -- matching
+// BlockSparseAttentionPrefillMultisourceGenerator's own scope): key_cache/value_cache are read as
+// int8-packed bytes (1 byte/element, affine uint8 quantization -- see cm_int8_kv_decode.hpp)
+// instead of plain half, decoded to half once per work-group and staged through SLM via
+// sdpa_kernel_lsc_2src_slm (the same sdpa_accumulate_kv_source_slm pipeline
+// block_sparse_attention_prefill.cm's own KV_CACHE_COMPRESSION branch uses). Only the cache source
+// is ever affected; key_cur/value_cur always stay plain half (current is transient, quantizing it
+// buys no persistent-memory win). K is quantized BY_CHANNEL when ==2 (one affine scale/zp pair per
+// 16-token group per head_size channel, PagedAttention's `is_key_by_channel` convention) or
+// BY_TOKEN when ==1 (one pair per token); V is always BY_TOKEN regardless of mode -- mirrors
+// block_sparse_attention_prefill.cm's identical K/V asymmetry. `key_cache`/`value_cache`'s buffer is
+// split into two contiguous regions instead of interleaving a widened per-token entry: region A
+// (token-major/heads-interleaved, logical `head_size` pitch -- byte-identical addressing to the
+// plain fp16 path, same for both K modes) holds every token's quantized data; region B holds every
+// token's packed (scale, zero-point) half-pair, immediately after region A -- BY_TOKEN's region B is
+// head-major, TOKEN-CONTIGUOUS within a head (so sdpa_accumulate_kv_source_slm's per-token walk can
+// fetch many consecutive tokens' metadata with one vectorized block read); BY_CHANNEL's region B is
+// `[Hkv, Lk_cache/16, head_size]`, head-major then GROUP-major then CHANNEL-contiguous within a
+// group (so the same walk can fetch many consecutive CHANNELS' metadata, shared across a whole
+// 16-token group, with one vectorized block read -- see cm_sdpa_common.hpp's load_slm_KV,
+// kv_step==16 exactly matches the group size so each load_slm_KV(kv_pos) call handles exactly one
+// group). There is no separate key_cache_scale/key_cache_zp kernel parameter; `key_cache`/
+// `value_cache` carry everything -- only the byte layout within them changed. Total buffer size is
+// unchanged (kv_len_cache*num_kv_heads*(head_size+4) bytes either way, independent of K's mode --
+// region A is always head_size*kv_len_cache elements, region B is always 4 bytes/token amortized:
+// BY_CHANNEL's region B is 4*head_size bytes per 16-token group = 4 bytes/token average, same total
+// as BY_TOKEN's 4 bytes/token exactly). This differs from PagedAttention's own packing (which
+// appends scale/zp after a whole head's per-BLOCK data, since PA's cache is head-major within a
+// block) because this op's cache DATA region stays token-major with heads interleaved -- only the
+// METADATA region adopts a head-major arrangement -- see the core op's validate_and_infer_types()
+// doc comment for the full rationale. When ==0, the kernel instead dispatches to the barrier-free,
+// non-SLM sdpa_kernel_lsc_prefetch_2src -- there is nothing to decode-amortize in that case, so
+// paying for sdpa_kernel_lsc_2src_slm's SLM/barrier pipeline would be pure overhead.
+#include "rtext_cm_sdpa_common.hpp"
+#include "rtext_bsa_attention_layout.hpp"
+
+namespace KERNEL_NAME {
+
+#ifndef HAS_SCALE_INPUT
+#define HAS_SCALE_INPUT 0
+#endif
+#ifndef SPARSE_BLOCK_SIZE
+#define SPARSE_BLOCK_SIZE 128
+#endif
+static_assert(SPARSE_BLOCK_SIZE > 1, "block_sparse_attention_prefill_multisource.cm requires a sparse block mask (SPARSE_BLOCK_SIZE > 1)");
+#ifndef KV_CACHE_COMPRESSION
+#define KV_CACHE_COMPRESSION 0
+#endif
+static_assert(KV_CACHE_COMPRESSION == 0 || KV_CACHE_COMPRESSION == 1 || KV_CACHE_COMPRESSION == 2,
+              "block_sparse_attention_prefill_multisource.cm implements KV_CACHE_COMPRESSION 0 "
+              "(NONE), 1 (BY_TOKEN), or 2 (BY_CHANNEL, K only -- V stays BY_TOKEN regardless).");
+
+_GENX_MAIN_ void KERNEL_NAME(
+    half* query [[type("svmptr_t")]],
+    half* key_cache [[type("svmptr_t")]],
+    half* value_cache [[type("svmptr_t")]],
+    half* key_cur [[type("svmptr_t")]],
+    half* value_cur [[type("svmptr_t")]],
+#if HAS_SCALE_INPUT
+    float scale,  // overrides CMFLA_SCALE_FACTOR when set
+#endif
+    half* output [[type("svmptr_t")]],
+    int q_len,
+    int kv_len_cache,
+    int kv_len_cur,
+    // [B,Hq,num_q_blocks,num_k_blocks_cache+num_k_blocks_cur], row-major, 1 byte/block, 1=keep
+    // 0=skip -- cache's blocks first, current's blocks second (see cm_sdpa_common.hpp's
+    // sdpa_kernel_lsc_2src_slm doc comment). Q-block index is per q-head (not shared across
+    // a GQA group), matching block_sparse_attention_prefill.cm's sparse_block_mask ABI exactly.
+    bool* sparse_block_mask [[type("svmptr_t")]],
+    int num_q_blocks,
+    int num_k_blocks_cache,
+    int num_k_blocks_cur) {
+    constexpr int num_heads = CMFLA_NUM_HEADS;
+    constexpr int num_kv_heads = CMFLA_NUM_KV_HEADS;
+    constexpr int head_size = CMFLA_HEAD_SIZE;
+    constexpr int group_size = num_heads / num_kv_heads;
+
+#if HAS_SCALE_INPUT
+#if CMFLA_Q_SCALED_BY_LOG2
+    float q_prescale_rt = scale * log2e;
+#else
+    float q_prescale_rt = scale;
+#endif
+#else
+    float q_prescale_rt = q_prescale;
+#endif
+
+    auto bh = cm_group_id(1);           // 0 .. batch*num_heads-1
+    auto b = bh / num_heads;
+    auto h = bh % num_heads;
+    auto hkv = h / group_size;
+
+    auto wg_id = cm_group_id(2);
+    auto wg_local_id = cm_local_id(2);
+    auto local_size = cm_local_size(2);
+    int wg_seq_len = local_size * q_step;
+    int q_start = wg_id * wg_seq_len + wg_local_id * q_step;
+
+    // Cache-only byte-size-per-element: 1 (uchar/int8) when KV_CACHE_COMPRESSION, else
+    // sizeof(half) (today's unchanged default) -- current's pitch/offset calls below deliberately
+    // keep using the 1-arg template form, which still defaults to sizeof(half) regardless of this
+    // macro.
+#if KV_CACHE_COMPRESSION
+    constexpr int kv_cache_elem_size = sizeof(uchar);
+    // Region A (quantized data) keeps the LOGICAL `head_size` pitch -- byte-identical addressing to
+    // the plain fp16 path, see this file's KV_CACHE_COMPRESSION doc comment. Only the PER-BATCH
+    // stride needs the ADJUSTED `head_size+4` width: that is the true total size of one batch's
+    // region-A+region-B chunk (see cache_head_size_for_batch_stride below).
+    constexpr int cache_head_size = head_size;
+    constexpr int cache_head_size_for_batch_stride = head_size + 4;
+#else
+    constexpr int kv_cache_elem_size = sizeof(half);
+    constexpr int cache_head_size = head_size;
+    constexpr int cache_head_size_for_batch_stride = head_size;
+#endif
+
+    uint q_seq_pitch = get_seq_pitch_bytes<Q_TRANSPOSE_ORDER>(q_len, num_heads, head_size);
+    uint k_seq_pitch_cache = get_seq_pitch_bytes<K_TRANSPOSE_ORDER, kv_cache_elem_size>(kv_len_cache, num_kv_heads, cache_head_size);
+    uint v_seq_pitch_cache = get_seq_pitch_bytes<V_TRANSPOSE_ORDER, kv_cache_elem_size>(kv_len_cache, num_kv_heads, cache_head_size);
+    uint k_seq_pitch_cur = get_seq_pitch_bytes<K_TRANSPOSE_ORDER>(kv_len_cur, num_kv_heads, head_size);
+    uint v_seq_pitch_cur = get_seq_pitch_bytes<V_TRANSPOSE_ORDER>(kv_len_cur, num_kv_heads, head_size);
+    uint o_seq_pitch = get_seq_pitch_bytes<OUTPUT_TRANSPOSE_ORDER>(q_len, num_heads, head_size);
+
+    uint q_batch_off = (uint)b * get_batch_byte_stride(q_len, num_heads, head_size);
+    uint k_batch_off_cache = (uint)b * get_batch_byte_stride(kv_len_cache, num_kv_heads, cache_head_size_for_batch_stride, kv_cache_elem_size);
+    uint v_batch_off_cache = (uint)b * get_batch_byte_stride(kv_len_cache, num_kv_heads, cache_head_size_for_batch_stride, kv_cache_elem_size);
+    uint k_batch_off_cur = (uint)b * get_batch_byte_stride(kv_len_cur, num_kv_heads, head_size);
+    uint v_batch_off_cur = (uint)b * get_batch_byte_stride(kv_len_cur, num_kv_heads, head_size);
+    uint o_batch_off = (uint)b * get_batch_byte_stride(q_len, num_heads, head_size);
+
+    uint q_off = q_batch_off + get_head_byte_offset<Q_TRANSPOSE_ORDER>(h, q_len, head_size)
+                 + (uint)q_start * q_seq_pitch;
+    uint k_off_cache = k_batch_off_cache + get_head_byte_offset<K_TRANSPOSE_ORDER, kv_cache_elem_size>(hkv, kv_len_cache, cache_head_size);
+    uint v_off_cache = v_batch_off_cache + get_head_byte_offset<V_TRANSPOSE_ORDER, kv_cache_elem_size>(hkv, kv_len_cache, cache_head_size);
+    uint k_off_cur = k_batch_off_cur + get_head_byte_offset<K_TRANSPOSE_ORDER>(hkv, kv_len_cur, head_size);
+    uint v_off_cur = v_batch_off_cur + get_head_byte_offset<V_TRANSPOSE_ORDER>(hkv, kv_len_cur, head_size);
+    uint o_off = o_batch_off + get_head_byte_offset<OUTPUT_TRANSPOSE_ORDER>(h, q_len, head_size)
+                 + (uint)q_start * o_seq_pitch;
+
+    int q_tokens = q_len - q_start;
+
+#if KV_CACHE_COMPRESSION
+    // NOTE: the early "this lane has no valid query tokens" return is NOT done here -- unlike the
+    // barrier-free sdpa_kernel_lsc_prefetch_2src (used instead when KV_CACHE_COMPRESSION==0, see
+    // the call site below), sdpa_kernel_lsc_2src_slm is barrier-pipelined (it calls
+    // sdpa_accumulate_kv_source_slm, same as block_sparse_attention_prefill.cm's
+    // KV_CACHE_COMPRESSION path), so every lane in a work-group must keep calling into it so every
+    // lane reaches the same cm_sbarrier/cm_fence/cm_barrier sequence, even lanes with zero (or
+    // negative) q_tokens -- see block_sparse_attention_prefill.cm's identical NOTE for the full
+    // deadlock rationale this mirrors. sdpa_kernel_lsc_2src_slm itself already clamps q_tokens_left
+    // to [0,q_step] and only skips its own Q-load / final O-store for an inactive lane -- it never
+    // skips the barrier pipeline -- so it's always safe to call unconditionally.
+
+    // Quad-buffered SLM K/V ring, shared across BOTH sources (cache then current) -- see
+    // sdpa_kernel_lsc_2src_slm's doc comment. No LUT SLM allocation needed -- int8 affine
+    // decode reads scale/zp directly from SVM inside load_slm_KV (cm_int8_kv_decode.hpp), same as
+    // K/V data itself.
+    constexpr int padded_head_size = (head_size + 16 - 1) / 16 * 16;
+    constexpr uint K_SLM_SIZE = (4 * kv_step * padded_head_size * sizeof(half));
+    constexpr uint V_SLM_SIZE = (4 * kv_step * padded_head_size * sizeof(half));
+    cm_slm_init(K_SLM_SIZE + V_SLM_SIZE);
+    auto slm_K = cm_slm_alloc(K_SLM_SIZE);
+    auto slm_V = cm_slm_alloc(V_SLM_SIZE);
+#endif
+
+    // sparse_block_mask row for this work-item's (batch,q_head,q_block), split at
+    // num_k_blocks_cache into the two sources' own sub-ranges (see cm_sdpa_common.hpp's
+    // sdpa_kernel_lsc_2src_slm/sdpa_kernel_lsc_prefetch_2src: each source indexes
+    // `kv_base >> sb_shift` relative to its own pointer, so the current source's pointer is
+    // pre-offset here by num_k_blocks_cache blocks).
+    int num_k_blocks_total = num_k_blocks_cache + num_k_blocks_cur;
+    svmptr_t sparse_mask_cache = 0;
+    svmptr_t sparse_mask_cur = 0;
+    if (sparse_block_mask) {
+        int q_block = q_start / SPARSE_BLOCK_SIZE;
+        if (q_block < num_q_blocks) {
+            uint mask_row_off = (uint)((b * num_heads + h) * num_q_blocks + q_block) * (uint)num_k_blocks_total;
+            sparse_mask_cache = reinterpret_cast<svmptr_t>((bool*)sparse_block_mask + mask_row_off);
+            sparse_mask_cur = reinterpret_cast<svmptr_t>((bool*)sparse_block_mask + mask_row_off + (uint)num_k_blocks_cache);
+        }
+    }
+
+#if KV_CACHE_COMPRESSION
+    // Work-group-uniform mask rows for the cache segment's barrier-pipelined skip-LOAD decision --
+    // only needed by sdpa_accumulate_kv_source_slm (current's segment is barrier-free via
+    // sdpa_accumulate_kv_source_prefetch and uses its own per-lane sparse_mask_cur row directly --
+    // see cm_sdpa_common.hpp's sdpa_kernel_lsc_2src_slm doc comment).
+#if SPARSE_BLOCK_SIZE == 128
+    // REQUIRED because sdpa_accumulate_kv_source_slm is barrier-pipelined: at
+    // SPARSE_BLOCK_SIZE==128, two different lanes in the same work-group can map to two different
+    // q_blocks and legitimately disagree about which KV chunks to skip -- see sdpa_kernel_lsc's own
+    // identical SPARSE_BLOCK_SIZE==128 doc comment for the full rationale this mirrors. Computed
+    // from wg_id (NOT q_start), so every lane in the work-group derives the exact same two row
+    // pointers.
+    svmptr_t sparse_mask_wg_lo_cache = 0, sparse_mask_wg_hi_cache = 0;
+    if (sparse_block_mask) {
+        int wg_q_block_lo = wg_id * (wg_seq_len / SPARSE_BLOCK_SIZE);
+        int wg_q_block_hi = wg_q_block_lo + 1;
+        if (wg_q_block_lo < num_q_blocks) {
+            uint off_lo = (uint)((b * num_heads + h) * num_q_blocks + wg_q_block_lo) * (uint)num_k_blocks_total;
+            sparse_mask_wg_lo_cache = reinterpret_cast<svmptr_t>((bool*)sparse_block_mask + off_lo);
+        }
+        if (wg_q_block_hi < num_q_blocks) {
+            uint off_hi = (uint)((b * num_heads + h) * num_q_blocks + wg_q_block_hi) * (uint)num_k_blocks_total;
+            sparse_mask_wg_hi_cache = reinterpret_cast<svmptr_t>((bool*)sparse_block_mask + off_hi);
+        }
+    }
+#else
+    svmptr_t sparse_mask_wg_lo_cache = 0, sparse_mask_wg_hi_cache = 0;
+#endif
+#endif
+
+    // Int8 cache scale/zp pointers: region B, immediately after region A within the SAME
+    // key_cache/value_cache buffer -- see this file's header comment. V's region B (and K's when
+    // BY_TOKEN) is head-major, TOKEN-CONTIGUOUS within a head: for this (batch, kv_head), region B's
+    // own per-head sub-range starts at `*_batch_off_cache + region_a_size_cache +
+    // hkv*region_b_head_stride_cache` and holds kv_len_cache consecutive packed (scale, zp)
+    // half-pairs, one per token. K's region B when BY_CHANNEL is instead head-major then GROUP-major
+    // then CHANNEL-contiguous within a group: `region_b_head_stride_cache` becomes
+    // `(kv_len_cache/16)*head_size*4` bytes (one packed pair per channel per 16-token group), and
+    // `load_slm_KV` (cm_sdpa_common.hpp) adds `(kv_pos/16)*head_size*4 + k*4` bytes on top of this
+    // same per-head base pointer to reach a given group+channel-chunk -- so either way
+    // sdpa_accumulate_kv_source_slm can fetch many consecutive metadata entries (tokens for
+    // BY_TOKEN, channels for BY_CHANNEL) with ONE vectorized block read.
+#if KV_CACHE_COMPRESSION
+    // kv_len_cache is this ring cache's fixed physical token-row capacity (static at graph-build
+    // time, see the core op's class doc comment), so it doubles as region A's token count here --
+    // no separate LK_CACHE JIT constant is needed on this (read) side, unlike the write kernel
+    // (block_sparse_attention_cache_write.cm), which has no equivalent runtime parameter.
+    uint region_a_size_cache = (uint)kv_len_cache * (uint)num_kv_heads * (uint)head_size;
+#if KV_CACHE_COMPRESSION == 2
+    uint region_b_head_stride_k_cache = (uint)(kv_len_cache / 16) * (uint)head_size * 4;
+#else
+    uint region_b_head_stride_k_cache = (uint)kv_len_cache * 4;
+#endif
+    uint region_b_head_stride_v_cache = (uint)kv_len_cache * 4;
+    svmptr_t k_region_b_base = reinterpret_cast<svmptr_t>((uint8_t*)key_cache + k_batch_off_cache + region_a_size_cache + hkv * region_b_head_stride_k_cache);
+    svmptr_t v_region_b_base = reinterpret_cast<svmptr_t>((uint8_t*)value_cache + v_batch_off_cache + region_a_size_cache + hkv * region_b_head_stride_v_cache);
+    svmptr_t k_scale_ptr_cache = k_region_b_base;
+    svmptr_t k_zp_ptr_cache = k_region_b_base + 2;
+    svmptr_t v_scale_ptr_cache = v_region_b_base;
+    svmptr_t v_zp_ptr_cache = v_region_b_base + 2;
+#else
+    svmptr_t k_scale_ptr_cache = 0, k_zp_ptr_cache = 0, v_scale_ptr_cache = 0, v_zp_ptr_cache = 0;
+#endif
+
+#if KV_CACHE_COMPRESSION
+    sdpa_kernel_lsc_2src_slm<num_heads, num_kv_heads, head_size, SPARSE_BLOCK_SIZE, KV_CACHE_COMPRESSION>(
+        slm_K,
+        slm_V,
+        wg_local_id,
+        local_size,
+        q_tokens,
+        q_seq_pitch,
+        reinterpret_cast<svmptr_t>((uint8_t*)query + q_off),
+        reinterpret_cast<svmptr_t>((uint8_t*)output + o_off),
+        kv_len_cache,
+        k_seq_pitch_cache,
+        v_seq_pitch_cache,
+        reinterpret_cast<svmptr_t>((uint8_t*)key_cache + k_off_cache),
+        reinterpret_cast<svmptr_t>((uint8_t*)value_cache + v_off_cache),
+        sparse_mask_cache,
+        sparse_mask_wg_lo_cache,
+        sparse_mask_wg_hi_cache,
+        k_scale_ptr_cache,
+        k_zp_ptr_cache,
+        v_scale_ptr_cache,
+        v_zp_ptr_cache,
+        kv_len_cur,
+        k_seq_pitch_cur,
+        v_seq_pitch_cur,
+        reinterpret_cast<svmptr_t>((uint8_t*)key_cur + k_off_cur),
+        reinterpret_cast<svmptr_t>((uint8_t*)value_cur + v_off_cur),
+        sparse_mask_cur,
+        o_seq_pitch,
+        q_prescale_rt);
+#else
+    // Barrier-free path: safe to early-return per-lane here (no SLM/barrier sharing -- see
+    // sdpa_kernel_lsc_prefetch_2src's doc comment in cm_sdpa_common.hpp; mirrors
+    // block_sparse_attention_prefill.cm's identical early-return for its own barrier-free
+    // KV_CACHE_COMPRESSION==0 branch).
+    if (q_tokens <= 0)
+        return;
+
+    sdpa_kernel_lsc_prefetch_2src<head_size, SPARSE_BLOCK_SIZE>(
+        wg_local_id,
+        q_tokens,
+        q_seq_pitch,
+        reinterpret_cast<svmptr_t>((uint8_t*)query + q_off),
+        reinterpret_cast<svmptr_t>((uint8_t*)output + o_off),
+        kv_len_cache,
+        k_seq_pitch_cache,
+        v_seq_pitch_cache,
+        reinterpret_cast<svmptr_t>((uint8_t*)key_cache + k_off_cache),
+        reinterpret_cast<svmptr_t>((uint8_t*)value_cache + v_off_cache),
+        sparse_mask_cache,
+        kv_len_cur,
+        k_seq_pitch_cur,
+        v_seq_pitch_cur,
+        reinterpret_cast<svmptr_t>((uint8_t*)key_cur + k_off_cur),
+        reinterpret_cast<svmptr_t>((uint8_t*)value_cur + v_off_cur),
+        sparse_mask_cur,
+        o_seq_pitch,
+        q_prescale_rt);
+#endif
+}
+
+}  // namespace KERNEL_NAME

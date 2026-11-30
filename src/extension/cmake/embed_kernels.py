@@ -2,14 +2,16 @@
 # Copyright (C) 2018-2026 Intel Corporation
 # SPDX-License-Identifier: Apache-2.0
 
-"""Embeds OpenCL kernel sources into a C++ header.
+"""Embeds OpenCL / CM kernel sources into a C++ header.
 
-A kernel source must be self-contained: a quoted include (`#include "..."`) is a build error, so a header can never
-be silently dropped. System includes (`#include <...>`) are kept.
+A kernel source must be self-contained once embedded. Every quoted include (`#include "..."`) is resolved against the
+directory of the including file and the --include-dir directories and inlined (recursively, once per file). An
+unresolved quoted include is a build error, so a header can never be silently dropped. System includes
+(`#include <...>`, e.g. <cm/cm.h>) are kept.
 
 For each kernel file `name.ext` the header defines
-    inline constexpr char <name>_<ext>[] = {...};          // source, NUL terminated
-    inline constexpr char <name>_<ext>_hash[] = "<sha256>"; // hash of the source
+    inline constexpr char <name>_<ext>[] = {...};          // expanded source, NUL terminated
+    inline constexpr char <name>_<ext>_hash[] = "<sha256>"; // hash of the expanded source
 If --hash-file or --hash-dir is given, the header also defines
     inline constexpr char sources_hash[] = "<sha256>";      // hash of all --hash-file / --hash-dir contents
 A --hash-dir is hashed recursively: every regular file contributes its path relative to the parent of the directory
@@ -26,14 +28,28 @@ import sys
 INCLUDE_RE = re.compile(r'^\s*#\s*include\s*"([^"]+)"\s*$')
 
 
-def read_source(path):
+def read_source(path, include_dirs, seen=None):
+    """Returns the source of `path` with every quoted include inlined (once per file)."""
+    seen = set() if seen is None else seen
+    out = []
     with open(path, "r", encoding="utf-8") as f:
-        source = f.read()
-    for line in source.splitlines():
-        m = INCLUDE_RE.match(line)
-        if m:
-            sys.exit(f"embed_kernels: {path} includes \"{m.group(1)}\"; kernel sources must be self-contained")
-    return source
+        for line in f:
+            m = INCLUDE_RE.match(line)
+            if not m:
+                out.append(line)
+                continue
+            inc = m.group(1)
+            candidates = [os.path.join(os.path.dirname(path), inc)] + [os.path.join(d, inc) for d in include_dirs]
+            resolved = next((os.path.normpath(c) for c in candidates if os.path.isfile(c)), None)
+            if resolved is None:
+                sys.exit(f"embed_kernels: {path} includes \"{inc}\", which is not found; kernel sources must be self-contained")
+            if resolved in seen:
+                continue
+            seen.add(resolved)
+            out.append(f"// ---- begin {inc} ----\n")
+            out.append(read_source(resolved, include_dirs, seen))
+            out.append(f"// ---- end {inc} ----\n")
+    return "".join(out)
 
 
 def hash_dir_entries(directory):
@@ -58,6 +74,8 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--out", required=True)
     parser.add_argument("--namespace", required=True)
+    parser.add_argument("--include-dir", action="append", default=[],
+                        help="directory searched for quoted includes of kernel sources (private kernel headers)")
     parser.add_argument("--require-symbol", action="append", default=[],
                         help="file:symbol pairs that must be present in the source")
     parser.add_argument("--hash-file", action="append", default=[],
@@ -79,7 +97,7 @@ def main():
         f"namespace {args.namespace} {{",
     ]
     for path in args.inputs:
-        source = read_source(path)
+        source = read_source(path, args.include_dir)
         for sym in required.get(os.path.basename(path), []):
             if sym not in source:
                 sys.exit(f"embed_kernels: required symbol '{sym}' not found in {path}")
