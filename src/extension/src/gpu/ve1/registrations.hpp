@@ -6,11 +6,15 @@
 
 #include <memory>
 
+#include "openvino/op/extension/ve1/block_sparse_attention.hpp"
+#include "openvino/op/extension/ve1/draft_block_mask.hpp"
 #include "openvino/op/extension/ve1/ext_scale_add.hpp"
 #include "openvino/pass/manager.hpp"
 #include "openvino/runtime/extension/gpu_extension_api.hpp"
 #include "ve1/passes/fuse_scale_add.hpp"
 #include "ve1/passes/fuse_scale_add_relu.hpp"
+#include "ve1/providers/block_sparse_attention_provider.hpp"
+#include "ve1/providers/draft_block_mask_provider.hpp"
 #include "ve1/providers/ext_scale_add_provider.hpp"
 
 // Everything the GPU side of the ve1 operations registers. The binder (binder/) calls these functions and knows
@@ -21,6 +25,9 @@ namespace ov::op::extension::gpu {
 inline bool bind_ve1_kernels(ov::intel_gpu::ext::IGpuKernelRegistry& registry) {
     bool ok = true;
     ok &= registry.register_provider(ve1::ExtScaleAdd::get_type_info_static(), std::make_shared<ExtScaleAddProvider>());
+    ok &= registry.register_provider(ve1::BlockSparseAttention::get_type_info_static(),
+                                     std::make_shared<BlockSparseAttentionProvider>());
+    ok &= registry.register_provider(ve1::DraftBlockMask::get_type_info_static(), std::make_shared<DraftBlockMaskProvider>());
     return ok;
 }
 

@@ -13,3 +13,27 @@ ops:
     gpu_provider: src/gpu/ve1/providers/ext_scale_add_provider.cpp
     spec: docs/ops/ext_scale_add.md
     tests: [tests/test_public_op.cpp, tests/test_provider_logic.cpp, tests/test_ext_scale_add_gpu.cpp]
+  - type: BlockSparseAttention
+    ve: 1
+    base: ov::op::Op
+    min_ov: 2027.0
+    legacy_aliases: [extension]
+    devices: [GPU]
+    status: flashvsr
+    header: include/openvino/op/extension/ve1/block_sparse_attention.hpp
+    source: src/ops/ve1/block_sparse_attention.cpp
+    gpu_provider: src/gpu/ve1/providers/block_sparse_attention_provider.cpp
+    spec: docs/ops/block_sparse_attention.md
+    tests: [tests/test_flashvsr_ops.cpp, tests/test_flashvsr_ops_gpu.cpp]
+  - type: DraftBlockMask
+    ve: 1
+    base: ov::op::Op
+    min_ov: 2027.0
+    legacy_aliases: [extension]
+    devices: [GPU]
+    status: flashvsr
+    header: include/openvino/op/extension/ve1/draft_block_mask.hpp
+    source: src/ops/ve1/draft_block_mask.cpp
+    gpu_provider: src/gpu/ve1/providers/draft_block_mask_provider.cpp
+    spec: docs/ops/draft_block_mask.md
+    tests: [tests/test_flashvsr_ops.cpp, tests/test_flashvsr_ops_gpu.cpp]

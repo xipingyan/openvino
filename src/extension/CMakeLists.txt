@@ -38,7 +38,19 @@ endif()
 # build time and regenerates the build system when a file is added or removed.
 #
 file(GLOB_RECURSE OV_EXT_SOURCES CONFIGURE_DEPENDS ${OV_EXT_ROOT}/src/*.cpp)
-file(GLOB_RECURSE OV_EXT_KERNELS CONFIGURE_DEPENDS ${OV_EXT_ROOT}/src/gpu/*/kernels/ocl/*.cl)
+file(GLOB_RECURSE OV_EXT_KERNELS CONFIGURE_DEPENDS ${OV_EXT_ROOT}/src/gpu/*/kernels/ocl/*.cl ${OV_EXT_ROOT}/src/gpu/*/kernels/cm/*.cm)
+# Private kernel headers (e.g. src/gpu/ve1/kernels/cm/include) are inlined into the kernels that include them. They are
+# part of src/, so they contribute to kernels::sources_hash as well.
+file(GLOB_RECURSE OV_EXT_KERNEL_HEADERS CONFIGURE_DEPENDS ${OV_EXT_ROOT}/src/gpu/*/kernels/*/include/*.hpp)
+set(embed_include_args)
+foreach(header IN LISTS OV_EXT_KERNEL_HEADERS)
+    get_filename_component(header_dir ${header} DIRECTORY)
+    list(APPEND embed_include_dirs ${header_dir})
+endforeach()
+list(REMOVE_DUPLICATES embed_include_dirs)
+foreach(dir IN LISTS embed_include_dirs)
+    list(APPEND embed_include_args --include-dir ${dir})
+endforeach()
 # Every file of the library (sources, headers, kernels) contributes to kernels::sources_hash.
 file(GLOB_RECURSE OV_EXT_HASH_INPUTS CONFIGURE_DEPENDS ${OV_EXT_ROOT}/src/* ${OV_EXT_ROOT}/include/*)
 
@@ -57,6 +69,7 @@ add_custom_command(
     COMMAND ${Python3_EXECUTABLE} ${OV_EXT_ROOT}/cmake/embed_kernels.py
             --out ${OV_EXT_EMBEDDED_HEADER}
             --namespace ov::op::extension::gpu::kernels
+            ${embed_include_args}
             --hash-dir ${OV_EXT_ROOT}/src
             --hash-dir ${OV_EXT_ROOT}/include
             ${OV_EXT_KERNELS}
