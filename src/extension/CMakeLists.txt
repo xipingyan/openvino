@@ -39,24 +39,46 @@ endif()
 set(OV_EXT_SOURCES
     ${OV_EXT_ROOT}/src/extension_entry.cpp
     ${OV_EXT_ROOT}/src/ops/ve1/ext_scale_add.cpp
+    ${OV_EXT_ROOT}/src/ops/ve1/block_sparse_attention.cpp
+    ${OV_EXT_ROOT}/src/ops/ve1/draft_block_mask.cpp
     ${OV_EXT_ROOT}/src/gpu/gpu_runtime_kernel_extension.cpp
     ${OV_EXT_ROOT}/src/gpu/providers/ext_scale_add_provider.cpp
+    ${OV_EXT_ROOT}/src/gpu/providers/block_sparse_attention_provider.cpp
+    ${OV_EXT_ROOT}/src/gpu/providers/draft_block_mask_provider.cpp
     ${OV_EXT_ROOT}/src/gpu/passes/fuse_scale_add.cpp)
 set(OV_EXT_HEADERS
     ${OV_EXT_ROOT}/include/openvino/op/extension/ve1/ext_scale_add.hpp
+    ${OV_EXT_ROOT}/include/openvino/op/extension/ve1/block_sparse_attention.hpp
+    ${OV_EXT_ROOT}/include/openvino/op/extension/ve1/draft_block_mask.hpp
     ${OV_EXT_ROOT}/src/ops/legacy_alias.hpp
+    ${OV_EXT_ROOT}/src/ops/common/block_sparse_attention_shape_inference.hpp
+    ${OV_EXT_ROOT}/src/ops/common/draft_block_mask_shape_inference.hpp
+    ${OV_EXT_ROOT}/src/ops/common/shape_infer_utils.hpp
+    ${OV_EXT_ROOT}/src/ops/reference/block_sparse_attention.hpp
+    ${OV_EXT_ROOT}/src/ops/reference/draft_block_mask.hpp
     ${OV_EXT_ROOT}/src/gpu/gpu_runtime_kernel_extension.hpp
     ${OV_EXT_ROOT}/src/gpu/providers/attribute_collector.hpp
+    ${OV_EXT_ROOT}/src/gpu/providers/cm_provider_utils.hpp
     ${OV_EXT_ROOT}/src/gpu/providers/ext_scale_add_provider.hpp
+    ${OV_EXT_ROOT}/src/gpu/providers/block_sparse_attention_provider.hpp
+    ${OV_EXT_ROOT}/src/gpu/providers/draft_block_mask_provider.hpp
     ${OV_EXT_ROOT}/src/gpu/passes/fuse_scale_add.hpp)
 
 #
 # Kernel sources -> self-contained C++ strings (+ content hash)
 #
 set(OV_EXT_KERNELS
-    ${OV_EXT_ROOT}/src/gpu/kernels/ocl/ext_scale_add.cl)
-# Include directories of private kernel headers (e.g. src/gpu/kernels/cm/include).
-set(OV_EXT_KERNEL_INCLUDE_DIRS)
+    ${OV_EXT_ROOT}/src/gpu/kernels/ocl/ext_scale_add.cl
+    ${OV_EXT_ROOT}/src/gpu/kernels/cm/block_sparse_attention_prefill.cm
+    ${OV_EXT_ROOT}/src/gpu/kernels/cm/block_sparse_attention_prefill_multisource.cm
+    ${OV_EXT_ROOT}/src/gpu/kernels/cm/block_sparse_attention_decode.cm
+    ${OV_EXT_ROOT}/src/gpu/kernels/cm/block_sparse_attention_decode_finalization.cm
+    ${OV_EXT_ROOT}/src/gpu/kernels/cm/block_sparse_attention_cache_write.cm
+    ${OV_EXT_ROOT}/src/gpu/kernels/cm/draft_block_mask_pool.cm
+    ${OV_EXT_ROOT}/src/gpu/kernels/cm/draft_block_mask_score_softmax.cm
+    ${OV_EXT_ROOT}/src/gpu/kernels/cm/draft_block_mask_topk_mask.cm)
+set(OV_EXT_KERNEL_INCLUDE_DIRS
+    ${OV_EXT_ROOT}/src/gpu/kernels/cm/include)
 set(OV_EXT_GENERATED_DIR ${CMAKE_CURRENT_BINARY_DIR}/generated)
 set(OV_EXT_EMBEDDED_HEADER ${OV_EXT_GENERATED_DIR}/embedded_kernels.hpp)
 
@@ -65,7 +87,11 @@ foreach(dir IN LISTS OV_EXT_KERNEL_INCLUDE_DIRS)
     list(APPEND embed_include_args --include-dir ${dir})
 endforeach()
 # Private kernel headers (explicit list, no GLOB). They are inlined into the embedded sources.
-set(OV_EXT_KERNEL_HEADERS)
+set(OV_EXT_KERNEL_HEADERS
+    ${OV_EXT_ROOT}/src/gpu/kernels/cm/include/rtext_bsa_attention_layout.hpp
+    ${OV_EXT_ROOT}/src/gpu/kernels/cm/include/rtext_cm_attention_common.hpp
+    ${OV_EXT_ROOT}/src/gpu/kernels/cm/include/rtext_cm_int8_kv_decode.hpp
+    ${OV_EXT_ROOT}/src/gpu/kernels/cm/include/rtext_cm_sdpa_common.hpp)
 # Every source and header of the library contributes to kernels::sources_hash (GpuExtensionBinder::content_hash),
 # so GPU compiled models cached with another version of the passes / providers are recompiled.
 set(embed_hash_args)

@@ -7,7 +7,10 @@ is an independent, extension-agnostic upstream candidate.
 
 | Id | Change | Files | Test | Status |
 |---|---|---|---|---|
-| — | — | — | — | — |
+| B1 | `RoPE::visit_attributes` misses `cos_sin_ndims` (silently lost on IR round trip) | `src/common/transformations/src/ov_ops/rotary_positional_embeddings.cpp` | `src/common/transformations/tests/ov_ops/rope_attributes_test.cpp` | local |
+| B2 | GPU: `Assign` state layout not synchronized after shape update | `src/plugins/intel_gpu/src/graph/primitive_inst.cpp`, `include/primitive_inst.h` | `src/plugins/intel_gpu/tests/functional/behavior/infer_request.cpp` | local |
+| B3 | MarkRMS fp32 | — | — | pending A/B |
+| B4 | MVN SIMD32 | — | — | pending A/B |
 
 ## O — infrastructure (extension SPI)
 

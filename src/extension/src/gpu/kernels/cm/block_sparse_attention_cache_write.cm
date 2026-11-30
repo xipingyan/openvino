@@ -1,0 +1,338 @@
+// Copyright (C) 2018-2026 Intel Corporation
+// SPDX-License-Identifier: Apache-2.0
+//
+
+// BlockSparseAttention KV-cache write-back -- ported from
+// aboutSHW/opencl/tests/sdpa_cm/kv_cache_write.cm (renamed from
+// block_sparse_attention_ring_write.cm to track aboutSHW's own "ring"->"cache" terminology
+// rename; the public op's `key_ring`/`value_ring` inputs were likewise later renamed to
+// `key_cache`/`value_cache` -- see ov::op::internal::BlockSparseAttention's class doc comment,
+// core/dev_api/openvino/op/block_sparse_attention.hpp). Copies `updates` (this chunk's own new
+// key_cur/value_cur, one whole `tokens_per_group`-token temporal group at a time) into `cache`
+// (`key_cache`/`value_cache` themselves) at the physical slot given by `write_indices[g]`, in
+// place, as a GPU-side side
+// effect of BlockSparseAttentionImpl's own multi-stage execution -- see
+// BlockSparseAttentionCacheWriteGenerator (block_sparse_attention.cpp, this kernel's C++
+// wrapper) for how it is dispatched strictly after the attention-compute stage via normal kernel
+// event chaining. One compiled/dispatched instance for K, one for V (same source, different
+// buffers/dims), matching the real primitive's `cache_write_k`/`cache_write_v` stages.
+//
+// Modeled on pa_kv_cache_update_ref.cm's "cache buffer is a plain writable pointer argument, no
+// declared op output" pattern, drastically simplified: this kernel only cares about `cache`'s flat
+// byte layout, not its logical OV shape.
+//
+// JIT constants: NUM_KV_HEADS, HEAD_SIZE (the LOGICAL per-head data width; CACHE_WRITE_DIM =
+// NUM_KV_HEADS*HEAD_SIZE is derived, not itself a JIT constant -- matches how
+// block_sparse_attention_prefill_multisource.cm derives its own per-head pitches from
+// NUM_KV_HEADS/HEAD_SIZE rather than taking a flat width directly), CACHE_COMPRESSION (default
+// 0=NONE/plain half, 1=BY_TOKEN, 2=BY_CHANNEL -- K only, see
+// BlockSparseAttentionCacheWriteGenerator::get_jit_constants(), which never emits
+// CACHE_COMPRESSION==2 for the V instance; GROUP_SIZE, default 16, the BY_CHANNEL quantization
+// group size, matching PagedAttention's `is_key_by_channel` convention). Every CACHE_COMPRESSION
+// variant (including plain fp16) additionally takes an `lk_cache` RUNTIME scalar (not a JIT constant
+// -- `cache`'s own Lk_cache dimension can be declared dynamic on the graph, so this is read fresh
+// every dispatch, same as prefill_multisource.cm's kv_len_cache) carrying the cache's total physical
+// token-row count (num_slots*tokens_per_group): the compressed variants need it to locate region B's
+// base offset/per-head stride (see REGION_B_BASE/REGION_B_HEAD_STRIDE below), and ALL variants use it
+// to bounds-check `write_indices[g]` before scatter-writing -- an out-of-range slot (corrupted index
+// tensor, stale host-side ring-buffer computation) must not write past `cache`'s allocated buffer.
+// GWS/LWS: see the three CACHE_COMPRESSION branches below (each documents its own dispatch).
+//
+// `updates` (key_cur/value_cur) is NEVER quantized here regardless of CACHE_COMPRESSION -- only
+// `cache` ever is, matching KV_CACHE_COMPRESSION's identical cache-only-quantization convention in
+// block_sparse_attention_prefill_multisource.cm and K_CACHE_COMPRESSION's in
+// draft_block_mask_pool.cm. When CACHE_COMPRESSION!=0, `cache` is `uchar`-typed and split into two
+// contiguous regions instead of interleaving a widened per-token entry: region A (`[LK_CACHE,
+// NUM_KV_HEADS, HEAD_SIZE]`, token-major/heads-interleaved, byte-identical addressing to the plain
+// fp16 path, the SAME for both modes) holds every token's quantized data; region B holds every
+// token's packed (scale, zero-point) half-pair, immediately after region A -- BY_TOKEN's region B is
+// `[NUM_KV_HEADS, LK_CACHE]`, head-major, TOKEN-CONTIGUOUS within a head; BY_CHANNEL's region B is
+// `[NUM_KV_HEADS, LK_CACHE/GROUP_SIZE, HEAD_SIZE]`, head-major then GROUP-major then
+// CHANNEL-CONTIGUOUS within a group -- either way a reader can fetch many consecutive metadata
+// entries (tokens for BY_TOKEN, channels for BY_CHANNEL) with one vectorized block read instead of
+// one scalar read at a time (see cm_sdpa_common.hpp's sdpa_accumulate_kv_source_slm, the reader this
+// feeds). There is no separate cache_scale/cache_zp parameter; `cache` still carries everything --
+// only the byte layout within it changed. Total buffer size is unchanged (LK_CACHE*NUM_KV_HEADS*
+// (HEAD_SIZE+4) bytes either way, independent of mode -- region B is always 4 bytes/token amortized:
+// BY_CHANNEL's region B is 4*HEAD_SIZE bytes per GROUP_SIZE-token group = 4 bytes/token average,
+// same total as BY_TOKEN's 4 bytes/token exactly), so this is purely an addressing change, not a
+// shape/ABI change. This differs from PagedAttention's own packing (scale/zp appended after a whole
+// head's per-BLOCK data) because this op's cache data region stays token-major with heads
+// interleaved, not head-major within a block -- only the metadata region adopts a head-major
+// arrangement.
+//
+// CACHE_COMPRESSION==1 (BY_TOKEN) quantization statistics are computed PER (kv_head, token) --
+// reducing across the HEAD_SIZE channel dimension; CACHE_COMPRESSION==2 (BY_CHANNEL) instead
+// computes them PER (kv_head, channel, GROUP_SIZE-token group) -- reducing across the GROUP_SIZE
+// token dimension, the opposite axis. Either way each written group's quantization is entirely
+// self-contained within that one group -- never spanning multiple kv heads, tokens (BY_TOKEN), or
+// quantization groups (BY_CHANNEL) -- unlike PagedAttention's per-token incremental cache update
+// (pa_kv_cache_update_ref.cm's process_quantization_per_token), there is no "stale tail /
+// requantize" merge against previously-written neighboring tokens to do. BY_CHANNEL's write
+// granularity (tokens_per_group, asserted host-side to be a multiple of GROUP_SIZE) always aligns
+// with a whole number of GROUP_SIZE-token groups -- FlashVSR's own block_s==128 chunking guarantees
+// this (128 is a multiple of 16) -- so no group is ever split across two separate write calls either.
+// The max/min -> scale/zp affine-quant math below is the same proven formula
+// pa_kv_cache_update_ref.cm's process_quantization_per_token uses, applied along whichever axis the
+// mode calls for.
+#include <cm/cm.h>
+#include <cm/cmtl.h>
+
+#ifndef ATTR
+#define ATTR [[type("svmptr_t")]]
+#endif
+
+#ifndef CACHE_COMPRESSION
+#define CACHE_COMPRESSION 0
+#endif
+static_assert(CACHE_COMPRESSION == 0 || CACHE_COMPRESSION == 1 || CACHE_COMPRESSION == 2,
+              "block_sparse_attention_cache_write.cm implements CACHE_COMPRESSION 0 (NONE), 1 "
+              "(BY_TOKEN), or 2 (BY_CHANNEL, K only -- see BlockSparseAttentionCacheWriteGenerator, "
+              "which never emits CACHE_COMPRESSION==2 for the V instance).");
+#ifndef GROUP_SIZE
+#define GROUP_SIZE 16
+#endif
+
+// This kernel source is compiled twice per BlockSparseAttentionImpl instance (K, V -- see
+// BlockSparseAttentionCacheWriteGenerator's cache_write_k/cache_write_v stages) with a different
+// KERNEL_NAME each time, and the two entry points are routinely batched into ONE clBuildProgram
+// call by this plugin's kernel-build infrastructure (same mechanism documented in
+// draft_block_mask_pool.cm). CACHE_WRITE_DIM must therefore live inside a namespace scoped to this
+// kernel's own KERNEL_NAME -- otherwise it would be defined at global scope twice across the
+// batched K/V instances and fail to build with a redefinition error.
+namespace KERNEL_NAME {
+
+// `updates`' (key_cur/value_cur, never compressed) per-token pitch -- always the LOGICAL,
+// unadjusted width. `cache`'s own region-A (quantized data) per-token pitch is IDENTICAL to this
+// when CACHE_COMPRESSION==1 -- see this file's header comment -- so no separate "adjusted" pitch is
+// needed for the data region any more (only region B's addressing differs from region A's).
+constexpr uint CACHE_WRITE_DIM = (uint)NUM_KV_HEADS * (uint)HEAD_SIZE;
+
+#if CACHE_COMPRESSION == 0
+
+// Plain fp16 scatter-copy -- GWS match to the previous RING_WRITE_DIM-based kernel this replaces
+// (signature now also takes `lk_cache` for the slot bounds-check below). GWS: [CACHE_WRITE_DIM/16,
+// tokens_per_group, n_new], LWS: [1,1,1] -- each work item copies one 16-element channel chunk of one
+// token of one group.
+extern "C" _GENX_MAIN_ void KERNEL_NAME(
+    const half* updates [[type("svmptr_t")]],        // [n_new, tokens_per_group, CACHE_WRITE_DIM]
+    const int32_t* write_indices [[type("svmptr_t")]], // [n_new]
+    half* cache [[type("svmptr_t")]],                 // [num_slots, tokens_per_group, CACHE_WRITE_DIM], in-place
+    uint32_t tokens_per_group,
+    uint32_t n_new,
+    // The cache's total physical slot count (num_slots), needed to bounds-check `slot` below -- a
+    // RUNTIME scalar for the same reason the compressed variants' lk_cache is (see this file's header
+    // comment): `cache`'s own Lk_cache dimension can be declared dynamic on the graph.
+    uint32_t lk_cache) {
+    uint c = cm_group_id(0) * 16;
+    uint t = cm_group_id(1);
+    uint g = cm_group_id(2);
+
+    int slot = write_indices[g];
+    // Out-of-range `slot` (corrupted write_indices tensor, stale host-side ring-buffer computation)
+    // must not scatter-write past `cache`'s allocated buffer -- drop the work item instead of
+    // wrapping/overflowing the destination offset below. Written as a division, not
+    // `(uint)slot * tokens_per_group >= lk_cache`: an abnormally large `slot` (e.g. 0x40000000)
+    // would overflow that 32-bit multiplication and wrap around to a small product that wrongly
+    // passes the check, defeating the guard entirely; division cannot overflow the same way. Relies
+    // on `lk_cache` being an exact multiple of `tokens_per_group` (true by construction -- the cache
+    // is always sized in whole `tokens_per_group`-token slots) and `tokens_per_group > 0`
+    // (guaranteed by `BlockSparseAttentionCacheWriteGenerator`'s own dispatch sizing), so the floor
+    // division below never rejects a legitimately in-range slot.
+    if (slot < 0 || (uint)slot >= lk_cache / tokens_per_group) {
+        return;
+    }
+
+    uint src_off = ((uint)g * tokens_per_group + t) * CACHE_WRITE_DIM + c;
+    uint dst_off = ((uint)slot * tokens_per_group + t) * CACHE_WRITE_DIM + c;
+
+    vector<half, 16> v;
+    v.format<int>() = cm_ptr_load<int, 8>((int*)updates, src_off * (uint)sizeof(half));
+    cm_ptr_store<int, 8>((int*)cache, dst_off * (uint)sizeof(half), v.format<int>());
+}
+
+#elif CACHE_COMPRESSION == 1  // BY_TOKEN
+
+// Int8 scatter-quantize. `updates` stays half, read at the LOGICAL (unadjusted) CACHE_WRITE_DIM
+// pitch; `cache` is int8-packed and split into region A (quantized data) + region B (scale/zp) --
+// see this file's header comment. No separate cache_scale/cache_zp parameter.
+//
+// GWS/LWS: [NUM_KV_HEADS, tokens_per_group, n_new], LWS=[1,1,1] -- one work item quantizes one
+// HEAD_SIZE-wide (kv_head, token) row.
+extern "C" _GENX_MAIN_ void KERNEL_NAME(
+    const half* updates [[type("svmptr_t")]],          // [n_new, tokens_per_group, CACHE_WRITE_DIM]
+    const int32_t* write_indices [[type("svmptr_t")]],  // [n_new]
+    // Region A: [lk_cache, NUM_KV_HEADS, HEAD_SIZE] uchar, token-major/heads-interleaved, in-place.
+    // Region B: [NUM_KV_HEADS, lk_cache] packed half-pairs (scale, zp), immediately after region A.
+    uchar* cache [[type("svmptr_t")]],
+    uint32_t tokens_per_group,
+    uint32_t n_new,
+    // The cache's total physical token-row count (num_slots*tokens_per_group), needed to locate
+    // region B's base offset/per-head stride -- see this file's header comment. A RUNTIME scalar
+    // (not a JIT constant): `cache`'s own Parameter dimension can be declared dynamic on the graph
+    // (shape-specialized kernel builds would otherwise risk baking in a stale value if this were
+    // read once at kernel-build time instead of fresh on every dispatch -- see
+    // BlockSparseAttentionCacheWriteGenerator's identical rationale for kv_len_cache on the read side).
+    uint32_t lk_cache) {
+    uint hkv = cm_group_id(0);
+    uint t = cm_group_id(1);
+    uint g = cm_group_id(2);
+    int slot = write_indices[g];
+    // Out-of-range `slot` (corrupted write_indices tensor, stale host-side ring-buffer computation)
+    // must not scatter-write past `cache`'s allocated buffer -- drop the work item instead of
+    // wrapping/overflowing the destination offsets below. Division, not multiplication, to avoid a
+    // 32-bit overflow wrap-around on an abnormally large `slot` silently passing the check -- see
+    // the fp16 kernel above for the full rationale.
+    if (slot < 0 || (uint)slot >= lk_cache / tokens_per_group) {
+        return;
+    }
+
+    constexpr int HEAD_SIZE_C = HEAD_SIZE;
+    // Region A size (all lk_cache tokens x NUM_KV_HEADS heads x HEAD_SIZE quantized bytes) doubles
+    // as region B's base offset -- see this file's header comment. Region B's per-head stride is
+    // lk_cache*4 (one packed half-pair per token, token-contiguous within a head).
+    uint region_b_base = lk_cache * (uint)NUM_KV_HEADS * (uint)HEAD_SIZE_C;
+    uint region_b_head_stride = lk_cache * 4;
+
+    vector<half, HEAD_SIZE_C> row;
+    uint src_off = ((uint)g * tokens_per_group + t) * CACHE_WRITE_DIM + hkv * (uint)HEAD_SIZE_C;
+    row.format<int>() = cm_ptr_load<int, HEAD_SIZE_C / 2>((int*)updates, src_off * (uint)sizeof(half));
+
+    half max_val = cm_reduced_max<half>(row);
+    half min_val = cm_reduced_min<half>(row);
+    half qrange = max_val - min_val;
+    // Small-range guard, ported scalar-wise from `pa_kv_cache_update_ref.cm`'s
+    // `process_quantization_per_channel` (itself from the OCL impl's
+    // `quantize_and_save_by_channel_block_with_requantize`): avoid +-INF scale/zp when qrange is
+    // tiny-but-nonzero and the row's values sit far from zero (e.g. a near-flat/low-variance row)
+    // -- that would otherwise poison every subsequent dequant of this entry and, via online-softmax
+    // accumulation, the whole attention row that reads it. The exact-qrange==0 case is still routed
+    // to scale=1.0 directly, matching PA's `mask`-based override of the bumped-qrange result.
+    const bool qrange_is_zero = (qrange == (half)0.0f);
+    float min_range = ((float)max_val < 0.0f ? -(float)max_val : (float)max_val) * 0.1f;
+    float adjust_val = min_range > 1.0f ? min_range : 1.0f;
+    float qrange_f = (float)qrange;
+    if (qrange_f <= min_range) {
+        qrange_f += adjust_val;
+    }
+    float scale_val = qrange_is_zero ? 1.0f : 255.0f / qrange_f;
+    half zp_val = (half)((0.0f - (float)min_val) * scale_val);
+    vector<half, HEAD_SIZE_C> q = cm_mul<half>(row, (half)scale_val) + zp_val;
+    q = cm_min<half>(cm_max<half>(q, (half)0.0f), (half)255.0f);
+    vector<uchar, HEAD_SIZE_C> q_u8 = cm_rnde<uchar, HEAD_SIZE_C>(q);
+
+    // Region A: same addressing as the plain fp16 path (token-major, heads-interleaved, logical
+    // HEAD_SIZE pitch) -- see CACHE_WRITE_DIM's doc comment above its declaration.
+    uint dst_tok = (uint)slot * tokens_per_group + t;
+    uint dataA_off = dst_tok * CACHE_WRITE_DIM + hkv * (uint)HEAD_SIZE_C;
+    cm_ptr_store<int, HEAD_SIZE_C / 4>((int*)cache, dataA_off * (uint)sizeof(uchar), q_u8.format<int>());
+
+    // Region B: head-major, token-contiguous -- read back by cm_sdpa_common.hpp's
+    // sdpa_accumulate_kv_source_slm at the identical offset via a vectorized block read.
+    uint metaB_off = region_b_base + hkv * region_b_head_stride + dst_tok * 4;
+    half* scale_ptr = (half*)(cache + metaB_off);
+    scale_ptr[0] = (half)(1.0f / scale_val);
+    scale_ptr[1] = zp_val;
+}
+
+#elif CACHE_COMPRESSION == 2  // BY_CHANNEL, K only -- see this file's header comment
+
+// Int8 scatter-quantize, BY_CHANNEL: one scale/zp pair per channel, shared across a whole
+// GROUP_SIZE-token group (the opposite reduction axis from CACHE_COMPRESSION==1's per-token
+// reduction across HEAD_SIZE_C channels). `updates` stays half, read at the LOGICAL (unadjusted)
+// CACHE_WRITE_DIM pitch; `cache` is int8-packed and split into region A (quantized data) + region B
+// (scale/zp, head-major/GROUP-major/CHANNEL-contiguous) -- see this file's header comment.
+//
+// GWS/LWS: [NUM_KV_HEADS, tokens_per_group/GROUP_SIZE, n_new], LWS=[1,1,1] -- one work item
+// quantizes one whole GROUP_SIZE-token group of one (kv_head, slot). Relies on tokens_per_group
+// always being a multiple of GROUP_SIZE (asserted host-side in
+// BlockSparseAttentionCacheWriteGenerator::get_dispatch_data_func() -- FlashVSR's own block_s==128
+// chunking guarantees this), so the destination's own GROUP_SIZE-token range never straddles a
+// write_indices-selected slot boundary either (any multiple of a multiple of GROUP_SIZE is itself a
+// multiple of GROUP_SIZE).
+extern "C" _GENX_MAIN_ void KERNEL_NAME(
+    const half* updates [[type("svmptr_t")]],          // [n_new, tokens_per_group, CACHE_WRITE_DIM]
+    const int32_t* write_indices [[type("svmptr_t")]],  // [n_new]
+    // Region A: [lk_cache, NUM_KV_HEADS, HEAD_SIZE] uchar, token-major/heads-interleaved, in-place.
+    // Region B: [NUM_KV_HEADS, lk_cache/GROUP_SIZE, HEAD_SIZE] packed half-pairs (scale, zp),
+    // immediately after region A.
+    uchar* cache [[type("svmptr_t")]],
+    uint32_t tokens_per_group,
+    uint32_t n_new,
+    uint32_t lk_cache) {
+    uint hkv = cm_group_id(0);
+    uint group_in_call = cm_group_id(1);
+    uint g = cm_group_id(2);
+    int slot = write_indices[g];
+    // Out-of-range `slot` (corrupted write_indices tensor, stale host-side ring-buffer computation)
+    // must not scatter-write past `cache`'s allocated buffer -- drop the work item instead of
+    // wrapping/overflowing the destination offsets below. Division, not multiplication, to avoid a
+    // 32-bit overflow wrap-around on an abnormally large `slot` silently passing the check -- see
+    // the fp16 kernel above for the full rationale.
+    if (slot < 0 || (uint)slot >= lk_cache / tokens_per_group) {
+        return;
+    }
+
+    constexpr int HEAD_SIZE_C = HEAD_SIZE;
+    // Region A size doubles as region B's base offset, same as CACHE_COMPRESSION==1 -- see this
+    // file's header comment. Region B's per-head stride is (lk_cache/GROUP_SIZE)*HEAD_SIZE_C*4 (one
+    // packed half-pair per channel per GROUP_SIZE-token group).
+    uint region_b_base = lk_cache * (uint)NUM_KV_HEADS * (uint)HEAD_SIZE_C;
+    uint region_b_head_stride = (lk_cache / (uint)GROUP_SIZE) * (uint)HEAD_SIZE_C * 4;
+
+    uint src_tok_base = (uint)g * tokens_per_group + group_in_call * (uint)GROUP_SIZE;
+    uint dst_tok_base = (uint)slot * tokens_per_group + group_in_call * (uint)GROUP_SIZE;
+    uint dst_group = dst_tok_base / (uint)GROUP_SIZE;
+    uint metaB_group_off = region_b_base + hkv * region_b_head_stride + dst_group * (uint)HEAD_SIZE_C * 4;
+
+    for (int c = 0; c < HEAD_SIZE_C; c++) {
+        vector<half, GROUP_SIZE> col;
+#pragma unroll
+        for (int t = 0; t < GROUP_SIZE; t++) {
+            uint src_off = (src_tok_base + (uint)t) * CACHE_WRITE_DIM + hkv * (uint)HEAD_SIZE_C + (uint)c;
+            col[t] = updates[src_off];
+        }
+
+        half max_val = cm_reduced_max<half>(col);
+        half min_val = cm_reduced_min<half>(col);
+        half qrange = max_val - min_val;
+        // Small-range guard, ported scalar-wise from `pa_kv_cache_update_ref.cm`'s
+        // `process_quantization_per_channel` (itself from the OCL impl's
+        // `quantize_and_save_by_channel_block_with_requantize`): avoid +-INF scale/zp when qrange is
+        // tiny-but-nonzero and the column's values sit far from zero (e.g. a near-flat,
+        // low-temporal-variance channel over this GROUP_SIZE-token window -- far more likely here
+        // than in CACHE_COMPRESSION==1's 128-channel reduction, since reducing across only 16
+        // samples of a SINGLE channel is much more exposed to near-zero local variance) -- that
+        // would otherwise poison every subsequent dequant of this (channel, group) and, via
+        // online-softmax accumulation, the whole attention row that reads it. The exact-qrange==0
+        // case is still routed to scale=1.0 directly, matching PA's `mask`-based override of the
+        // bumped-qrange result.
+        const bool qrange_is_zero = (qrange == (half)0.0f);
+        float min_range = ((float)max_val < 0.0f ? -(float)max_val : (float)max_val) * 0.1f;
+        float adjust_val = min_range > 1.0f ? min_range : 1.0f;
+        float qrange_f = (float)qrange;
+        if (qrange_f <= min_range) {
+            qrange_f += adjust_val;
+        }
+        float scale_val = qrange_is_zero ? 1.0f : 255.0f / qrange_f;
+        half zp_val = (half)((0.0f - (float)min_val) * scale_val);
+        vector<half, GROUP_SIZE> q = cm_mul<half>(col, (half)scale_val) + zp_val;
+        q = cm_min<half>(cm_max<half>(q, (half)0.0f), (half)255.0f);
+        vector<uchar, GROUP_SIZE> q_u8 = cm_rnde<uchar, GROUP_SIZE>(q);
+
+#pragma unroll
+        for (int t = 0; t < GROUP_SIZE; t++) {
+            uint dataA_off = (dst_tok_base + (uint)t) * CACHE_WRITE_DIM + hkv * (uint)HEAD_SIZE_C + (uint)c;
+            cache[dataA_off] = q_u8[t];
+        }
+
+        uint metaB_off = metaB_group_off + (uint)c * 4;
+        half* scale_ptr = (half*)(cache + metaB_off);
+        scale_ptr[0] = (half)(1.0f / scale_val);
+        scale_ptr[1] = zp_val;
+    }
+}
+
+#endif  // CACHE_COMPRESSION
+
+}  // namespace KERNEL_NAME
