@@ -7,11 +7,10 @@
 // key/value, split-KV partitions with per-partition exp_sums/max_logits/tmp_out outputs consumed
 // by the paired finalization kernel (block_sparse_attention_decode_finalization.cm).
 //
-// Note: unlike the prefill kernel, this decode path has NO block_mask/sparse-block support --
-// BlockSparseAttentionImpl only routes here for Lq==1 calls and always runs it fully dense,
-// mirroring the same asymmetry already present in this codebase's PagedAttention CM
-// implementation (its XAttention block-sparsity lives only in the multi-token path; the
-// single-token/small-q paths never reference SPARSE_BLOCK_SIZE either).
+// Block mask: when SPARSE_BLOCK_SIZE > 1 the kernel skips the 16-token chunks of masked KV blocks
+// (block_mask [B,Hq,1,num_k_blocks], 1=keep 0=skip), so decode follows the same block-sparse semantics
+// as the prefill kernel and the op reference. CMFLA_IS_CAUSAL keeps the op's top-left aligned causal
+// semantics (`j > i` is dropped): the single query row (i == 0) only attends key 0.
 //
 // Reuses cm_attention_common.hpp's DPAS precision (CM_PRECISION_HF), Q pre-scale constants
 // (q_prescale/log2e), and the LSC transpose/VNNI load *mechanisms* already proven in
@@ -33,6 +32,12 @@
 #ifndef CMFLA_KV_PARTITION_SIZE
 #define CMFLA_KV_PARTITION_SIZE 256
 #endif
+#ifndef SPARSE_BLOCK_SIZE
+#define SPARSE_BLOCK_SIZE 1
+#endif
+#ifndef CMFLA_IS_CAUSAL
+#define CMFLA_IS_CAUSAL 0
+#endif
 
 namespace KERNEL_NAME {
 
@@ -52,7 +57,12 @@ _GENX_MAIN_ void KERNEL_NAME(
     float* exp_sums [[type("svmptr_t")]],    // [B,Hq,1,num_partitions]
     float* max_logits [[type("svmptr_t")]],  // [B,Hq,1,num_partitions]
     half* tmp_out [[type("svmptr_t")]],      // [B,Hq,1,num_partitions,D]
-    int kv_len) {
+    int kv_len
+#if SPARSE_BLOCK_SIZE > 1
+    , bool* sparse_block_mask [[type("svmptr_t")]]  // [B,Hq,1,num_k_blocks]
+    , int num_k_blocks
+#endif
+    ) {
     constexpr int num_heads = CMFLA_NUM_HEADS;
     constexpr int num_kv_heads = CMFLA_NUM_KV_HEADS;
     constexpr int head_size = CMFLA_HEAD_SIZE;
@@ -67,11 +77,30 @@ _GENX_MAIN_ void KERNEL_NAME(
     auto hkv = h / group_size;
     auto p = cm_group_id(2);            // partition index; one WG per partition (LWS=[1,1,1])
 
+    // Partitions are laid out over the full kv_len (num_partitions below) so that the finalization
+    // kernel sees one entry per partition; causal decode only keeps key 0.
+    const int kv_total = kv_len;
+#if CMFLA_IS_CAUSAL
+    if (kv_len > 1) kv_len = 1;
+#endif
+
     int kv_start = p * KV_PARTITION_SIZE;
-    if (kv_start >= kv_len) return;
+    int num_partitions = (kv_total + KV_PARTITION_SIZE - 1) / KV_PARTITION_SIZE;
+    uint out_idx = (uint)bh * num_partitions + p;
+    if (kv_start >= kv_len) {
+        // Empty partition (causal decode): contributes nothing to the finalization merge.
+        exp_sums[out_idx] = 0.0f;
+        max_logits[out_idx] = -3.4e38f;
+        half* empty_out = tmp_out + (uint64_t)out_idx * head_size;
+        #pragma unroll
+        for (int k = 0; k < head_size; k += REG_N) {
+            vector<half, REG_N> zero = 0;
+            cm_svm_block_write<half, REG_N>((svmptr_t)(empty_out + k), zero);
+        }
+        return;
+    }
     int kv_count = kv_len - kv_start;
     if (kv_count > KV_PARTITION_SIZE) kv_count = KV_PARTITION_SIZE;
-    int num_partitions = (kv_len + KV_PARTITION_SIZE - 1) / KV_PARTITION_SIZE;
 
 #if HAS_SCALE_INPUT
 #if CMFLA_Q_SCALED_BY_LOG2
@@ -83,17 +112,17 @@ _GENX_MAIN_ void KERNEL_NAME(
     float q_prescale_rt = q_prescale;
 #endif
 
-    uint k_seq_pitch = get_seq_pitch_bytes<K_TRANSPOSE_ORDER>(kv_len, num_kv_heads, head_size);
-    uint v_seq_pitch = get_seq_pitch_bytes<V_TRANSPOSE_ORDER>(kv_len, num_kv_heads, head_size);
+    uint k_seq_pitch = get_seq_pitch_bytes<K_TRANSPOSE_ORDER>(kv_total, num_kv_heads, head_size);
+    uint v_seq_pitch = get_seq_pitch_bytes<V_TRANSPOSE_ORDER>(kv_total, num_kv_heads, head_size);
 
     uint q_batch_off = (uint)b * get_batch_byte_stride(1, num_heads, head_size);
-    uint k_batch_off = (uint)b * get_batch_byte_stride(kv_len, num_kv_heads, head_size);
-    uint v_batch_off = (uint)b * get_batch_byte_stride(kv_len, num_kv_heads, head_size);
+    uint k_batch_off = (uint)b * get_batch_byte_stride(kv_total, num_kv_heads, head_size);
+    uint v_batch_off = (uint)b * get_batch_byte_stride(kv_total, num_kv_heads, head_size);
 
     uint q_off = q_batch_off + get_head_byte_offset<Q_TRANSPOSE_ORDER>(h, 1, head_size);
-    uint k_off = k_batch_off + get_head_byte_offset<K_TRANSPOSE_ORDER>(hkv, kv_len, head_size)
+    uint k_off = k_batch_off + get_head_byte_offset<K_TRANSPOSE_ORDER>(hkv, kv_total, head_size)
                  + (uint)kv_start * k_seq_pitch;
-    uint v_off = v_batch_off + get_head_byte_offset<V_TRANSPOSE_ORDER>(hkv, kv_len, head_size)
+    uint v_off = v_batch_off + get_head_byte_offset<V_TRANSPOSE_ORDER>(hkv, kv_total, head_size)
                  + (uint)kv_start * v_seq_pitch;
 
     half* q_ptr = (half*)((uint8_t*)query + q_off);
@@ -123,7 +152,17 @@ _GENX_MAIN_ void KERNEL_NAME(
     float cur_sum = 0.0f;
     matrix<float, padded_head_size/REG_N, REG_N> rO = 0;
 
+#if SPARSE_BLOCK_SIZE > 1
+    static_assert(SPARSE_BLOCK_SIZE % REG_N == 0, "a 16-token chunk must not straddle two mask blocks");
+    const bool* mask_row = (const bool*)sparse_block_mask + (uint)bh * (uint)num_k_blocks;
+#endif
+
     for (int kv_pos = 0; kv_pos < kv_count; kv_pos += REG_N) {
+#if SPARSE_BLOCK_SIZE > 1
+        // Masked block: the chunk contributes nothing (no score, no softmax denominator). Skipping it leaves
+        // cur_max/cur_sum/rO untouched, which is exactly the online-softmax state without these keys.
+        if (!mask_row[(uint)(kv_start + kv_pos) / SPARSE_BLOCK_SIZE]) continue;
+#endif
         b2dK.set_block_y(kv_pos);
         vector<float, REG_N> St;
         matrix<half, padded_head_size/REG_K, REG_K*REG_N> rK;
@@ -181,7 +220,6 @@ _GENX_MAIN_ void KERNEL_NAME(
         }
     }
 
-    uint out_idx = (uint)bh * num_partitions + p;
     exp_sums[out_idx] = cur_sum;
     max_logits[out_idx] = cur_max;
 

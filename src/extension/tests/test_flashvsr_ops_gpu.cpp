@@ -133,6 +133,7 @@ struct BsaCase {
     std::vector<int32_t> write_indices;  // non-empty: fused cache write-back
     bool compressed = false;
     bool by_channel = false;
+    bool causal = false;
     uint32_t seed = 1;
 };
 
@@ -160,9 +161,9 @@ std::shared_ptr<ov::Model> make_bsa_model(const BsaCase& c) {
         if (c.has_scale) {
             auto s = param(ov::element::f16, ov::PartialShape{}, "scale");
             params.push_back(s);
-            op = std::make_shared<BlockSparseAttention>(q, k, v, mask, s, c.block, c.block, false);
+            op = std::make_shared<BlockSparseAttention>(q, k, v, mask, s, c.block, c.block, c.causal);
         } else {
-            op = std::make_shared<BlockSparseAttention>(q, k, v, mask, c.block, c.block, false);
+            op = std::make_shared<BlockSparseAttention>(q, k, v, mask, c.block, c.block, c.causal);
         }
     } else {
         const auto cache_et = c.compressed ? ov::element::u8 : ov::element::f16;
@@ -193,9 +194,10 @@ std::shared_ptr<ov::Model> make_bsa_model(const BsaCase& c) {
                 BlockSparseAttention>(q, kc, vc, kn, vn, mask, wi, c.block, c.block, false, true, c.by_channel);
         } else if (s) {
             op = std::make_shared<
-                BlockSparseAttention>(q, kc, vc, kn, vn, mask, s, c.block, c.block, false, c.by_channel);
+                BlockSparseAttention>(q, kc, vc, kn, vn, mask, s, c.block, c.block, c.causal, c.by_channel);
         } else {
-            op = std::make_shared<BlockSparseAttention>(q, kc, vc, kn, vn, mask, c.block, c.block, false, c.by_channel);
+            op = std::make_shared<
+                BlockSparseAttention>(q, kc, vc, kn, vn, mask, c.block, c.block, c.causal, c.by_channel);
         }
     }
     return std::make_shared<ov::Model>(ov::OutputVector{op}, params);
@@ -256,7 +258,7 @@ std::vector<ov::float16> bsa_reference(const BsaCase& c, const BsaData& d) {
                                                                       c.block,
                                                                       c.block,
                                                                       d.scale,
-                                                                      false);
+                                                                      c.causal);
     return out;
 }
 
@@ -517,6 +519,59 @@ TEST_F(BlockSparseAttentionGpu, SingleSourceDecode) {
     c.Lq = 1;
     c.Lk = 512;
     run(c);
+}
+
+TEST_F(BlockSparseAttentionGpu, SingleSourceDecodeSparseBlock) {
+    BsaCase c;
+    c.multisource = false;
+    c.Lq = 1;
+    c.Lk = 600;  // 5 key blocks of 128, last one partial; 3 split-KV partitions
+    // [B=1, Hq=2, 1, 5]: the decode kernel must skip the masked key blocks like the reference
+    c.mask = {1, 0, 1, 0, 1, 0, 1, 1, 0, 0};
+    run(c);
+}
+
+TEST_F(BlockSparseAttentionGpu, SingleSourceDecodeAllMasked) {
+    BsaCase c;
+    c.multisource = false;
+    c.Lq = 1;
+    c.Lk = 512;
+    c.mask = std::vector<uint8_t>(2 * 4, 0);  // no attended key: zero output, no NaN
+    run(c);
+}
+
+TEST_F(BlockSparseAttentionGpu, SingleSourceDecodeCausal) {
+    BsaCase c;
+    c.multisource = false;
+    c.causal = true;  // top-left aligned: the single query row only attends key 0
+    c.Lq = 1;
+    c.Lk = 512;
+    run(c);
+}
+
+TEST_F(BlockSparseAttentionGpu, SingleSourcePrefillCausal) {
+    BsaCase c;
+    c.multisource = false;
+    c.causal = true;
+    c.Lq = 256;
+    c.Lk = 256;
+    run(c);
+}
+
+TEST_F(BlockSparseAttentionGpu, SingleSourcePrefillCausalSparseBlock) {
+    BsaCase c;
+    c.multisource = false;
+    c.causal = true;
+    c.Lq = 256;
+    c.Lk = 256;
+    c.mask = {1, 0, 1, 1, 1, 1, 0, 1};  // [B=1, Hq=2, 2, 2]
+    run(c);
+}
+
+TEST_F(BlockSparseAttentionGpu, MultiSourceCausalIsRejected) {
+    BsaCase c;
+    c.causal = true;  // the dual-source kernel has no causal mask: must not be silently ignored
+    EXPECT_THROW(compile(make_bsa_model(c)), ov::Exception);
 }
 
 TEST_F(BlockSparseAttentionGpu, SingleSourceDynamicRuntimeScale) {

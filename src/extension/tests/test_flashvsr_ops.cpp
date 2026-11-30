@@ -184,6 +184,27 @@ TEST(BlockSparseAttentionOp, MultiSourceInt8WriteBack) {
     EXPECT_TRUE(cloned->get_key_cache_by_channel());
 }
 
+// evaluate() never writes the cache: the write-back form must not claim a reference implementation, even with
+// a floating point cache, otherwise a reference execution would silently leave the cache stale.
+TEST(BlockSparseAttentionOp, WriteBackHasNoEvaluate) {
+    const int64_t E = 64;
+    auto make = [&](bool write) -> std::shared_ptr<BlockSparseAttention> {
+        auto q = P(element::f16, {1, 128, 2, E});
+        auto kc = P(element::f16, {1, 128, 2, E});
+        auto vc = P(element::f16, {1, 128, 2, E});
+        auto kn = P(element::f16, {1, 128, 2, E});
+        auto vn = P(element::f16, {1, 128, 2, E});
+        auto mask = P(element::boolean, {1, 2, 1, 2});
+        if (write) {
+            return std::make_shared<
+                BlockSparseAttention>(q, kc, vc, kn, vn, mask, P(element::i32, {1}), 128, 128, false, true, false);
+        }
+        return std::make_shared<BlockSparseAttention>(q, kc, vc, kn, vn, mask, 128, 128);
+    };
+    EXPECT_TRUE(make(false)->has_evaluate());
+    EXPECT_FALSE(make(true)->has_evaluate());
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // DraftBlockMask
 // ---------------------------------------------------------------------------------------------------------------
