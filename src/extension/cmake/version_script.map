@@ -1,0 +1,6 @@
+{
+    global:
+        ov_create_runtime_extensions;
+    local:
+        *;
+};

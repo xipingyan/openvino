@@ -4,12 +4,15 @@
 
 #pragma once
 
-#include "openvino/runtime/iplugin.hpp"
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+
 #include "intel_gpu/plugin/remote_context.hpp"
 #include "intel_gpu/runtime/engine.hpp"
-#include <map>
-#include <string>
-#include <memory>
+#include "intel_gpu/runtime/extension_registry.hpp"
+#include "openvino/runtime/iplugin.hpp"
 
 namespace ov::intel_gpu {
 
@@ -22,6 +25,13 @@ private:
 
     mutable std::map<std::string, std::shared_ptr<RemoteContextImpl>> m_default_contexts;
     mutable std::once_flag m_default_contexts_once;
+
+    // Runtime extension registry snapshot, rebuilt when the core extension epoch changes.
+    mutable std::mutex m_extension_registry_mutex;
+    mutable uint64_t m_extension_registry_epoch = 0;
+    mutable std::shared_ptr<const GpuExtensionRegistry> m_extension_registry;
+    std::shared_ptr<const GpuExtensionRegistry> get_extension_registry() const;
+    ExecutionConfig get_config_for_device(const std::string& device_id) const;
 
     std::map<std::string, std::shared_ptr<RemoteContextImpl>> get_default_contexts() const;
 

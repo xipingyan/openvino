@@ -1,0 +1,70 @@
+# OpenVINO Runtime Extension
+
+`libopenvino_runtime_extension.so` ships new operations, plugin-side
+transformations and GPU kernels on top of an **unmodified, released**
+OpenVINO. OpenVINO never depends on this directory.
+
+## Layout
+
+```text
+src/extension/
+├── AGENTS.md, README.md, ops.yaml
+├── cmake/                 embed_kernels.py (kernels -> C++ strings + hash), version_script.map
+├── docs/                  architecture, add_new_op, release_maintenance, upstream_ledger, ops/
+├── include/openvino/op/extension/ve<N>/   public op headers
+├── src/
+│   ├── extension_entry.cpp                OPENVINO_CREATE_RUNTIME_EXTENSIONS(...)
+│   ├── ops/ve<N>/                         op implementations
+│   └── gpu/                               binder, providers, passes, kernels
+├── tests/                 handshake, discovery, lifecycle, public op, provider logic, GPU
+├── tools/                 check_purity.py, check_op_completeness.py
+└── .agents/skills/ov-runtime-extension-release/SKILL.md
+```
+
+## Build
+
+In-tree (the library is placed next to `libopenvino` in `openvino_extensions/`):
+
+```bash
+cmake -S . -B build -DENABLE_OV_RUNTIME_EXTENSION=ON
+cmake --build build --target openvino_runtime_extension ov_runtime_extension_tests -j
+```
+
+Standalone against an OpenVINO developer package of the **same** version:
+
+```bash
+cmake -S src/extension -B build_ext -DOpenVINODeveloperPackage_DIR=<ov>/developer_package/cmake
+cmake --build build_ext -j
+```
+
+## Use
+
+- Automatic: `ov::Core` loads every runtime extension found in
+  `$OV_RUNTIME_EXTENSIONS_DIR` or `<dir of libopenvino>/openvino_extensions`.
+  Set `OV_DISABLE_AUTO_RUNTIME_EXTENSIONS=1` to disable.
+- Explicit: `core.add_extension("<path>/libopenvino_runtime_extension.so")`
+  (e.g. `benchmark_app -extensions <path>`).
+
+Loading performs an ABI handshake (OpenVINO version, C ABI version, toolchain).
+A mismatch is reported as an `ov::Exception` with the reason.
+
+## Operations
+
+See [ops.yaml](ops.yaml) and [docs/ops](docs/ops). Ops live in the
+`ov::op::extension::ve<N>` namespace and use IR version `ve<N>`.
+
+## GPU
+
+Kernel providers implement `ov::intel_gpu::ext::IGpuKernelProvider`. The GPU
+plugin executes them through its generic `external_op` primitive (exec graph
+layer type `external_op`), supports static and dynamic shapes, and stores
+`provider_id` + `content_hash` in exported blobs so cached models are rebuilt
+when the kernels change.
+
+## Tests
+
+```bash
+bin/intel64/Release/ov_runtime_extension_tests
+```
+
+GPU tests are skipped when no GPU device is available.

@@ -10,6 +10,7 @@
 #include "intel_gpu/primitives/data.hpp"
 #include "intel_gpu/primitives/mutable_data.hpp"
 #include "intel_gpu/runtime/debug_configuration.hpp"
+#include "intel_gpu/runtime/extension_registry.hpp"
 #include "intel_gpu/runtime/internal_properties.hpp"
 #include "intel_gpu/runtime/itt.hpp"
 #include "openvino/core/rt_info/weightless_caching_attributes.hpp"
@@ -246,6 +247,12 @@ void ProgramBuilder::CreateSingleLayerPrimitive(const std::shared_ptr<ov::Node>&
     }
 
     if (!is_created) {
+        if (const auto& registry = m_config.get_extension_registry()) {
+            if (auto provider = registry->find_provider(op->get_type_info())) {
+                CreateExternalOp(*this, op, provider);
+                return;
+            }
+        }
         OPENVINO_THROW("Operation: ", op->get_friendly_name(),
                        " of type ", op->get_type_name(),
                        "(", op->get_type_info().version_id, ") is not supported");

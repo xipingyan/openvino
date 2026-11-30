@@ -1,0 +1,322 @@
+// Copyright (C) 2018-2026 Intel Corporation
+// SPDX-License-Identifier: Apache-2.0
+//
+
+/**
+ * @brief Narrow GPU SPI for runtime extensions. No Intel GPU plugin internal types are exposed.
+ * @file openvino/runtime/extension/gpu_extension_api.hpp
+ *
+ * A runtime extension exposes an ov::KernelProviderExtension with target device "GPU" whose
+ * query_interface(kGpuExtensionBinderV1Id, kGpuExtensionBinderV1Version) returns an IGpuExtensionBinder_v1.
+ * The GPU plugin calls the binder to register
+ *  - kernel providers (IGpuKernelProvider): multi-stage OpenCL / CM kernels for an operation type, and
+ *  - plugin-side transformations (IGpuPassRegistry): passes injected into the GPU transformation pipeline and
+ *    adjustments of existing GPU plugin passes through ov::pass::PassConfig.
+ *
+ * Any incompatible change of the types below requires a new binder interface id (IGpuExtensionBinder_v2, ...).
+ */
+
+#pragma once
+
+#include <array>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <numeric>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "openvino/core/any.hpp"
+#include "openvino/core/node.hpp"
+#include "openvino/core/type.hpp"
+#include "openvino/core/type/element_type.hpp"
+#include "openvino/pass/manager.hpp"
+#include "openvino/pass/pass_config.hpp"
+
+namespace ov::intel_gpu::ext {
+
+inline constexpr const char* kGpuExtensionBinderV1Id = "IGpuExtensionBinder_v1";
+inline constexpr uint32_t kGpuExtensionBinderV1Version = 1u;
+
+// ----------------------------------------------------------------------------------------------------------------
+// Data description
+// ----------------------------------------------------------------------------------------------------------------
+
+/// @brief GPU architecture family (mirrors the plugin architecture enumeration, plugin owns the mapping).
+enum class GpuArch : uint32_t { UNKNOWN = 0, GEN9, GEN11, XE_LP, XE_HP, XE_HPG, XE_HPC, XE2, XE3, XE3P };
+
+/// @brief Tensor description. Tensors passed to kernels are always dense (no padding) in planar (bfyx-like) order.
+struct TensorDesc {
+    ov::element::Type type = ov::element::dynamic;
+    std::vector<int64_t> dims;  ///< -1 marks a dynamic dimension (only possible in NodeView at compile time)
+
+    bool is_static() const {
+        for (auto d : dims) {
+            if (d < 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+    size_t element_count() const {
+        size_t n = 1;
+        for (auto d : dims) {
+            n *= static_cast<size_t>(d < 0 ? 0 : d);
+        }
+        return n;
+    }
+};
+
+/// @brief Device capabilities relevant for kernel selection.
+struct DeviceCaps {
+    GpuArch arch = GpuArch::UNKNOWN;
+    bool supports_fp16 = false;
+    bool supports_bf16 = false;
+    bool supports_immad = false;
+    bool cm_jit_supported = false;
+    bool use_cm = false;  ///< CM usage is allowed by the plugin configuration
+    std::string device_name;
+};
+
+/// @brief Compile time view of an operation instance. Fully serializable (used to rebuild impls on cache import).
+struct NodeView {
+    std::string provider_id;
+    ov::AnyMap attrs;
+    std::vector<TensorDesc> inputs;
+    std::vector<TensorDesc> outputs;
+    DeviceCaps device;
+};
+
+/// @brief Host copy of a (small) input tensor requested through IGpuKernelProvider::host_read_inputs().
+struct HostValue {
+    uint32_t input_idx = 0;
+    ov::element::Type type = ov::element::dynamic;
+    std::vector<uint8_t> bytes;
+
+    template <typename T>
+    T as_scalar(size_t idx = 0) const {
+        if (type == ov::element::i64) {
+            return static_cast<T>(reinterpret_cast<const int64_t*>(bytes.data())[idx]);
+        } else if (type == ov::element::i32) {
+            return static_cast<T>(reinterpret_cast<const int32_t*>(bytes.data())[idx]);
+        } else if (type == ov::element::u32) {
+            return static_cast<T>(reinterpret_cast<const uint32_t*>(bytes.data())[idx]);
+        } else if (type == ov::element::u64) {
+            return static_cast<T>(reinterpret_cast<const uint64_t*>(bytes.data())[idx]);
+        } else if (type == ov::element::f32) {
+            return static_cast<T>(reinterpret_cast<const float*>(bytes.data())[idx]);
+        } else if (type == ov::element::u8 || type == ov::element::boolean) {
+            return static_cast<T>(bytes[idx]);
+        } else if (type == ov::element::i8) {
+            return static_cast<T>(reinterpret_cast<const int8_t*>(bytes.data())[idx]);
+        }
+        OPENVINO_THROW("HostValue::as_scalar: unsupported element type ", type);
+    }
+};
+
+/// @brief Execution time view: all dimensions are static.
+struct RuntimeView : NodeView {
+    std::vector<HostValue> host_inputs;
+
+    const HostValue* host_input(uint32_t input_idx) const {
+        for (const auto& v : host_inputs) {
+            if (v.input_idx == input_idx) {
+                return &v;
+            }
+        }
+        return nullptr;
+    }
+};
+
+/// @brief Kind of a kernel argument.
+enum class ArgKind : uint8_t { INPUT, OUTPUT, INTERNAL, SCALAR };
+
+/// @brief Kernel argument binding. `index` is the input / output / internal buffer / scalar index.
+struct ArgBinding {
+    ArgKind kind = ArgKind::INPUT;
+    uint32_t index = 0;
+};
+
+/// @brief Scalar kernel argument value.
+struct Scalar {
+    enum class Type : uint8_t { i32, u32, f32, i64, u64 };
+    Type type = Type::u32;
+    union {
+        int32_t i32;
+        uint32_t u32;
+        float f32;
+        int64_t i64;
+        uint64_t u64;
+    } v{};
+
+    static Scalar make_i32(int32_t x) {
+        Scalar s;
+        s.type = Type::i32;
+        s.v.i32 = x;
+        return s;
+    }
+    static Scalar make_u32(uint32_t x) {
+        Scalar s;
+        s.type = Type::u32;
+        s.v.u32 = x;
+        return s;
+    }
+    static Scalar make_f32(float x) {
+        Scalar s;
+        s.type = Type::f32;
+        s.v.f32 = x;
+        return s;
+    }
+    static Scalar make_i64(int64_t x) {
+        Scalar s;
+        s.type = Type::i64;
+        s.v.i64 = x;
+        return s;
+    }
+    static Scalar make_u64(uint64_t x) {
+        Scalar s;
+        s.type = Type::u64;
+        s.v.u64 = x;
+        return s;
+    }
+};
+
+/// @brief Internal (scratch) device buffer used by the stages of one execution.
+struct BufferSpec {
+    size_t elements = 0;
+    ov::element::Type type = ov::element::f32;
+};
+
+/// @brief Kernel language.
+enum class KernelLanguage : uint8_t { OCL, CM };
+
+/// @brief One kernel (stage) of an operation implementation.
+struct StageSpec {
+    std::string name;  ///< Stable identifier; used to rebuild the stage when a compiled model is imported
+    KernelLanguage language = KernelLanguage::OCL;
+    /// Self-contained kernel source (no unresolved "..." includes). The kernel function must be named KERNEL_NAME;
+    /// the plugin defines KERNEL_NAME as a unique entry point name.
+    std::string source;
+    std::vector<std::pair<std::string, std::string>> defines;  ///< JIT constants: #define first second
+    std::string build_options;
+    std::vector<ArgBinding> args;  ///< Kernel arguments in declaration order
+};
+
+/// @brief Dispatch parameters of one stage for one execution.
+struct DispatchSpec {
+    std::array<size_t, 3> gws{1, 1, 1};
+    std::array<size_t, 3> lws{1, 1, 1};
+    std::vector<Scalar> scalars;  ///< Values of ArgKind::SCALAR arguments, indexed by ArgBinding::index
+};
+
+// ----------------------------------------------------------------------------------------------------------------
+// Kernel provider
+// ----------------------------------------------------------------------------------------------------------------
+
+/**
+ * @brief Implements one operation type on GPU.
+ *
+ * All methods must be thread safe and free of global mutable state. Except capture_attrs(), methods only see
+ * NodeView / RuntimeView so that an implementation can be recreated after a compiled model is imported from cache.
+ */
+class IGpuKernelProvider {
+public:
+    virtual ~IGpuKernelProvider() = default;
+
+    /// @brief Stable provider id, e.g. "ExtScaleAdd@ve1". Stored in exported compiled models.
+    virtual std::string provider_id() const = 0;
+
+    /// @brief Hash of kernel sources and provider logic. A mismatch invalidates cached compiled models.
+    virtual std::string content_hash() const = 0;
+
+    /// @brief Captures operation attributes into a serializable map. Only called at compile time.
+    virtual ov::AnyMap capture_attrs(const ov::Node& node) const = 0;
+
+    /// @brief Returns true if this provider can execute the node on the device described in `view`.
+    virtual bool validate(const NodeView& view) const = 0;
+
+    /// @brief Output descriptors computed from input descriptors (must not depend on input values).
+    virtual std::vector<TensorDesc> infer_outputs(const NodeView& view) const = 0;
+
+    /// @brief Inputs whose values must be copied to the host before each execution (small tensors only).
+    virtual std::vector<uint32_t> host_read_inputs(const NodeView& /*view*/) const {
+        return {};
+    }
+
+    /// @brief Inputs that are written in place by the kernels. Such inputs must come directly from Parameters.
+    virtual std::vector<uint32_t> mutated_inputs(const NodeView& /*view*/) const {
+        return {};
+    }
+
+    /// @brief Kernels of the implementation for this node instance.
+    virtual std::vector<StageSpec> make_stages(const NodeView& view) const = 0;
+
+    /// @brief Internal buffers for one execution.
+    virtual std::vector<BufferSpec> internal_buffers(const RuntimeView& /*view*/) const {
+        return {};
+    }
+
+    /// @brief Indices of stages to execute, in order. Default: all stages.
+    virtual std::vector<uint32_t> execution_order(const RuntimeView& /*view*/, size_t n_stages) const {
+        std::vector<uint32_t> order(n_stages);
+        std::iota(order.begin(), order.end(), 0u);
+        return order;
+    }
+
+    /// @brief Dispatch parameters for one stage.
+    virtual void dispatch(uint32_t stage_idx, const RuntimeView& view, DispatchSpec& out) const = 0;
+
+    /// @brief If true, dispatch() is called on every execution, not only when shapes change.
+    virtual bool dispatch_depends_on_values(const NodeView& view) const {
+        return !host_read_inputs(view).empty();
+    }
+};
+
+/// @brief Registry the plugin passes to IGpuExtensionBinder_v1::bind_kernels().
+class IGpuKernelRegistry {
+public:
+    virtual ~IGpuKernelRegistry() = default;
+    /// @return false if the registry is frozen, the provider is null or the type is already registered
+    virtual bool register_provider(const ov::DiscreteTypeInfo& op_type,
+                                   std::shared_ptr<const IGpuKernelProvider> provider) = 0;
+};
+
+// ----------------------------------------------------------------------------------------------------------------
+// Plugin-side transformations
+// ----------------------------------------------------------------------------------------------------------------
+
+/// @brief Injection points inside the GPU plugin transformation pipeline (core/common passes are not extensible).
+enum class GpuPassStage : uint32_t {
+    PRE_GPU_TRANSFORMATIONS = 0,   ///< beginning of the GPU pipeline
+    POST_GPU_TRANSFORMATIONS = 1,  ///< end of the GPU pipeline, before final validation
+};
+
+/// @brief Read-only device / compilation context passed to pass callbacks.
+struct GpuPassContext {
+    ov::element::Type inference_precision = ov::element::dynamic;
+    DeviceCaps device;
+};
+
+using GpuPassRegisterFn = std::function<void(ov::pass::Manager& manager, const GpuPassContext& ctx)>;
+using GpuPassConfigFn = std::function<void(ov::pass::PassConfig& config, const GpuPassContext& ctx)>;
+
+/// @brief Registry the plugin passes to IGpuExtensionBinder_v1::bind_passes().
+class IGpuPassRegistry {
+public:
+    virtual ~IGpuPassRegistry() = default;
+    /// @brief Injects passes at the given stage of the GPU pipeline.
+    virtual bool register_pass(const std::string& name, GpuPassStage stage, GpuPassRegisterFn fn) = 0;
+    /// @brief Adjusts GPU plugin passes (enable/disable by type info) before the pipeline runs.
+    virtual bool register_pass_config(const std::string& name, GpuPassConfigFn fn) = 0;
+};
+
+/// @brief Binder returned by KernelProviderExtension::query_interface(kGpuExtensionBinderV1Id, 1).
+class IGpuExtensionBinder_v1 {
+public:
+    virtual ~IGpuExtensionBinder_v1() = default;
+    virtual bool bind_kernels(IGpuKernelRegistry& registry) const = 0;
+    virtual bool bind_passes(IGpuPassRegistry& registry) const = 0;
+};
+
+}  // namespace ov::intel_gpu::ext

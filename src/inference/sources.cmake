@@ -37,6 +37,7 @@ set(OV_RUNTIME_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/src/dev/performance_heuristics.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/dev/plugin.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/dev/plugin_config.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/dev/runtime_extension_discovery.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/dev/tlv_format.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/dev/threading/cpu_message.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/dev/threading/cpu_streams_executor.cpp
