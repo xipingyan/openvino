@@ -34,6 +34,8 @@ struct ExternalRtParams : public ImplRuntimeParams {
     const std::vector<gpu_ext::HostValue>* host_values = nullptr;
 };
 
+const std::vector<gpu_ext::HostValue> kNoHostValues;
+
 gpu_ext::TensorDesc to_tensor_desc(const cldnn::layout& l) {
     gpu_ext::TensorDesc desc;
     desc.type = l.data_type;
@@ -305,7 +307,9 @@ public:
         if (params.is_dynamic()) {
             return {};
         }
-        const auto view = make_runtime_view(params, *m_ctx, nullptr);
+        // Internal buffer sizes must depend on shapes only (see IGpuKernelProvider::internal_buffers): host values are
+        // not read here, which avoids an extra device -> host transfer before every execution.
+        auto view = make_runtime_view(params, *m_ctx, &kNoHostValues);
         std::vector<cldnn::BufferDescriptor> descs;
         for (const auto& b : m_ctx->provider->internal_buffers(view)) {
             descs.emplace_back(std::max<size_t>(b.elements, 1), b.type);
@@ -325,9 +329,15 @@ public:
                 if (it != params.memory_deps.end()) {
                     m_host_values.push_back(read_host_value(idx, it->second, strm));
                 } else {
-                    // Make sure producers finished before reading device memory
-                    strm.finish();
-                    m_host_values.push_back(read_host_value(idx, instance.dep_memory_ptr(idx), strm));
+                    const auto mem = instance.dep_memory_ptr(idx);
+                    // Locking usm_device memory performs a blocking copy which, on an in-order queue, waits for the
+                    // producers. Other allocations are mapped directly, so the producers must be waited for explicitly.
+                    const bool blocking_copy =
+                        mem && mem->get_allocation_type() == allocation_type::usm_device && strm.get_queue_type() == QueueTypes::in_order;
+                    if (!blocking_copy) {
+                        strm.finish();
+                    }
+                    m_host_values.push_back(read_host_value(idx, mem, strm));
                 }
             }
             if (!m_rt_params) {

@@ -24,7 +24,7 @@ namespace {
 NodeView make_view(ov::element::Type et, std::vector<int64_t> dims, bool fp16 = true) {
     NodeView v;
     v.provider_id = "ExtScaleAdd@ve1";
-    v.attrs = {{"alpha", 2.5f}, {"beta", -1.0f}};
+    v.attrs = {{"alpha", 2.5}, {"beta", -1.0}};
     v.inputs = {TensorDesc{et, dims}};
     v.outputs = {TensorDesc{et, dims}};
     v.device.supports_fp16 = fp16;
@@ -58,8 +58,8 @@ TEST(ExtScaleAddProviderLogic, CaptureAttrs) {
     auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{2});
     ExtScaleAdd op(x, 1.5f, 0.25f);
     auto attrs = provider.capture_attrs(op);
-    EXPECT_FLOAT_EQ(attrs.at("alpha").as<float>(), 1.5f);
-    EXPECT_FLOAT_EQ(attrs.at("beta").as<float>(), 0.25f);
+    EXPECT_DOUBLE_EQ(attrs.at("alpha").as<double>(), 1.5);
+    EXPECT_DOUBLE_EQ(attrs.at("beta").as<double>(), 0.25);
 }
 
 TEST(ExtScaleAddProviderLogic, Validate) {

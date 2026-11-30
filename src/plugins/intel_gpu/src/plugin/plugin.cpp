@@ -630,6 +630,11 @@ ov::Any Plugin::get_property(const std::string& name, const ov::AnyMap& options)
         // Items can be inserted here if needed.
         // Note: driver version used to be here, but it was moved to cache load logic. See
         // https://github.com/openvinotoolkit/openvino/pull/29195
+
+        // Runtime extensions change the compilation result (plugin passes, extension kernels): cached compiled
+        // models are only compatible with the same set of GPU runtime extensions.
+        const auto ext_registry = get_extension_registry();
+        actual_runtime_info["GPU_RUNTIME_EXTENSIONS"] = ext_registry ? ext_registry->content_hash() : std::string{"none"};
     };
     // Below properties depend on the device ID.
     if (name == ov::internal::compiled_model_runtime_properties.name()) {

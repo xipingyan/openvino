@@ -131,6 +131,53 @@ TEST_F(ExtScaleAddGpu, ModelCacheRoundTrip) {
     check_scale_add(req, {1, 3, 8, 8}, 2.0f, 1.0f, 1e-5f);
 }
 
+// A model with standard operations only, cached without the extension, must be recompiled once the extension is
+// loaded (its plugin pass changes the compilation result), and vice versa.
+TEST_F(ExtScaleAddGpu, ModelCacheDependsOnExtensions) {
+    TempDir cache;
+    auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, 3, 8, 8});
+    auto mul = std::make_shared<ov::op::v1::Multiply>(x, ov::op::v0::Constant::create(ov::element::f32, {}, {3.0f}));
+    auto add = std::make_shared<ov::op::v1::Add>(mul, ov::op::v0::Constant::create(ov::element::f32, {}, {-0.5f}));
+    add->get_rt_info()["ov_ext_enable_scale_add_fusion"] = true;
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{add}, ov::ParameterVector{x});
+    const ov::AnyMap cfg{ov::cache_dir(cache.path().string()), ov::hint::inference_precision(ov::element::f32)};
+
+    const auto has_external_op = [](const ov::CompiledModel& compiled) {
+        for (const auto& op : compiled.get_runtime_model()->get_ordered_ops()) {
+            const auto& rt = op->get_rt_info();
+            auto it = rt.find("layerType");
+            if (it != rt.end() && it->second.as<std::string>() == "external_op") {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    ov::Core plain;  // automatic discovery is disabled by the fixture
+    {
+        auto compiled = plain.compile_model(model, "GPU", cfg);
+        EXPECT_FALSE(compiled.get_property(ov::loaded_from_cache));
+        EXPECT_FALSE(has_external_op(compiled));
+    }
+    {
+        auto compiled = m_core->compile_model(model, "GPU", cfg);
+        EXPECT_FALSE(compiled.get_property(ov::loaded_from_cache));
+        EXPECT_TRUE(has_external_op(compiled));
+    }
+    {
+        auto compiled = m_core->compile_model(model, "GPU", cfg);
+        EXPECT_TRUE(compiled.get_property(ov::loaded_from_cache));
+        EXPECT_TRUE(has_external_op(compiled));
+        auto req = compiled.create_infer_request();
+        check_scale_add(req, {1, 3, 8, 8}, 3.0f, -0.5f, 1e-5f);
+    }
+    {
+        auto compiled = plain.compile_model(model, "GPU", cfg);
+        EXPECT_FALSE(compiled.get_property(ov::loaded_from_cache));
+        EXPECT_FALSE(has_external_op(compiled));
+    }
+}
+
 // UT-4: the GPU plugin pass of the extension fuses Mul+Add on GPU only; CPU is unaffected.
 TEST_F(ExtScaleAddGpu, PluginPassIsolation) {
     auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, 3, 8, 8});

@@ -23,25 +23,32 @@ ov::KernelProviderExtension::~KernelProviderExtension() = default;
 namespace ov::runtime_extension_discovery {
 namespace {
 
+// Returns false if `path` must not be loaded. Rejections throw in strict mode and are reported as warnings otherwise.
+bool check_posix_permissions(const std::filesystem::path& path, DiscoveryResult& result) {
 #ifndef _WIN32
-void check_posix_permissions(const std::filesystem::path& path) {
     struct stat st {};
-    OPENVINO_ASSERT(::stat(path.c_str(), &st) == 0, "Cannot stat runtime extension path ", path);
-    OPENVINO_ASSERT((st.st_mode & S_IWOTH) == 0,
-                    "Refusing to load runtime extensions: ",
-                    path,
-                    " is writable by other users");
+    std::string error;
+    if (::stat(path.c_str(), &st) != 0) {
+        error = "Cannot stat runtime extension path " + path.string();
+    } else if ((st.st_mode & S_IWOTH) != 0) {
+        error = "Refusing to load runtime extensions: " + path.string() + " is writable by other users";
+    }
+    if (!error.empty()) {
+        OPENVINO_ASSERT(!result.strict, error);
+        result.warnings.push_back(error + ", skipped");
+        return false;
+    }
     const auto uid = ::geteuid();
-    OPENVINO_ASSERT(st.st_uid == 0 || st.st_uid == uid,
-                    "Refusing to load runtime extensions: ",
-                    path,
-                    " is owned by another user (uid ",
-                    st.st_uid,
-                    ")");
-}
+    if (st.st_uid != 0 && st.st_uid != uid) {
+        result.warnings.push_back("Runtime extension path " + path.string() + " is owned by another user (uid " +
+                                  std::to_string(st.st_uid) + ")");
+    }
 #else
-void check_posix_permissions(const std::filesystem::path&) {}
+    (void)path;
+    (void)result;
 #endif
+    return true;
+}
 
 bool has_library_suffix(const std::filesystem::path& path) {
     const auto ext = path.extension().string();
@@ -56,15 +63,18 @@ bool has_library_suffix(const std::filesystem::path& path) {
 
 }  // namespace
 
-std::vector<std::filesystem::path> scan_runtime_extension_dir(const std::filesystem::path& dir) {
+DiscoveryResult scan_runtime_extension_dir(const std::filesystem::path& dir, bool strict) {
+    DiscoveryResult result;
+    result.strict = strict;
     std::error_code ec;
     if (dir.empty() || !std::filesystem::is_directory(dir, ec)) {
-        return {};
+        return result;
     }
-    check_posix_permissions(dir);
+    if (!check_posix_permissions(dir, result)) {
+        return result;
+    }
 
     std::set<std::filesystem::path> canonical_seen;
-    std::vector<std::filesystem::path> libs;
     for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
         if (!entry.is_regular_file(ec) || !has_library_suffix(entry.path())) {
             continue;
@@ -74,23 +84,25 @@ std::vector<std::filesystem::path> scan_runtime_extension_dir(const std::filesys
         if (!canonical_seen.insert(key).second) {
             continue;
         }
-        check_posix_permissions(key);
-        libs.push_back(key);
+        if (check_posix_permissions(key, result)) {
+            result.libraries.push_back(key);
+        }
     }
-    std::sort(libs.begin(), libs.end(), [](const auto& a, const auto& b) {
+    std::sort(result.libraries.begin(), result.libraries.end(), [](const auto& a, const auto& b) {
         return a.filename() < b.filename();
     });
-    return libs;
+    return result;
 }
 
-std::vector<std::filesystem::path> find_runtime_extension_libraries() {
+DiscoveryResult find_runtime_extension_libraries() {
     if (ov::util::getenv_bool(kDisableEnv)) {
         return {};
     }
     const auto env_dir = ov::util::getenv_string(kDirEnv);
-    const std::filesystem::path dir =
-        env_dir.empty() ? ov::util::get_ov_lib_path() / kDefaultSubdir : ov::util::make_path(env_dir);
-    return scan_runtime_extension_dir(dir);
+    if (!env_dir.empty()) {
+        return scan_runtime_extension_dir(ov::util::make_path(env_dir), true);
+    }
+    return scan_runtime_extension_dir(ov::util::get_ov_lib_path() / kDefaultSubdir, false);
 }
 
 }  // namespace ov::runtime_extension_discovery

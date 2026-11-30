@@ -4,15 +4,14 @@
 
 #pragma once
 
-#include <map>
-#include <memory>
-#include <mutex>
-#include <string>
-
+#include "openvino/runtime/iplugin.hpp"
 #include "intel_gpu/plugin/remote_context.hpp"
 #include "intel_gpu/runtime/engine.hpp"
 #include "intel_gpu/runtime/extension_registry.hpp"
-#include "openvino/runtime/iplugin.hpp"
+#include <map>
+#include <mutex>
+#include <string>
+#include <memory>
 
 namespace ov::intel_gpu {
 

@@ -10,8 +10,10 @@
  * query_interface(kGpuExtensionBinderV1Id, kGpuExtensionBinderV1Version) returns an IGpuExtensionBinder_v1.
  * The GPU plugin calls the binder to register
  *  - kernel providers (IGpuKernelProvider): multi-stage OpenCL / CM kernels for an operation type, and
- *  - plugin-side transformations (IGpuPassRegistry): passes injected into the GPU transformation pipeline and
- *    adjustments of existing GPU plugin passes through ov::pass::PassConfig.
+ *  - plugin-side transformations (IGpuPassRegistry): passes injected into the GPU transformation pipeline.
+ *
+ * Passes run on every model compiled by a core that loaded the extension (including automatically discovered
+ * extensions), so a pass must only rewrite subgraphs it fully recognizes and must leave other models untouched.
  *
  * Any incompatible change of the types below requires a new binder interface id (IGpuExtensionBinder_v2, ...).
  */
@@ -32,7 +34,6 @@
 #include "openvino/core/type.hpp"
 #include "openvino/core/type/element_type.hpp"
 #include "openvino/pass/manager.hpp"
-#include "openvino/pass/pass_config.hpp"
 
 namespace ov::intel_gpu::ext {
 
@@ -252,7 +253,8 @@ public:
     /// @brief Kernels of the implementation for this node instance.
     virtual std::vector<StageSpec> make_stages(const NodeView& view) const = 0;
 
-    /// @brief Internal buffers for one execution.
+    /// @brief Internal buffers for one execution. Sizes must depend on shapes and attributes only:
+    /// `view.host_inputs` is empty here (host values are only available in dispatch() and execution_order()).
     virtual std::vector<BufferSpec> internal_buffers(const RuntimeView& /*view*/) const {
         return {};
     }
@@ -299,7 +301,6 @@ struct GpuPassContext {
 };
 
 using GpuPassRegisterFn = std::function<void(ov::pass::Manager& manager, const GpuPassContext& ctx)>;
-using GpuPassConfigFn = std::function<void(ov::pass::PassConfig& config, const GpuPassContext& ctx)>;
 
 /// @brief Registry the plugin passes to IGpuExtensionBinder_v1::bind_passes().
 class IGpuPassRegistry {
@@ -307,8 +308,6 @@ public:
     virtual ~IGpuPassRegistry() = default;
     /// @brief Injects passes at the given stage of the GPU pipeline.
     virtual bool register_pass(const std::string& name, GpuPassStage stage, GpuPassRegisterFn fn) = 0;
-    /// @brief Adjusts GPU plugin passes (enable/disable by type info) before the pipeline runs.
-    virtual bool register_pass_config(const std::string& name, GpuPassConfigFn fn) = 0;
 };
 
 /// @brief Binder returned by KernelProviderExtension::query_interface(kGpuExtensionBinderV1Id, 1).
@@ -317,6 +316,9 @@ public:
     virtual ~IGpuExtensionBinder_v1() = default;
     virtual bool bind_kernels(IGpuKernelRegistry& registry) const = 0;
     virtual bool bind_passes(IGpuPassRegistry& registry) const = 0;
+    /// @brief Hash of everything the binder registers (pass logic included). It is part of the GPU compiled model
+    /// compatibility info: when it changes, cached compiled models are recompiled.
+    virtual std::string content_hash() const = 0;
 };
 
 }  // namespace ov::intel_gpu::ext

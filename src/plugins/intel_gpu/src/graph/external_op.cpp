@@ -212,18 +212,8 @@ std::shared_ptr<const ov::intel_gpu::ext::IGpuKernelProvider> external_op_inst::
 
 ov::intel_gpu::ext::DeviceCaps external_op_inst::get_device_caps(const kernel_impl_params& params) {
     const auto& prog = params.get_program();
-    const auto& info = params.get_device_info();
-    ov::intel_gpu::ext::DeviceCaps caps;
-    const auto arch = static_cast<uint32_t>(info.arch);
-    caps.arch = arch <= static_cast<uint32_t>(ov::intel_gpu::ext::GpuArch::XE3P) ? static_cast<ov::intel_gpu::ext::GpuArch>(arch)
-                                                                                 : ov::intel_gpu::ext::GpuArch::UNKNOWN;
-    caps.supports_fp16 = info.supports_fp16;
-    caps.supports_bf16 = info.supports_bf16;
-    caps.supports_immad = info.supports_immad;
-    caps.use_cm = prog.get_config().get_use_cm();
-    caps.cm_jit_supported = caps.use_cm && check_cm_jit_support(prog.get_engine(), prog.get_config());
-    caps.device_name = info.dev_name;
-    return caps;
+    const bool use_cm = prog.get_config().get_use_cm();
+    return ov::intel_gpu::make_ext_device_caps(params.get_device_info(), use_cm, use_cm && check_cm_jit_support(prog.get_engine(), prog.get_config()));
 }
 
 ov::intel_gpu::ext::NodeView external_op_inst::make_node_view(const kernel_impl_params& params) {

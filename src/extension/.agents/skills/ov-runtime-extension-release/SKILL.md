@@ -59,8 +59,9 @@ description: Maintain the OpenVINO runtime extension (src/extension) across Open
 | ABI mismatch | `abi_major` differs, or manifest too small | Rebuild against the host `extension_abi.h` |
 | Toolchain mismatch | `toolchain_abi_flags` differ (C++11 ABI, debug CRT, stdlib, 64-bit) | Rebuild with the host toolchain settings |
 | `Cannot find entry point` | Not an OpenVINO extension library | Check the path |
-| Extension silently not loaded | Auto-discovery skipped it (`OV_DISABLE_AUTO_RUNTIME_EXTENSIONS=1`, world-writable dir, wrong owner) | Fix permissions or use `core.add_extension(path)` |
-| Cached GPU model recompiles every run | Provider `content_hash` changed / extension missing at import | Expected after kernel changes; clear the cache |
+| Extension not loaded, `[ WARNING ] OpenVINO runtime extension: ... skipped` on stderr | Library in the default directory failed (version / ABI / toolchain mismatch, path writable by other users) and was skipped | Install the extension built for this release, fix permissions, or set `OV_RUNTIME_EXTENSIONS_DIR` to get a hard error |
+| Extension silently not loaded | `OV_DISABLE_AUTO_RUNTIME_EXTENSIONS=1` | Unset it or use `core.add_extension(path)` |
+| Cached GPU model recompiled once | Extension added / removed / rebuilt (`GPU_RUNTIME_EXTENSIONS` hash in the blob header differs) | Expected |
 
 ## Never
 

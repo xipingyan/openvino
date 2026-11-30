@@ -6,6 +6,7 @@
 
 #include <cstring>
 
+#include "embedded_kernels.hpp"
 #include "openvino/op/extension/ve1/ext_scale_add.hpp"
 #include "passes/fuse_scale_add.hpp"
 #include "providers/ext_scale_add_provider.hpp"
@@ -26,6 +27,11 @@ bool GpuExtensionBinder::bind_passes(IGpuPassRegistry& registry) const {
                                   [](ov::pass::Manager& manager, const GpuPassContext&) {
                                       manager.register_pass<ov::op::extension::pass::FuseScaleAdd>();
                                   });
+}
+
+std::string GpuExtensionBinder::content_hash() const {
+    // Generated from every source of the library (passes and providers included), see CMakeLists.txt.
+    return kernels::sources_hash;
 }
 
 const void* GpuRuntimeKernelExtension::query_interface(const char* interface_id, uint32_t version) const noexcept {

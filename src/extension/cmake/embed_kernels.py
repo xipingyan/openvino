@@ -11,6 +11,8 @@ quoted include is a build error: silently dropping a header must never happen.
 For each kernel file `name.ext` the header defines
     inline constexpr char <name>_<ext>[] = {...};          // expanded source, NUL terminated
     inline constexpr char <name>_<ext>_hash[] = "<sha256>"; // hash of the expanded source
+If --hash-file is given, the header also defines
+    inline constexpr char sources_hash[] = "<sha256>";      // hash of all --hash-file contents (e.g. pass sources)
 """
 
 import argparse
@@ -56,6 +58,8 @@ def main():
     parser.add_argument("--include-dir", action="append", default=[])
     parser.add_argument("--require-symbol", action="append", default=[],
                         help="file:symbol pairs that must be present in the expanded source")
+    parser.add_argument("--hash-file", action="append", default=[],
+                        help="files whose content is combined into sources_hash (e.g. plugin pass sources)")
     parser.add_argument("inputs", nargs="+")
     args = parser.parse_args()
 
@@ -83,6 +87,12 @@ def main():
         body = ",".join(str(b) for b in data)
         lines.append(f"inline constexpr char {name}[] = {{{body},0}};")
         lines.append(f'inline constexpr char {name}_hash[] = "{digest}";')
+    if args.hash_file:
+        sources_digest = hashlib.sha256()
+        for path in args.hash_file:
+            with open(path, "rb") as f:
+                sources_digest.update(os.path.basename(path).encode("utf-8") + b"\0" + f.read() + b"\0")
+        lines.append(f'inline constexpr char sources_hash[] = "{sources_digest.hexdigest()}";')
     lines.append(f"}}  // namespace {args.namespace}")
     lines.append("")
 

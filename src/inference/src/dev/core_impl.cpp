@@ -5,6 +5,7 @@
 #include "core_impl.hpp"
 
 #include <filesystem>
+#include <iostream>
 #include <memory>
 #include <optional>
 #include <system_error>
@@ -1912,19 +1913,30 @@ void ov::CoreImpl::add_extensions_unsafe(const std::vector<ov::Extension::Ptr>& 
 }
 
 void ov::CoreImpl::discover_runtime_extensions() {
-    for (const auto& lib : ov::runtime_extension_discovery::find_runtime_extension_libraries()) {
+    const auto discovered = ov::runtime_extension_discovery::find_runtime_extension_libraries();
+    // Release builds compile OPENVINO_WARN out; a skipped extension must stay visible to the user.
+    const auto warn = [](const std::string& message) {
+        std::cerr << "[ WARNING ] OpenVINO runtime extension: " << message << std::endl;
+    };
+    for (const auto& message : discovered.warnings) {
+        warn(message);
+    }
+    for (const auto& lib : discovered.libraries) {
         try {
             auto so = ov::util::load_shared_object(lib);
             // Discovery never falls back to the legacy create_extensions entry point.
             add_extension(ov::detail::load_runtime_extensions(so));
         } catch (const std::exception& e) {
-            OPENVINO_THROW("Failed to load runtime extension ",
-                           ov::util::path_to_string(lib),
-                           ": ",
-                           e.what(),
-                           ". Set ",
-                           ov::runtime_extension_discovery::kDisableEnv,
-                           "=1 to disable automatic runtime extension loading.");
+            if (discovered.strict) {
+                OPENVINO_THROW("Failed to load runtime extension ",
+                               ov::util::path_to_string(lib),
+                               ": ",
+                               e.what(),
+                               ". Set ",
+                               ov::runtime_extension_discovery::kDisableEnv,
+                               "=1 to disable automatic runtime extension loading.");
+            }
+            warn("skipped " + ov::util::path_to_string(lib) + ": " + e.what());
         }
     }
 }

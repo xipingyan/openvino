@@ -8,8 +8,8 @@
 #include <locale>
 #include <sstream>
 
+#include "attribute_collector.hpp"
 #include "embedded_kernels.hpp"
-#include "openvino/op/extension/ve1/ext_scale_add.hpp"
 
 namespace ov::op::extension::gpu {
 namespace {
@@ -36,8 +36,8 @@ std::string ExtScaleAddProvider::content_hash() const {
 }
 
 ov::AnyMap ExtScaleAddProvider::capture_attrs(const ov::Node& node) const {
-    const auto& op = dynamic_cast<const ve1::ExtScaleAdd&>(node);
-    return {{"alpha", op.get_alpha()}, {"beta", op.get_beta()}};
+    // Float attributes are visited as double (alpha, beta).
+    return collect_attributes(node);
 }
 
 bool ExtScaleAddProvider::validate(const NodeView& view) const {
@@ -62,8 +62,8 @@ std::vector<StageSpec> ExtScaleAddProvider::make_stages(const NodeView& view) co
     stage.source = kernels::ext_scale_add_cl;
     const bool f16 = view.inputs.at(0).type == ov::element::f16;
     stage.defines = {{"T", f16 ? "half" : "float"},
-                     {"ALPHA", format_float(view.attrs.at("alpha").as<float>())},
-                     {"BETA", format_float(view.attrs.at("beta").as<float>())}};
+                     {"ALPHA", format_float(static_cast<float>(view.attrs.at("alpha").as<double>()))},
+                     {"BETA", format_float(static_cast<float>(view.attrs.at("beta").as<double>()))}};
     if (f16) {
         stage.source = "#pragma OPENCL EXTENSION cl_khr_fp16 : enable\n" + stage.source;
     }
