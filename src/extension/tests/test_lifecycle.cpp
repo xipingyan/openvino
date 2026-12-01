@@ -7,8 +7,6 @@
 #include <gtest/gtest.h>
 
 #include "openvino/core/model.hpp"
-#include "openvino/op/extension/ve1/ext_scale_add.hpp"
-#include "openvino/op/parameter.hpp"
 #include "openvino/runtime/core.hpp"
 #include "test_utils.hpp"
 
@@ -17,9 +15,7 @@ using namespace ov_ext_test;
 namespace {
 
 SerializedModel make_ir() {
-    auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, 3, 8, 8});
-    auto y = std::make_shared<ov::op::extension::ve1::ExtScaleAdd>(x, 2.0f, 1.0f);
-    return serialize(std::make_shared<ov::Model>(ov::OutputVector{y}, ov::ParameterVector{x}));
+    return serialize(make_scale_add_model(core_with_extension(), ov::element::f32, {1, 3, 8, 8}, 2.0f, 1.0f));
 }
 
 }  // namespace

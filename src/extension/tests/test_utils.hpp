@@ -12,8 +12,13 @@
 #include <sstream>
 #include <string>
 
+#include "openvino/core/attribute_adapter.hpp"
+#include "openvino/core/attribute_visitor.hpp"
 #include "openvino/core/model.hpp"
+#include "openvino/op/parameter.hpp"
 #include "openvino/pass/serialize.hpp"
+#include "openvino/runtime/core.hpp"
+#include "openvino/runtime/extension/op_factory.hpp"
 #include "openvino/runtime/tensor.hpp"
 
 namespace ov_ext_test {
@@ -103,6 +108,55 @@ inline SerializedModel serialize(const std::shared_ptr<ov::Model>& model) {
     std::stringstream xml, bin;
     ov::pass::Serialize(xml, bin).run_on_model(model);
     return {xml.str(), bin.str()};
+}
+
+/// Core with the extension under test loaded explicitly (automatic discovery disabled).
+inline ov::Core core_with_extension() {
+    auto disable = disable_discovery();
+    ov::Core core;
+    core.add_extension(extension_library());
+    return core;
+}
+
+/// y = ExtScaleAdd(x, alpha, beta), created through the OpenVINO dev API (ov::create_op): the tests depend on
+/// OpenVINO only and do not compile or link the extension sources.
+inline std::shared_ptr<ov::Model> make_scale_add_model(const ov::Core& core,
+                                                       ov::element::Type type,
+                                                       const ov::PartialShape& shape,
+                                                       float alpha,
+                                                       float beta) {
+    auto x = std::make_shared<ov::op::v0::Parameter>(type, shape);
+    auto y = ov::create_op(core, "ExtScaleAdd", "ve1", {x}, {{"alpha", alpha}, {"beta", beta}});
+    return std::make_shared<ov::Model>(y, ov::ParameterVector{x});
+}
+
+inline std::shared_ptr<ov::Node> find_scale_add(const std::shared_ptr<ov::Model>& model) {
+    for (const auto& op : model->get_ordered_ops()) {
+        const auto& type_info = op->get_type_info();
+        if (std::string(type_info.name) == "ExtScaleAdd" && std::string(type_info.version_id) == "ve1") {
+            return op;
+        }
+    }
+    return nullptr;
+}
+
+/// Reads a floating point attribute (float attributes are visited through a double accessor).
+inline double get_double_attribute(const std::shared_ptr<ov::Node>& node, const std::string& name) {
+    class Reader : public ov::AttributeVisitor {
+    public:
+        explicit Reader(std::string name) : m_name(std::move(name)) {}
+        void on_adapter(const std::string&, ov::ValueAccessor<void>&) override {}
+        void on_adapter(const std::string& name, ov::ValueAccessor<double>& adapter) override {
+            if (name == m_name) {
+                m_value = adapter.get();
+            }
+        }
+        std::string m_name;
+        std::optional<double> m_value;
+    } reader(name);
+    node->visit_attributes(reader);
+    OPENVINO_ASSERT(reader.m_value.has_value(), "No floating point attribute ", name);
+    return *reader.m_value;
 }
 
 }  // namespace ov_ext_test

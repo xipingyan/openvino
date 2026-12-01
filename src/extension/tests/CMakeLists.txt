@@ -25,7 +25,8 @@ foreach(kind IN LISTS OV_EXT_MOCK_KINDS)
 endforeach()
 
 #
-# Unit / functional tests
+# Functional tests: consume the extension like any OpenVINO user (IR, ov::create_op dev API, plugins) and
+# depend on OpenVINO only. They must not include or compile extension sources.
 #
 set(TEST_TARGET ov_runtime_extension_tests)
 add_executable(${TEST_TARGET}
@@ -36,12 +37,6 @@ add_executable(${TEST_TARGET}
     ${CMAKE_CURRENT_SOURCE_DIR}/test_lifecycle.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test_ext_scale_add_gpu.cpp)
 
-target_include_directories(${TEST_TARGET} PRIVATE
-    ${OV_EXT_ROOT}/include
-    ${OV_EXT_ROOT}/src
-    ${OV_EXT_ROOT}/src/gpu
-    ${OV_EXT_GENERATED_DIR})
-
 target_link_libraries(${TEST_TARGET} PRIVATE gtest_main openvino::runtime openvino::runtime::dev openvino::util)
 add_dependencies(${TEST_TARGET} ${TARGET_NAME} ${OV_EXT_MOCK_TARGETS})
 
@@ -51,12 +46,25 @@ target_compile_definitions(${TEST_TARGET} PRIVATE
     OV_EXT_MOCK_PREFIX="${CMAKE_SHARED_MODULE_PREFIX}"
     OV_EXT_MOCK_SUFFIX="${CMAKE_SHARED_MODULE_SUFFIX}")
 
-# The provider logic test compiles the provider sources directly (no GPU required).
-target_sources(${TEST_TARGET} PRIVATE
+install(TARGETS ${TEST_TARGET} RUNTIME DESTINATION tests COMPONENT tests EXCLUDE_FROM_ALL)
+
+#
+# Unit tests: white-box tests of the extension sources (no GPU, no extension library required).
+#
+set(UNIT_TEST_TARGET ov_runtime_extension_unit_tests)
+add_executable(${UNIT_TEST_TARGET}
     ${CMAKE_CURRENT_SOURCE_DIR}/test_provider_logic.cpp
     ${OV_EXT_ROOT}/src/ops/ve1/ext_scale_add.cpp
     ${OV_EXT_ROOT}/src/gpu/providers/ext_scale_add_provider.cpp
     ${OV_EXT_ROOT}/src/gpu/passes/fuse_scale_add.cpp)
-add_dependencies(${TEST_TARGET} ${TARGET_NAME}_kernels)
 
-install(TARGETS ${TEST_TARGET} RUNTIME DESTINATION tests COMPONENT tests EXCLUDE_FROM_ALL)
+target_include_directories(${UNIT_TEST_TARGET} PRIVATE
+    ${OV_EXT_ROOT}/include
+    ${OV_EXT_ROOT}/src
+    ${OV_EXT_ROOT}/src/gpu
+    ${OV_EXT_GENERATED_DIR})
+
+target_link_libraries(${UNIT_TEST_TARGET} PRIVATE gtest_main openvino::runtime openvino::runtime::dev)
+add_dependencies(${UNIT_TEST_TARGET} ${TARGET_NAME}_kernels)
+
+install(TARGETS ${UNIT_TEST_TARGET} RUNTIME DESTINATION tests COMPONENT tests EXCLUDE_FROM_ALL)

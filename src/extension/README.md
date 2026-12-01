@@ -11,7 +11,7 @@ src/extension/
 ├── AGENTS.md, README.md, ops.yaml
 ├── cmake/                 embed_kernels.py (kernels -> C++ strings + hash), version_script.map
 ├── docs/                  architecture, add_new_op, release_maintenance, upstream_ledger, ops/
-├── include/openvino/op/extension/ve<N>/   public op headers
+├── include/openvino/op/extension/ve<N>/   op class headers (internal: not installed, not linkable)
 ├── src/
 │   ├── extension_entry.cpp                OPENVINO_CREATE_RUNTIME_EXTENSIONS(...)
 │   ├── ops/ve<N>/                         op implementations
@@ -48,6 +48,20 @@ cmake --build build_ext -j
 Loading performs an ABI handshake (OpenVINO version, C ABI version, toolchain).
 A mismatch is reported as an `ov::Exception` with the reason.
 
+The library exports no C++ symbols: other components never include or link the
+op classes. They obtain extension operations through OpenVINO only:
+
+- IR: `core.read_model(...)` of an IR with `version="ve<N>"` operations;
+- C++ graph construction: the dev API `ov::create_op` from
+  `openvino/runtime/extension/op_factory.hpp`:
+
+  ```cpp
+  auto y = ov::create_op(core, "ExtScaleAdd", "ve1", {x}, {{"alpha", 2.0f}, {"beta", 1.0f}});
+  ```
+
+Both fail with an `ov::Exception` naming the operation when the extension is not
+loaded in that core. Adding an operation to the extension needs no OpenVINO change.
+
 ## Operations
 
 See [ops.yaml](ops.yaml) and [docs/ops](docs/ops). Ops live in the
@@ -64,7 +78,8 @@ when the kernels change.
 ## Tests
 
 ```bash
-bin/intel64/Release/ov_runtime_extension_tests
+bin/intel64/Release/ov_runtime_extension_tests       # functional: OpenVINO API only (IR, ov::create_op, GPU)
+bin/intel64/Release/ov_runtime_extension_unit_tests  # white-box: provider logic and passes
 ```
 
 GPU tests are skipped when no GPU device is available.

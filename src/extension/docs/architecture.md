@@ -36,7 +36,11 @@ flowchart LR
    version, toolchain flags, OpenVINO version window and payload, then pins the
    library (`RTLD_NODELETE`) so objects created by it stay valid for the process
    lifetime.
-3. Op extensions are registered in the Core (IR reader, `read_model`). Device
+3. Op extensions are registered in the Core (IR reader, `read_model`). Other
+   components build graphs with them through the dev API
+   `ov::create_op(core, type, version, inputs, attributes)`
+   (`openvino/runtime/extension/op_factory.hpp`), which looks the operation up in
+   the extensions of that core; the op classes are never linked. Device
    extensions (`ov::KernelProviderExtension`) are exposed to plugins through
    `ICore::get_extensions_for_device()`; `ICore::get_extensions_epoch()` lets
    plugins cache what they built from them.
@@ -51,7 +55,7 @@ flowchart LR
   that loaded the extension, so they must only rewrite subgraphs they fully
   recognize. Extensions cannot reconfigure built-in GPU passes.
 - Ops without a built-in factory whose type has a provider become
-  `cldnn::external_op` (provider id, typed attribute blob, mutated / host-read
+  `cldnn::external_op` (provider id, typed attribute blob, host-read
   inputs). The provider's `validate()` is checked when the program is built, so
   `query_model` reports unsupported nodes. New shape inference is forced for
   such models.

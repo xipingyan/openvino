@@ -11,15 +11,16 @@
 #include "openvino/core/except.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/constant.hpp"
-#include "openvino/op/extension/ve1/ext_scale_add.hpp"
+#include "openvino/op/convolution.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/parameter.hpp"
+#include "openvino/op/relu.hpp"
+#include "openvino/op/variadic_split.hpp"
 #include "openvino/runtime/core.hpp"
 #include "openvino/runtime/properties.hpp"
 #include "test_utils.hpp"
 
 using namespace ov_ext_test;
-using ov::op::extension::ve1::ExtScaleAdd;
 
 namespace {
 
@@ -48,15 +49,13 @@ protected:
         return m_core->read_model(ir.xml, ir.weights());
     }
 
+    std::shared_ptr<ov::Model> make_model(ov::element::Type et, const ov::PartialShape& shape, float a, float b) {
+        return make_scale_add_model(*m_core, et, shape, a, b);
+    }
+
     std::unique_ptr<EnvGuard> m_disable;
     std::unique_ptr<ov::Core> m_core;
 };
-
-std::shared_ptr<ov::Model> make_model(ov::element::Type et, const ov::PartialShape& shape, float a, float b) {
-    auto x = std::make_shared<ov::op::v0::Parameter>(et, shape);
-    auto y = std::make_shared<ExtScaleAdd>(x, a, b);
-    return std::make_shared<ov::Model>(ov::OutputVector{y}, ov::ParameterVector{x});
-}
 
 void check_scale_add(ov::InferRequest& req, const ov::Shape& shape, float a, float b, float tol) {
     ov::Tensor in(ov::element::f32, shape);
@@ -71,6 +70,76 @@ void check_scale_add(ov::InferRequest& req, const ov::Shape& shape, float a, flo
     const auto* o = out.data<float>();
     for (size_t i = 0; i < in.get_size(); ++i) {
         ASSERT_NEAR(o[i], p[i] * a + b, tol) << "index " << i;
+    }
+}
+
+// y = x * a + b, either through ExtScaleAdd (created with ov::create_op) or through standard Multiply + Add
+ov::Output<ov::Node> scale_add(const ov::Core* ext_core, const ov::Output<ov::Node>& x, float a, float b) {
+    if (ext_core) {
+        return ov::create_op(*ext_core, "ExtScaleAdd", "ve1", {x}, {{"alpha", a}, {"beta", b}})[0];
+    }
+    auto mul = std::make_shared<ov::op::v1::Multiply>(x, ov::op::v0::Constant::create(ov::element::f32, {}, {a}));
+    return std::make_shared<ov::op::v1::Add>(mul, ov::op::v0::Constant::create(ov::element::f32, {}, {b}));
+}
+
+std::shared_ptr<ov::Node> conv3x3(const ov::Output<ov::Node>& x, size_t channels, float seed) {
+    std::vector<float> w(channels * channels * 9);
+    for (size_t i = 0; i < w.size(); ++i) {
+        w[i] = std::sin(seed + static_cast<float>(i)) * 0.1f;
+    }
+    auto weights = ov::op::v0::Constant::create(ov::element::f32, {channels, channels, 3, 3}, w);
+    return std::make_shared<ov::op::v1::Convolution>(x,
+                                                     weights,
+                                                     ov::Strides{1, 1},
+                                                     ov::CoordinateDiff{1, 1},
+                                                     ov::CoordinateDiff{1, 1},
+                                                     ov::Strides{1, 1});
+}
+
+// Padded convolutions around ExtScaleAdd: the producer of ExtScaleAdd is shared with a padded convolution and the
+// output of ExtScaleAdd feeds a padded convolution. The extension kernel only supports dense tensors.
+std::shared_ptr<ov::Model> make_conv_model(const ov::Core* ext_core) {
+    auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, 8, 16, 16});
+    auto relu = std::make_shared<ov::op::v0::Relu>(conv3x3(x, 8, 0.0f));
+    auto ext = scale_add(ext_core, relu, 2.0f, 0.5f);
+    auto out0 = conv3x3(ext, 8, 1.0f);
+    auto out1 = conv3x3(relu, 8, 2.0f);
+    return std::make_shared<ov::Model>(ov::OutputVector{out0, out1}, ov::ParameterVector{x});
+}
+
+// ExtScaleAdd consumes a dynamic VariadicSplit output (candidate for in-place crop with a padded view).
+std::shared_ptr<ov::Model> make_split_model(const ov::Core* ext_core) {
+    auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{-1, 8, -1, -1});
+    auto split =
+        std::make_shared<ov::op::v1::VariadicSplit>(x,
+                                                    ov::op::v0::Constant::create(ov::element::i64, {}, {1}),
+                                                    ov::op::v0::Constant::create(ov::element::i64, {2}, {3, 5}));
+    auto ext0 = scale_add(ext_core, split->output(0), 2.0f, 0.5f);
+    auto ext1 = scale_add(ext_core, split->output(1), -1.0f, 3.0f);
+    return std::make_shared<ov::Model>(ov::OutputVector{ext0, ext1}, ov::ParameterVector{x});
+}
+
+void compare_with_reference(ov::CompiledModel& actual, ov::CompiledModel& expected, const ov::Shape& in_shape) {
+    ov::Tensor in(ov::element::f32, in_shape);
+    auto* p = in.data<float>();
+    for (size_t i = 0; i < in.get_size(); ++i) {
+        p[i] = std::cos(static_cast<float>(i) * 0.37f);
+    }
+    auto req = actual.create_infer_request();
+    auto ref = expected.create_infer_request();
+    req.set_input_tensor(in);
+    ref.set_input_tensor(in);
+    req.infer();
+    ref.infer();
+    for (size_t o = 0; o < actual.outputs().size(); ++o) {
+        const auto out = req.get_output_tensor(o);
+        const auto exp = ref.get_output_tensor(o);
+        ASSERT_EQ(out.get_shape(), exp.get_shape()) << "output " << o;
+        const auto* a = out.data<float>();
+        const auto* e = exp.data<float>();
+        for (size_t i = 0; i < out.get_size(); ++i) {
+            ASSERT_NEAR(a[i], e[i], 1e-3f) << "output " << o << " index " << i;
+        }
     }
 }
 
@@ -203,4 +272,22 @@ TEST_F(ExtScaleAddGpu, PluginPassIsolation) {
     auto cpu = m_core->compile_model(model, "CPU");
     auto cpu_req = cpu.create_infer_request();
     check_scale_add(cpu_req, {1, 3, 8, 8}, 3.0f, -0.5f, 1e-5f);
+}
+
+// Padding required by neighbouring OpenCL convolutions must not reach the dense external_op kernel. On devices where
+// convolutions run through oneDNN (no padded inputs) the model must still compile and match the reference.
+TEST_F(ExtScaleAddGpu, ConvolutionPaddingAroundExtensionOp) {
+    const ov::AnyMap cfg{ov::hint::inference_precision(ov::element::f32)};
+    auto actual = m_core->compile_model(make_conv_model(m_core.get()), "GPU", cfg);
+    auto expected = m_core->compile_model(make_conv_model(nullptr), "CPU");
+    compare_with_reference(actual, expected, {1, 8, 16, 16});
+}
+
+// Sub-views produced by (runtime) in-place crop optimization must not be passed to the dense external_op kernel.
+TEST_F(ExtScaleAddGpu, DynamicSplitFeedsExtensionOp) {
+    const ov::AnyMap cfg{ov::hint::inference_precision(ov::element::f32)};
+    auto actual = m_core->compile_model(make_split_model(m_core.get()), "GPU", cfg);
+    auto expected = m_core->compile_model(make_split_model(nullptr), "CPU");
+    compare_with_reference(actual, expected, {1, 8, 5, 7});
+    compare_with_reference(actual, expected, {2, 8, 3, 4});
 }

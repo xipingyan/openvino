@@ -7,8 +7,6 @@
 #include <gtest/gtest.h>
 
 #include "openvino/core/except.hpp"
-#include "openvino/op/extension/ve1/ext_scale_add.hpp"
-#include "openvino/op/parameter.hpp"
 #include "openvino/runtime/core.hpp"
 #include "openvino/util/file_util.hpp"
 #include "test_utils.hpp"
@@ -19,9 +17,7 @@ using namespace ov_ext_test;
 namespace {
 
 std::shared_ptr<ov::Model> make_scale_add_model() {
-    auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, 3, 8, 8});
-    auto y = std::make_shared<ov::op::extension::ve1::ExtScaleAdd>(x, 2.5f, -1.0f);
-    return std::make_shared<ov::Model>(ov::OutputVector{y}, ov::ParameterVector{x});
+    return ov_ext_test::make_scale_add_model(core_with_extension(), ov::element::f32, {1, 3, 8, 8}, 2.5f, -1.0f);
 }
 
 void copy_into(const fs::path& lib, const fs::path& dir) {

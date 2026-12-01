@@ -39,13 +39,14 @@ plugin-side passes registered through `IGpuPassRegistry`.
 - Passes run on every model compiled by a core with the extension: match only what you fully recognize.
 - `internal_buffers()` depends on shapes / attributes only (no host values).
 - Global work size must be a multiple of the local work size.
-- Inputs listed in `mutated_inputs()` must be connected to `Parameter`s.
+- Kernels must not write their inputs: in-place input mutation is not part of the GPU SPI v1.
 
 ## Validation
 
 ```bash
-cmake --build build --target openvino_runtime_extension ov_runtime_extension_tests openvino_intel_gpu_plugin -j
+cmake --build build --target openvino_runtime_extension ov_runtime_extension_tests ov_runtime_extension_unit_tests openvino_intel_gpu_plugin -j
 bin/intel64/Release/ov_runtime_extension_tests
+bin/intel64/Release/ov_runtime_extension_unit_tests
 python3 src/extension/tools/check_purity.py --all
 python3 src/extension/tools/check_op_completeness.py
 ```
