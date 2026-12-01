@@ -31,6 +31,7 @@ ext::TensorDesc to_tensor_desc(const ov::element::Type& type, const ov::PartialS
 
 // Creates a cldnn::external_op for an operation implemented by a runtime extension kernel provider.
 void CreateExternalOp(ProgramBuilder& p, const std::shared_ptr<ov::Node>& op, const std::shared_ptr<const ext::IGpuKernelProvider>& provider) {
+    OPENVINO_ASSERT(op->get_output_size() > 0, "[GPU] ", op->get_friendly_name(), ": runtime extension operations must have at least one output");
     auto inputs = p.GetInputInfo(op);
     const std::string layer_name = layer_type_name_ID(op);
 

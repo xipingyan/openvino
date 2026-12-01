@@ -52,6 +52,10 @@ bool concat_noop_optimization::match(concatenation_node& node) {
     if (node.is_dynamic()) {
         return false;
     }
+    // The padding of the concatenation output would be merged into the producer; runtime extension kernels only produce dense outputs.
+    if (node.get_dependencies().size() == 1 && node.get_dependency(0).is_type<external_op>()) {
+        return false;
+    }
     return node.get_dependencies().size() == 1 && !node.has_fused_primitives();
 }
 
@@ -454,8 +458,9 @@ static bool is_optimizable_padding_for_crop(const crop_node& node,
 // If another kernel is found to make the same assumption, add it here too.
 // gemm is here for the same reason (ocl gemm_tiled_opt), reached when a non-f16 precision
 // decomposes sdpa. Unconditional: preferred impl type is not the impl that gets built.
+// external_op: runtime extension kernels index their inputs densely.
 static bool requires_contiguous_input(const program_node& node) {
-    return node.is_type<scaled_dot_product_attention>() || node.is_type<gemm>();
+    return node.is_type<scaled_dot_product_attention>() || node.is_type<gemm>() || node.is_type<external_op>();
 }
 
 bool crop_in_place_optimization::can_crop_be_optimized_along_feature(const layout& crop_layout,

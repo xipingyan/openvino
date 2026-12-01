@@ -883,9 +883,12 @@ void program::apply_needed_padding(program_node& node, program_node& prev_node, 
 
     // Special handling for input nodes and for runtime extension kernels, which only produce dense outputs.
     if (prev_node.is_type<input_layout>() || prev_node.is_type<mutable_data>() || prev_node.is_type<external_op>()) {
+        // external_op may have several outputs: the reorder must read the output port the node is connected to
+        const auto port = static_cast<size_t>(node.get_dependency_with_port(0).second);
+        target_layout = prev_node.get_output_layout(false, port);
         target_layout.data_padding = needed_padding;
 
-        auto r_prim = std::make_shared<reorder>("reorder_input_" + node.id(), prev_node.id(), target_layout);
+        auto r_prim = std::make_shared<reorder>("reorder_input_" + node.id(), input_info(prev_node.id(), port), target_layout);
         add_intermediate(r_prim, node, 0);
         get_or_create(r_prim).recalc_output_layouts(false);
         return;
@@ -2086,6 +2089,12 @@ void program::load(cldnn::BinaryInputBuffer& ib,
                    std::shared_ptr<ov::intel_gpu::GpuWeightlessCacheMap> cache_attr_map) {
     init_program();
 
+    // Programs nested into this one (If / Loop bodies) are created with the configuration of the outermost program.
+    const bool is_outermost = ib.get_program_config() == nullptr;
+    if (is_outermost) {
+        ib.set_program_config(&_config);
+    }
+
     std::shared_ptr<WeightsMemory> weights_memory = nullptr;
     std::string weights_path = _config.get_weights_path();
     if (_config.get_enable_weightless()) {
@@ -2335,5 +2344,9 @@ void program::load(cldnn::BinaryInputBuffer& ib,
         if (const auto pad = ov::util::align_padding_size(dev_info.cacheline_size.value_or(0), ib.get_offset()); pad > 0) {
             ib.seek_current_ptr(pad);
         }
+    }
+
+    if (is_outermost) {
+        ib.set_program_config(nullptr);
     }
 }

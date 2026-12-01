@@ -350,11 +350,15 @@ void add_required_reorders::run(program& p) {
             for (size_t i = 0; i < usr->get_dependencies().size(); i++) {
                 const auto [dep, port] = usr->get_dependency_with_port(i);
                 auto layout_wo_padding = dep->get_output_layout(false, port);
-                if (!layout_wo_padding.data_padding) {
+                if (!layout_wo_padding.data_padding && !layout_wo_padding.data_padding.is_dynamic()) {
                     continue;
                 }
                 layout_wo_padding.data_padding = cldnn::padding{};
-                auto new_reorder = std::make_shared<reorder>(dep->id() + "_no_pad_reorder_" + usr->id(), input_info(dep->id(), port), layout_wo_padding);
+                // The id contains the output port and the input index: one dependency may be connected to several inputs
+                auto new_reorder =
+                    std::make_shared<reorder>(dep->id() + "_out" + std::to_string(port) + "_no_pad_reorder_" + usr->id() + "_in" + std::to_string(i),
+                                              input_info(dep->id(), port),
+                                              layout_wo_padding);
                 auto& new_reorder_node = p.get_or_create(new_reorder);
                 p.add_intermediate(new_reorder_node, *usr, i);
                 new_reorder_node.recalc_output_layouts(false);

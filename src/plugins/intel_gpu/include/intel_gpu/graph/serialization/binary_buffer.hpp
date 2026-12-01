@@ -12,6 +12,10 @@
 #include "helpers.hpp"
 #include "bind.hpp"
 
+namespace ov::intel_gpu {
+struct ExecutionConfig;
+}  // namespace ov::intel_gpu
+
 namespace cldnn {
 
 struct memory;
@@ -132,6 +136,14 @@ public:
     void* getKernelImplParams() const {
         return _impl_params;
     }
+    /// Configuration of the program being imported. Programs nested into it (If / Loop bodies) are created with it,
+    /// otherwise they would get a default configuration (e.g. without runtime extensions).
+    void set_program_config(const ov::intel_gpu::ExecutionConfig* config) {
+        _program_config = config;
+    }
+    const ov::intel_gpu::ExecutionConfig* get_program_config() const {
+        return _program_config;
+    }
     bool is_encrypted() const {
         return _is_encrypted;
     }
@@ -139,6 +151,7 @@ public:
 private:
     std::istream& _stream;
     void* _impl_params;
+    const ov::intel_gpu::ExecutionConfig* _program_config = nullptr;
     const size_t* _tensor_base_ptr;
     bool _is_encrypted;
     size_t _offset;

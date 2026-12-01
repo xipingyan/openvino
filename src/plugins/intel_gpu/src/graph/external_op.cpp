@@ -17,7 +17,8 @@ extern bool check_cm_jit_support(cldnn::engine& e, const cldnn::ExecutionConfig&
 
 namespace {
 
-enum class AttrTag : uint8_t { BOOL, I32, I64, U32, U64, F32, F64, STRING, ELEMENT_TYPE, VEC_I32, VEC_I64, VEC_U64, VEC_F32 };
+// Values are serialized into compiled models: new tags are only appended.
+enum class AttrTag : uint8_t { BOOL, I32, I64, U32, U64, F32, F64, STRING, ELEMENT_TYPE, VEC_I32, VEC_I64, VEC_U64, VEC_F32, VEC_F64, VEC_STRING };
 
 template <typename T>
 void put(std::string& out, const T& v) {
@@ -136,6 +137,15 @@ std::string external_op::encode_attrs(const ov::AnyMap& attrs) {
             put_vec(out, AttrTag::VEC_U64, value.as<std::vector<uint64_t>>());
         } else if (value.is<std::vector<float>>()) {
             put_vec(out, AttrTag::VEC_F32, value.as<std::vector<float>>());
+        } else if (value.is<std::vector<double>>()) {
+            put_vec(out, AttrTag::VEC_F64, value.as<std::vector<double>>());
+        } else if (value.is<std::vector<std::string>>()) {
+            const auto& strings = value.as<std::vector<std::string>>();
+            put(out, AttrTag::VEC_STRING);
+            put<uint64_t>(out, strings.size());
+            for (const auto& s : strings) {
+                put_bytes(out, s.data(), s.size());
+            }
         } else {
             OPENVINO_THROW("[GPU] external_op: unsupported type of attribute '", name, "': ", value.type_info().name());
         }
@@ -193,6 +203,18 @@ ov::AnyMap external_op::decode_attrs(const std::string& blob) {
         case AttrTag::VEC_F32:
             attrs[name] = r.get_vec<float>();
             break;
+        case AttrTag::VEC_F64:
+            attrs[name] = r.get_vec<double>();
+            break;
+        case AttrTag::VEC_STRING: {
+            const auto size = r.get<uint64_t>();
+            std::vector<std::string> strings;
+            for (uint64_t k = 0; k < size; k++) {
+                strings.push_back(r.get_bytes());
+            }
+            attrs[name] = std::move(strings);
+            break;
+        }
         default:
             OPENVINO_THROW("[GPU] external_op: unknown attribute tag ", static_cast<uint32_t>(tag));
         }

@@ -1,0 +1,216 @@
+// Copyright (C) 2018-2026 Intel Corporation
+// SPDX-License-Identifier: Apache-2.0
+//
+
+// Test-only runtime extension with GPU operations that the shipped extension does not provide: two inputs, two
+// outputs, several stages and attributes of different types. It exercises the generic plugin support of
+// multi-input / multi-output operations (padding, nested programs, model cache) through the public API.
+//
+//   ExtPair  : out0 = a + b, out1 = a - b, one stage
+//   ExtPair2 : same result, two stages whose names are equal after sanitizing ("s-1" / "s_1")
+
+#include <cstring>
+
+#include "openvino/core/attribute_visitor.hpp"
+#include "openvino/core/op_extension.hpp"
+#include "openvino/core/runtime_extension.hpp"
+#include "openvino/core/shape.hpp"
+#include "openvino/op/op.hpp"
+#include "openvino/runtime/extension/gpu_extension_api.hpp"
+#include "openvino/runtime/extension/kernel_provider_extension.hpp"
+
+namespace {
+
+using namespace ov::intel_gpu::ext;
+
+class PairBase : public ov::op::Op {
+public:
+    PairBase() = default;
+    PairBase(const ov::Output<ov::Node>& a, const ov::Output<ov::Node>& b) : ov::op::Op({a, b}) {}
+
+    void validate_and_infer_types() override {
+        NODE_VALIDATION_CHECK(this, get_input_size() == 2, "expects two inputs");
+        set_output_type(0, get_input_element_type(0), get_input_partial_shape(0));
+        set_output_type(1, get_input_element_type(0), get_input_partial_shape(0));
+    }
+    bool has_evaluate() const override {
+        return false;
+    }
+};
+
+class ExtPair : public PairBase {
+public:
+    OPENVINO_OP("ExtPair", "test");
+    ExtPair() = default;
+    ExtPair(const ov::Output<ov::Node>& a, const ov::Output<ov::Node>& b) : PairBase(a, b) {
+        constructor_validate_and_infer_types();
+    }
+    // Attributes of several types: they only exercise ov::create_op, the kernel does not use them.
+    bool visit_attributes(ov::AttributeVisitor& visitor) override {
+        visitor.on_attribute("dtype", m_dtype);
+        visitor.on_attribute("u32", m_u32);
+        visitor.on_attribute("count", m_count);
+        visitor.on_attribute("shape", m_shape);
+        return true;
+    }
+    std::shared_ptr<ov::Node> clone_with_new_inputs(const ov::OutputVector& new_args) const override {
+        check_new_args_count(this, new_args);
+        auto op = std::make_shared<ExtPair>(new_args.at(0), new_args.at(1));
+        op->m_dtype = m_dtype;
+        op->m_u32 = m_u32;
+        op->m_count = m_count;
+        op->m_shape = m_shape;
+        return op;
+    }
+
+private:
+    ov::element::Type m_dtype = ov::element::f32;
+    uint32_t m_u32 = 0;
+    size_t m_count = 0;
+    ov::Shape m_shape;
+};
+
+class ExtPair2 : public PairBase {
+public:
+    OPENVINO_OP("ExtPair2", "test");
+    ExtPair2() = default;
+    ExtPair2(const ov::Output<ov::Node>& a, const ov::Output<ov::Node>& b) : PairBase(a, b) {
+        constructor_validate_and_infer_types();
+    }
+    bool visit_attributes(ov::AttributeVisitor&) override {
+        return true;
+    }
+    std::shared_ptr<ov::Node> clone_with_new_inputs(const ov::OutputVector& new_args) const override {
+        check_new_args_count(this, new_args);
+        return std::make_shared<ExtPair2>(new_args.at(0), new_args.at(1));
+    }
+};
+
+const char* kBothOutputs = R"CL(
+__kernel void KERNEL_NAME(const __global float* a, const __global float* b, __global float* o0, __global float* o1, uint n) {
+    const uint i = get_global_id(0);
+    if (i < n) {
+        o0[i] = a[i] + b[i];
+        o1[i] = a[i] - b[i];
+    }
+}
+)CL";
+const char* kFirstOutput = R"CL(
+__kernel void KERNEL_NAME(const __global float* a, const __global float* b, __global float* o0, uint n) {
+    const uint i = get_global_id(0);
+    if (i < n) {
+        o0[i] = a[i] + b[i];
+    }
+}
+)CL";
+const char* kSecondOutput = R"CL(
+__kernel void KERNEL_NAME(const __global float* a, const __global float* b, __global float* o1, uint n) {
+    const uint i = get_global_id(0);
+    if (i < n) {
+        o1[i] = a[i] - b[i];
+    }
+}
+)CL";
+
+const std::vector<std::string> kNames{"first", "second"};
+const std::vector<double> kScales{0.5, 2.0};
+
+class PairProvider : public IGpuKernelProvider {
+public:
+    explicit PairProvider(bool two_stages) : m_two_stages(two_stages) {}
+
+    std::string provider_id() const override {
+        return m_two_stages ? "ExtPair2@test" : "ExtPair@test";
+    }
+    std::string content_hash() const override {
+        return "test-pair-1";
+    }
+    // Constant attributes of the types that the model cache has to serialize (checked again in dispatch()).
+    ov::AnyMap capture_attrs(const ov::Node&) const override {
+        return {{"names", kNames}, {"scales", kScales}};
+    }
+    bool validate(const NodeView& view) const override {
+        return view.inputs.size() == 2 && view.outputs.size() == 2 && view.inputs[0].type == ov::element::f32;
+    }
+    std::vector<TensorDesc> infer_outputs(const NodeView& view) const override {
+        return {view.inputs.at(0), view.inputs.at(0)};
+    }
+    std::vector<StageSpec> make_stages(const NodeView&) const override {
+        StageSpec stage;
+        stage.language = KernelLanguage::OCL;
+        if (!m_two_stages) {
+            stage.name = "main";
+            stage.source = kBothOutputs;
+            stage.args = {{ArgKind::INPUT, 0},
+                          {ArgKind::INPUT, 1},
+                          {ArgKind::OUTPUT, 0},
+                          {ArgKind::OUTPUT, 1},
+                          {ArgKind::SCALAR, 0}};
+            return {stage};
+        }
+        StageSpec first = stage;
+        first.name = "s-1";
+        first.source = kFirstOutput;
+        first.args = {{ArgKind::INPUT, 0}, {ArgKind::INPUT, 1}, {ArgKind::OUTPUT, 0}, {ArgKind::SCALAR, 0}};
+        StageSpec second = stage;
+        second.name = "s_1";
+        second.source = kSecondOutput;
+        second.args = {{ArgKind::INPUT, 0}, {ArgKind::INPUT, 1}, {ArgKind::OUTPUT, 1}, {ArgKind::SCALAR, 0}};
+        return {first, second};
+    }
+    void dispatch(uint32_t, const RuntimeView& view, DispatchSpec& out) const override {
+        // Attributes must survive the compile -> export -> import round trip unchanged
+        OPENVINO_ASSERT(view.attrs.at("names").as<std::vector<std::string>>() == kNames,
+                        "attribute 'names' is corrupted");
+        OPENVINO_ASSERT(view.attrs.at("scales").as<std::vector<double>>() == kScales,
+                        "attribute 'scales' is corrupted");
+        const size_t n = view.inputs.at(0).element_count();
+        const size_t rounded = ((n + 63) / 64) * 64;
+        out.gws = {rounded == 0 ? 64 : rounded, 1, 1};
+        out.lws = {64, 1, 1};
+        out.scalars = {Scalar::make_u32(static_cast<uint32_t>(n))};
+    }
+
+private:
+    bool m_two_stages;
+};
+
+class Binder final : public IGpuExtensionBinder_v1 {
+public:
+    bool bind_kernels(IGpuKernelRegistry& registry) const override {
+        bool ok = registry.register_provider(ExtPair::get_type_info_static(), std::make_shared<PairProvider>(false));
+        ok &= registry.register_provider(ExtPair2::get_type_info_static(), std::make_shared<PairProvider>(true));
+        return ok;
+    }
+    bool bind_passes(IGpuPassRegistry&) const override {
+        return true;
+    }
+    std::string content_hash() const override {
+        return "test-pair-binder-1";
+    }
+};
+
+class PairGpuExtension final : public ov::KernelProviderExtension {
+public:
+    const char* get_target_device() const noexcept override {
+        return "GPU";
+    }
+    const void* query_interface(const char* interface_id, uint32_t version) const noexcept override {
+        if (interface_id && std::strcmp(interface_id, kGpuExtensionBinderV1Id) == 0 &&
+            version == kGpuExtensionBinderV1Version) {
+            return static_cast<const IGpuExtensionBinder_v1*>(&m_binder);
+        }
+        return nullptr;
+    }
+
+private:
+    Binder m_binder;
+};
+
+}  // namespace
+
+OPENVINO_CREATE_RUNTIME_EXTENSIONS("test_pair_extension",
+                                   "0.0.0",
+                                   std::make_shared<ov::OpExtension<ExtPair>>(),
+                                   std::make_shared<ov::OpExtension<ExtPair2>>(),
+                                   std::make_shared<PairGpuExtension>())

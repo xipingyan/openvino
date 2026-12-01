@@ -25,6 +25,17 @@ foreach(kind IN LISTS OV_EXT_MOCK_KINDS)
 endforeach()
 
 #
+# Test-only extension with multi-input / multi-output / multi-stage GPU operations (loaded with mock_library("pair"))
+#
+set(pair_target ov_runtime_ext_mock_pair)
+add_library(${pair_target} MODULE ${CMAKE_CURRENT_SOURCE_DIR}/mocks/pair_extension.cpp)
+target_link_libraries(${pair_target} PRIVATE openvino::runtime openvino::runtime::dev)
+set_target_properties(${pair_target} PROPERTIES
+    LIBRARY_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/mocks
+    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/mocks)
+list(APPEND OV_EXT_MOCK_TARGETS ${pair_target})
+
+#
 # Functional tests: consume the extension like any OpenVINO user (IR, ov::create_op dev API, plugins) and
 # depend on OpenVINO only. They must not include or compile extension sources.
 #
@@ -35,6 +46,7 @@ add_executable(${TEST_TARGET}
     ${CMAKE_CURRENT_SOURCE_DIR}/test_discovery.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test_public_op.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test_lifecycle.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/test_multi_io.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test_ext_scale_add_gpu.cpp)
 
 target_link_libraries(${TEST_TARGET} PRIVATE gtest_main openvino::runtime openvino::runtime::dev openvino::util)

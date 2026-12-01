@@ -6,9 +6,11 @@
 
 #include <filesystem>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <system_error>
+#include <utility>
 #include <variant>
 
 #include "check_network_batchable.hpp"
@@ -16,11 +18,15 @@
 #include "model_reader.hpp"
 #include "openvino/core/any.hpp"
 #include "openvino/core/attribute_adapter.hpp"
+#include "openvino/core/axis_vector.hpp"
+#include "openvino/core/coordinate.hpp"
 #include "openvino/core/except.hpp"
 #include "openvino/core/model_util.hpp"
 #include "openvino/core/op_extension.hpp"
 #include "openvino/core/preprocess/pre_post_process.hpp"
+#include "openvino/core/shape.hpp"
 #include "openvino/core/so_extension.hpp"
+#include "openvino/core/strides.hpp"
 #include "openvino/core/version.hpp"
 #include "openvino/opsets/opset.hpp"
 #include "openvino/pass/manager.hpp"
@@ -1968,6 +1974,7 @@ namespace {
 
 // Sets operation attributes from an AnyMap. Attributes absent from the map keep their default value; the names that
 // were set are recorded so that attributes the operation does not visit can be reported.
+// Integers are passed as int64_t. They are checked against the range of the attribute type instead of wrapping around.
 class AnyMapAttributeReader : public ov::AttributeVisitor {
 public:
     explicit AnyMapAttributeReader(const ov::AnyMap& attributes) : m_attributes(attributes) {}
@@ -1978,7 +1985,7 @@ public:
             return;
         }
         try {
-            adapter.set_as_any(it->second);
+            set_attribute(adapter, it->second);
         } catch (const std::exception& e) {
             OPENVINO_THROW("Cannot set attribute '", name, "': ", e.what());
         }
@@ -1996,6 +2003,64 @@ public:
     }
 
 private:
+    template <typename AT>
+    static bool is_adapter_of(const ov::ValueAccessor<void>& adapter) {
+        return adapter.get_type_info() == ov::AttributeAdapter<AT>::get_type_info_static();
+    }
+
+    template <typename AT>
+    static void check_integer(const ov::ValueAccessor<void>& adapter, int64_t value) {
+        OPENVINO_ASSERT(!is_adapter_of<AT>(adapter) || std::in_range<AT>(value),
+                        "value ",
+                        value,
+                        " is out of range [",
+                        static_cast<long long>(std::numeric_limits<AT>::min()),
+                        ", ",
+                        static_cast<unsigned long long>(std::numeric_limits<AT>::max()),
+                        "]");
+    }
+
+    static void check_non_negative(const ov::ValueAccessor<void>& adapter, const std::vector<int64_t>& values) {
+        // Containers of unsigned values are accessed as std::vector<int64_t>
+        const bool unsigned_container = is_adapter_of<ov::Shape>(adapter) || is_adapter_of<ov::Strides>(adapter) ||
+                                        is_adapter_of<ov::Coordinate>(adapter) ||
+                                        is_adapter_of<ov::AxisVector>(adapter);
+        if (unsigned_container) {
+            OPENVINO_ASSERT(std::none_of(values.begin(),
+                                         values.end(),
+                                         [](int64_t v) {
+                                             return v < 0;
+                                         }),
+                            "negative values are not allowed");
+        }
+    }
+
+    static void set_attribute(ov::ValueAccessor<void>& adapter, const ov::Any& value) {
+        if (is_adapter_of<ov::element::Type>(adapter)) {
+            // The adapter accepts a string only: also accept ov::element::Type
+            if (value.is<ov::element::Type>()) {
+                static_cast<ov::ValueAccessor<std::string>&>(adapter).set(
+                    value.as<ov::element::Type>().get_type_name());
+                return;
+            }
+        } else if (value.is<int64_t>()) {
+            const auto v = value.as<int64_t>();
+            check_integer<int8_t>(adapter, v);
+            check_integer<int16_t>(adapter, v);
+            check_integer<int32_t>(adapter, v);
+            check_integer<uint8_t>(adapter, v);
+            check_integer<uint16_t>(adapter, v);
+            check_integer<uint32_t>(adapter, v);
+            check_integer<uint64_t>(adapter, v);
+#if defined(__APPLE__) || defined(__EMSCRIPTEN__)
+            check_integer<size_t>(adapter, v);
+#endif
+        } else if (value.is<std::vector<int64_t>>()) {
+            check_non_negative(adapter, value.as<std::vector<int64_t>>());
+        }
+        adapter.set_as_any(value);
+    }
+
     const ov::AnyMap& m_attributes;
     std::unordered_set<std::string> m_visited;
 };

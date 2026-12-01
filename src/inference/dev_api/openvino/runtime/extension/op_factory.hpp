@@ -31,8 +31,10 @@ namespace ov {
  * @param version Operation version (opset) name, e.g. "ve1".
  * @param inputs Input values of the operation.
  * @param attributes Attribute values by name. Each value must hold the attribute type the operation visits (or the
- * accessor type, e.g. double for a float attribute, std::string for an enum). Attributes that are not provided keep
- * the default value of the operation.
+ * accessor type, e.g. double for a float attribute, std::string or ov::element::Type for an element type). Integers
+ * are passed as int64_t and must be in the range of the attribute type, containers of unsigned values (ov::Shape,
+ * ov::Strides, ...) as std::vector<int64_t> with non-negative values. Attributes that are not provided keep the default
+ * value of the operation.
  * @return Outputs of the created operation.
  * @throws ov::Exception if no extension registered in `core` provides (`type`, `version`), if an attribute name is
  * not visited by the operation, if an attribute value has an unexpected type, or if the operation validation fails.

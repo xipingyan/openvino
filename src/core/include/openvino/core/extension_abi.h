@@ -89,9 +89,13 @@ typedef void* (*ov_runtime_extension_get_fn)(void* payload, size_t index);
 /** @brief Destroys the payload and all extension objects it owns, inside the extension library. */
 typedef void (*ov_runtime_extension_destroy_fn)(void* payload);
 
-/** @brief Handshake manifest. Standard layout; new fields may only be appended. */
+/**
+ * @brief Handshake manifest. Standard layout; new fields may only be appended.
+ * An extension writes back min(host size, own size) into struct_size and must not write fields beyond the size the
+ * host passed.
+ */
 typedef struct OvRuntimeExtensionManifest {
-    uint32_t struct_size;          /* [in/out] host passes sizeof(manifest); extension writes back its size */
+    uint32_t struct_size;          /* [in/out] host passes sizeof(manifest); extension writes back the size it used */
     uint32_t abi_major;            /* [out] OV_RUNTIME_EXTENSION_ABI_MAJOR used to build the extension */
     uint32_t abi_minor;            /* [out] OV_RUNTIME_EXTENSION_ABI_MINOR used to build the extension */
     uint32_t ov_version_major;     /* [out] OPENVINO_VERSION_MAJOR used to build the extension */
@@ -107,8 +111,10 @@ typedef struct OvRuntimeExtensionManifest {
     ov_runtime_extension_destroy_fn destroy_payload; /* [out] non-null if extension_payload != NULL */
 } OvRuntimeExtensionManifest;
 
-/** @brief Minimal valid manifest size for ABI 1.0. */
-#define OV_RUNTIME_EXTENSION_MANIFEST_V1_0_SIZE sizeof(OvRuntimeExtensionManifest)
+/** @brief Minimal valid manifest size for ABI 1.0: it ends at the last ABI 1.0 field and must not grow. */
+#define OV_RUNTIME_EXTENSION_MANIFEST_V1_0_SIZE              \
+    (offsetof(OvRuntimeExtensionManifest, destroy_payload) + \
+     sizeof(((const OvRuntimeExtensionManifest*)0)->destroy_payload))
 
 /** @brief Signature of the runtime extension entry point. */
 typedef int32_t (*ov_create_runtime_extensions_fn)(OvRuntimeExtensionManifest* out_manifest);

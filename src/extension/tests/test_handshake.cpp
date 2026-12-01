@@ -84,6 +84,23 @@ TEST(RuntimeExtensionHandshake, ValidateRejectsAbiAndToolchainMismatch) {
     EXPECT_THROW(validate(toolchain), ov::Exception);
 }
 
+TEST(RuntimeExtensionHandshake, ValidateDoesNotReadPointersOfOtherAbiMajor) {
+    // A different ABI major may change the layout: the string pointers must not be dereferenced before the check.
+    auto m = make_valid_manifest();
+    m.abi_major += 1;
+    m.extension_name = reinterpret_cast<const char*>(0x10);
+    m.extension_version = reinterpret_cast<const char*>(0x10);
+    EXPECT_THROW(validate(m), ov::Exception);
+}
+
+TEST(RuntimeExtensionHandshake, ManifestSizeOfAbi1_0IsFrozen) {
+    // New fields are appended after destroy_payload by later minor versions; the ABI 1.0 size must not follow them.
+    constexpr size_t kSizeOfV1_0 =
+        offsetof(OvRuntimeExtensionManifest, destroy_payload) + sizeof(ov_runtime_extension_destroy_fn);
+    EXPECT_EQ(OV_RUNTIME_EXTENSION_MANIFEST_V1_0_SIZE, kSizeOfV1_0);
+    EXPECT_LE(OV_RUNTIME_EXTENSION_MANIFEST_V1_0_SIZE, sizeof(OvRuntimeExtensionManifest));
+}
+
 TEST(RuntimeExtensionHandshake, ValidateRejectsIncompletePayload) {
     auto m = make_valid_manifest();
     m.extension_count = 1;  // but no get_extension / destroy_payload

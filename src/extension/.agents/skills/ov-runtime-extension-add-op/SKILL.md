@@ -11,8 +11,7 @@ IR reader are generic (red lines R1, R7 in [AGENTS.md](../../../AGENTS.md)).
 Reference implementation: **`ExtScaleAdd` (`ve1`)** - copy its files and adapt.
 Short checklist: [docs/add_new_op.md](../../../docs/add_new_op.md).
 
-Paths below are relative to the repository root
-(`/home/xiping/mygithub/ov_extension/openvino`), so `src/extension/` is spelled
+Paths below are relative to the repository root (`<repo_root>`), so `src/extension/` is spelled
 out everywhere. `<Op>` = CamelCase type (`ExtScaleAdd`), `<op>` = snake_case
 (`ext_scale_add`), `<N>` = IR version. **NEW** = create the file, **EDIT** =
 modify an existing file.
@@ -43,8 +42,9 @@ CMake lists a file that does not exist yet, so create the files first.
 ## Step 0 - Define the contract
 
 Decide before coding: input order and dtypes, output shapes/dtypes, attribute
-names and types (`bool`, `int64_t`, `double`/`float`, `std::string` - only these
-are readable by `collect_attributes`, see step 6), supported devices, and the
+names and types (everything `collect_attributes` can read, see step 6: `bool`, `int64_t`, `double`, `std::string`,
+`std::vector<int64_t>`/`<double>`/`<std::string>`; integers, `float`, enums,
+`ov::element::Type` and `ov::Shape` map onto these), supported devices, and the
 IR version `ve<N>`. This is the interface seen by IR, `ov::create_op` and the
 GPU provider. Changing it later requires a new `ve<N>`.
 
@@ -150,7 +150,7 @@ Methods and their meaning:
 |---|---|
 | `provider_id()` | `"<Op>@ve<N>"`; stored in exported compiled models, must be stable |
 | `content_hash()` | return the **generated** `kernels::<op>_cl_hash` (combine with `+` for several kernels). Never hand written (name rule: file `<op>.cl` -> `<op>_cl`) |
-| `capture_attrs(const ov::Node&)` | `return collect_attributes(node);` (`attribute_collector.hpp`, uses `visit_attributes`, no `dynamic_cast`, R4). float attributes arrive as `double` |
+| `capture_attrs(const ov::Node&)` | `return collect_attributes(node);` (`attribute_collector.hpp`, uses `visit_attributes`, no `dynamic_cast`, R4). float attributes arrive as `double`, integers as `int64_t`, `ov::Shape` and integer vectors as `std::vector<int64_t>`, enums and `ov::element::Type` as `std::string` |
 | `validate(NodeView)` | dtype/rank/device checks (`view.device.supports_fp16`); `false` = op unsupported on this device |
 | `infer_outputs(NodeView)` | output `TensorDesc`s from inputs only, no values |
 | `make_stages(NodeView)` | one `StageSpec` per kernel: name, `KernelLanguage::OCL`, `source = kernels::<op>_cl`, JIT `defines`, `build_options`, `args` |
@@ -269,7 +269,7 @@ All test files live in `src/extension/tests/`. Reference: `test_ext_scale_add_gp
 
 ## Step 11 - Build and validate
 
-Run from the repository root (`/home/xiping/mygithub/ov_extension/openvino`;
+Run from the repository root (`<repo_root>`;
 build dir `build/`, binaries in `bin/intel64/Release/`):
 
 ```bash

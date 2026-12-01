@@ -56,11 +56,10 @@ void ov::detail::validate_runtime_extension_manifest(const OvRuntimeExtensionMan
                     manifest.struct_size,
                     " < ",
                     OV_RUNTIME_EXTENSION_MANIFEST_V1_0_SIZE);
-    const auto name = manifest_name(manifest);
+    // Pointers of the manifest are only trusted once the ABI major version is known to match: a different major may
+    // change the layout.
     OPENVINO_ASSERT(manifest.abi_major == host_abi_major && manifest.abi_minor <= host_abi_minor,
-                    "Runtime extension '",
-                    name,
-                    "' C ABI ",
+                    "Runtime extension C ABI ",
                     manifest.abi_major,
                     ".",
                     manifest.abi_minor,
@@ -68,6 +67,7 @@ void ov::detail::validate_runtime_extension_manifest(const OvRuntimeExtensionMan
                     host_abi_major,
                     ".",
                     host_abi_minor);
+    const auto name = manifest_name(manifest);
     OPENVINO_ASSERT(manifest.toolchain_abi_flags == expected_toolchain_flags,
                     "Runtime extension '",
                     name,

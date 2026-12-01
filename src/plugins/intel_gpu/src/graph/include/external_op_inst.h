@@ -36,7 +36,9 @@ public:
     template <typename ShapeType>
     static std::vector<layout> calc_output_layouts(const external_op_node& node, const kernel_impl_params& impl_params);
     static layout calc_output_layout(const external_op_node& node, const kernel_impl_params& impl_params) {
-        return calc_output_layouts<ov::PartialShape>(node, impl_params)[0];
+        const auto layouts = calc_output_layouts<ov::PartialShape>(node, impl_params);
+        OPENVINO_ASSERT(!layouts.empty(), "[GPU] external_op ", node.id(), ": the operation has no outputs");
+        return layouts[0];
     }
 
     static std::string to_string(const external_op_node& node);

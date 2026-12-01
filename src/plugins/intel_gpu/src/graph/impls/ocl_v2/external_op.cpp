@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cctype>
 #include <optional>
+#include <set>
 
 #include "external_op_inst.h"
 #include "intel_gpu/graph/kernel_impl_params.hpp"
@@ -151,8 +152,8 @@ public:
         const auto& spec = *m_spec;
         const bool is_cm = spec.language == gpu_ext::KernelLanguage::CM;
 
-        const std::string entry_point =
-            "ext_" + sanitize(m_ctx->provider_id) + "_" + sanitize(spec.name) + "_" + std::to_string(params.hash()) + (params.is_dynamic() ? "__sa" : "");
+        const std::string entry_point = "ext_" + sanitize(m_ctx->provider_id) + "_" + sanitize(spec.name) + "_s" + std::to_string(m_stage_idx) + "_" +
+                                        std::to_string(params.hash()) + (params.is_dynamic() ? "__sa" : "");
 
         std::string code;
         code += "\n// Runtime extension kernel: " + m_ctx->provider_id + " stage " + spec.name + "\n";
@@ -318,6 +319,15 @@ public:
     }
 
     void update_rt_params(const cldnn::primitive_inst& instance) override {
+        // The graph optimizer must keep every input and output dense: fail instead of computing with a wrong layout.
+        const auto& impl_params = *instance.get_impl_params();
+        for (const auto& l : impl_params.input_layouts) {
+            OPENVINO_ASSERT(!l.data_padding, "[GPU] external_op ", m_ctx->provider_id, ": padded input is not supported");
+        }
+        for (const auto& l : impl_params.output_layouts) {
+            OPENVINO_ASSERT(!l.data_padding, "[GPU] external_op ", m_ctx->provider_id, ": padded output is not supported");
+        }
+
         // update_stages_flags() overwrites the flags of every stage, but a stage skipped by execution_order() has not
         // consumed its pending updates yet (execute_stage() clears them): keep them until the stage actually runs.
         std::vector<std::pair<bool, bool>> pending;
@@ -438,6 +448,15 @@ std::unique_ptr<primitive_impl> ExternalOpImpl::create_impl(const program_node& 
     auto ctx = make_context(params, provider);
     const auto specs = provider->make_stages(external_op_inst::make_node_view(params));
     OPENVINO_ASSERT(!specs.empty(), "[GPU] external_op ", ctx->provider_id, ": provider returned no stages");
+    std::set<std::string> stage_names;
+    for (const auto& spec : specs) {
+        OPENVINO_ASSERT(!spec.name.empty() && stage_names.insert(spec.name).second,
+                        "[GPU] external_op ",
+                        ctx->provider_id,
+                        ": stage names must be non-empty and unique, got '",
+                        spec.name,
+                        "'");
+    }
     return std::make_unique<ExternalImpl>(std::move(ctx), specs, params);
 }
 
