@@ -15,6 +15,7 @@
 #include "itt.hpp"
 #include "model_reader.hpp"
 #include "openvino/core/any.hpp"
+#include "openvino/core/attribute_adapter.hpp"
 #include "openvino/core/except.hpp"
 #include "openvino/core/model_util.hpp"
 #include "openvino/core/op_extension.hpp"
@@ -1961,6 +1962,85 @@ std::vector<ov::Extension::Ptr> ov::CoreImpl::get_extensions_for_device(const st
 
 uint64_t ov::CoreImpl::get_extensions_epoch() const {
     return m_extensions_epoch.load();
+}
+
+namespace {
+
+// Sets operation attributes from an AnyMap. Attributes absent from the map keep their default value; the names that
+// were set are recorded so that attributes the operation does not visit can be reported.
+class AnyMapAttributeReader : public ov::AttributeVisitor {
+public:
+    explicit AnyMapAttributeReader(const ov::AnyMap& attributes) : m_attributes(attributes) {}
+
+    void on_adapter(const std::string& name, ov::ValueAccessor<void>& adapter) override {
+        const auto it = m_attributes.find(name);
+        if (it == m_attributes.end()) {
+            return;
+        }
+        try {
+            adapter.set_as_any(it->second);
+        } catch (const std::exception& e) {
+            OPENVINO_THROW("Cannot set attribute '", name, "': ", e.what());
+        }
+        m_visited.insert(name);
+    }
+
+    std::vector<std::string> unused() const {
+        std::vector<std::string> names;
+        for (const auto& [name, value] : m_attributes) {
+            if (!m_visited.count(name)) {
+                names.push_back(name);
+            }
+        }
+        return names;
+    }
+
+private:
+    const ov::AnyMap& m_attributes;
+    std::unordered_set<std::string> m_visited;
+};
+
+}  // namespace
+
+ov::OutputVector ov::CoreImpl::create_op(const std::string& type,
+                                         const std::string& version,
+                                         const ov::OutputVector& inputs,
+                                         const ov::AnyMap& attributes) const {
+    std::shared_ptr<ov::BaseOpExtension> op_extension;
+    for (const auto& ext : get_extensions_copy()) {
+        auto ext_obj = ext;
+        if (auto so_ext = std::dynamic_pointer_cast<ov::detail::SOExtension>(ext_obj)) {
+            ext_obj = so_ext->extension();
+        }
+        if (auto candidate = std::dynamic_pointer_cast<ov::BaseOpExtension>(ext_obj)) {
+            const auto& type_info = candidate->get_type_info();
+            if (type == type_info.name && version == type_info.version_id) {
+                op_extension = std::move(candidate);
+                break;
+            }
+        }
+    }
+    OPENVINO_ASSERT(op_extension,
+                    "Operation ",
+                    type,
+                    " (version ",
+                    version,
+                    ") is not provided by any extension registered in this ov::Core. If it is implemented by a runtime "
+                    "extension, place the extension library in <OpenVINO library dir>/openvino_extensions or load it "
+                    "with ov::Core::add_extension().");
+
+    AnyMapAttributeReader reader(attributes);
+    auto outputs = op_extension->create(inputs, reader);
+    const auto unused = reader.unused();
+    OPENVINO_ASSERT(unused.empty(),
+                    "Operation ",
+                    type,
+                    " (version ",
+                    version,
+                    ") has no attribute '",
+                    unused.front(),
+                    "'");
+    return outputs;
 }
 
 std::vector<ov::Extension::Ptr> ov::CoreImpl::get_extensions_copy() const {

@@ -26,6 +26,7 @@
 #include "lstm_seq_inst.h"
 #include "border_inst.h"
 #include "lora_inst.h"
+#include "external_op_inst.h"
 #include "mvn_inst.h"
 #include "paged_qsa_indexer_inst.h"
 #include "qsa_indexer_inst.h"
@@ -611,6 +612,10 @@ bool crop_in_place_optimization::match(const program_node& node,
             return false;
         }
         if (user->is_type<lora>()) {
+            return false;
+        }
+        // Runtime extension kernels index their inputs densely and do not support padded (in-place crop) views
+        if (user->is_type<external_op>()) {
             return false;
         }
         // The QSA kernels address their activations as dense arrays.

@@ -9,6 +9,7 @@
 #include "openvino/core/so_extension.hpp"
 #include "openvino/frontend/manager.hpp"
 #include "openvino/runtime/device_id_parser.hpp"
+#include "openvino/runtime/extension/op_factory.hpp"
 #include "openvino/runtime/iremote_context.hpp"
 #include "openvino/util/file_util.hpp"
 
@@ -336,6 +337,21 @@ RemoteContext Core::get_default_context(const std::string& device_name) {
 
 void shutdown() {
     frontend::FrontEndManager::shutdown();
+}
+
+class CoreImplAccessor {
+public:
+    static const CoreImpl& get(const Core& core) {
+        return *core._impl;
+    }
+};
+
+OutputVector create_op(const Core& core,
+                       const std::string& type,
+                       const std::string& version,
+                       const OutputVector& inputs,
+                       const AnyMap& attributes) {
+    OV_CORE_CALL_STATEMENT(return CoreImplAccessor::get(core).create_op(type, version, inputs, attributes););
 }
 
 }  // namespace ov

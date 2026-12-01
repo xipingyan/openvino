@@ -22,6 +22,7 @@
 
 #include <array>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <memory>
 #include <numeric>
@@ -30,6 +31,7 @@
 #include <vector>
 
 #include "openvino/core/any.hpp"
+#include "openvino/core/except.hpp"
 #include "openvino/core/node.hpp"
 #include "openvino/core/type.hpp"
 #include "openvino/core/type/element_type.hpp"
@@ -98,21 +100,37 @@ struct HostValue {
     template <typename T>
     T as_scalar(size_t idx = 0) const {
         if (type == ov::element::i64) {
-            return static_cast<T>(reinterpret_cast<const int64_t*>(bytes.data())[idx]);
+            return static_cast<T>(read<int64_t>(idx));
         } else if (type == ov::element::i32) {
-            return static_cast<T>(reinterpret_cast<const int32_t*>(bytes.data())[idx]);
+            return static_cast<T>(read<int32_t>(idx));
         } else if (type == ov::element::u32) {
-            return static_cast<T>(reinterpret_cast<const uint32_t*>(bytes.data())[idx]);
+            return static_cast<T>(read<uint32_t>(idx));
         } else if (type == ov::element::u64) {
-            return static_cast<T>(reinterpret_cast<const uint64_t*>(bytes.data())[idx]);
+            return static_cast<T>(read<uint64_t>(idx));
         } else if (type == ov::element::f32) {
-            return static_cast<T>(reinterpret_cast<const float*>(bytes.data())[idx]);
+            return static_cast<T>(read<float>(idx));
         } else if (type == ov::element::u8 || type == ov::element::boolean) {
-            return static_cast<T>(bytes[idx]);
+            return static_cast<T>(read<uint8_t>(idx));
         } else if (type == ov::element::i8) {
-            return static_cast<T>(reinterpret_cast<const int8_t*>(bytes.data())[idx]);
+            return static_cast<T>(read<int8_t>(idx));
         }
         OPENVINO_THROW("HostValue::as_scalar: unsupported element type ", type);
+    }
+
+private:
+    template <typename Elem>
+    Elem read(size_t idx) const {
+        OPENVINO_ASSERT(idx < bytes.size() / sizeof(Elem),
+                        "HostValue::as_scalar: index ",
+                        idx,
+                        " is out of range for input ",
+                        input_idx,
+                        " with ",
+                        bytes.size() / sizeof(Elem),
+                        " elements");
+        Elem value;
+        std::memcpy(&value, bytes.data() + idx * sizeof(Elem), sizeof(Elem));
+        return value;
     }
 };
 
@@ -245,11 +263,6 @@ public:
         return {};
     }
 
-    /// @brief Inputs that are written in place by the kernels. Such inputs must come directly from Parameters.
-    virtual std::vector<uint32_t> mutated_inputs(const NodeView& /*view*/) const {
-        return {};
-    }
-
     /// @brief Kernels of the implementation for this node instance.
     virtual std::vector<StageSpec> make_stages(const NodeView& view) const = 0;
 
@@ -259,7 +272,7 @@ public:
         return {};
     }
 
-    /// @brief Indices of stages to execute, in order. Default: all stages.
+    /// @brief Indices of stages to execute, in order (at least one). Default: all stages.
     virtual std::vector<uint32_t> execution_order(const RuntimeView& /*view*/, size_t n_stages) const {
         std::vector<uint32_t> order(n_stages);
         std::iota(order.begin(), order.end(), 0u);

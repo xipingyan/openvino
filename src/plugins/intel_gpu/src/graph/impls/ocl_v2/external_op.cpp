@@ -318,7 +318,18 @@ public:
     }
 
     void update_rt_params(const cldnn::primitive_inst& instance) override {
+        // update_stages_flags() overwrites the flags of every stage, but a stage skipped by execution_order() has not
+        // consumed its pending updates yet (execute_stage() clears them): keep them until the stage actually runs.
+        std::vector<std::pair<bool, bool>> pending;
+        pending.reserve(_stages.size());
+        for (const auto* stage : _stages) {
+            pending.emplace_back(stage->kd.need_args_update, stage->kd.need_dispatch_data_update);
+        }
         update_stages_flags(instance);
+        for (size_t i = 0; i < _stages.size(); i++) {
+            _stages[i]->kd.need_args_update |= pending[i].first;
+            _stages[i]->kd.need_dispatch_data_update |= pending[i].second;
+        }
 
         if (!m_ctx->host_read_inputs.empty()) {
             const auto& params = *instance.get_impl_params();
@@ -363,7 +374,13 @@ public:
         }
         const auto* rt = static_cast<const ExternalRtParams*>(m_rt_params.get());
         const auto view = make_runtime_view(params, *m_ctx, rt ? rt->host_values : nullptr);
+        // Before the first execution (e.g. kernels dump info at compile time) values of non-constant host-read inputs
+        // are not available: providers are only called with all host_read_inputs() present.
+        if (view.host_inputs.size() != m_ctx->host_read_inputs.size()) {
+            return _order;
+        }
         const auto order = m_ctx->provider->execution_order(view, _stages.size());
+        OPENVINO_ASSERT(!order.empty(), "[GPU] external_op ", m_ctx->provider_id, ": execution order must contain at least one stage");
         std::vector<size_t> result;
         result.reserve(order.size());
         for (auto idx : order) {

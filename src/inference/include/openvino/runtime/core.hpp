@@ -37,6 +37,8 @@ namespace ov {
 class OPENVINO_RUNTIME_API Core {
     class Impl;
     std::shared_ptr<Impl> _impl;
+    // Gives OpenVINO developer API functions (e.g. ov::create_op) access to the core implementation
+    friend class CoreImplAccessor;
 
 public:
     ///@{

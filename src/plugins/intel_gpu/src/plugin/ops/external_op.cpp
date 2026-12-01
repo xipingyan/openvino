@@ -7,7 +7,6 @@
 #include "intel_gpu/plugin/common_utils.hpp"
 #include "intel_gpu/plugin/program_builder.hpp"
 #include "intel_gpu/runtime/extension_registry.hpp"
-#include "openvino/op/parameter.hpp"
 #include "openvino/runtime/extension/gpu_extension_api.hpp"
 
 namespace cldnn {
@@ -54,17 +53,7 @@ void CreateExternalOp(ProgramBuilder& p, const std::shared_ptr<ov::Node>& op, co
                     view.provider_id,
                     " does not support this node on the current device");
 
-    auto mutated_inputs = provider->mutated_inputs(view);
     auto host_read_inputs = provider->host_read_inputs(view);
-    for (auto idx : mutated_inputs) {
-        OPENVINO_ASSERT(idx < op->get_input_size(), "[GPU] ", op->get_friendly_name(), ": mutated input index ", idx, " is out of range");
-        OPENVINO_ASSERT(ov::is_type<ov::op::v0::Parameter>(op->get_input_node_ptr(idx)),
-                        "[GPU] ",
-                        op->get_friendly_name(),
-                        ": input ",
-                        idx,
-                        " is written in place by the kernel and must be connected to a Parameter");
-    }
     for (auto idx : host_read_inputs) {
         OPENVINO_ASSERT(idx < op->get_input_size(), "[GPU] ", op->get_friendly_name(), ": host read input index ", idx, " is out of range");
     }
@@ -80,7 +69,6 @@ void CreateExternalOp(ProgramBuilder& p, const std::shared_ptr<ov::Node>& op, co
                             view.attrs,
                             op->get_output_size(),
                             std::move(output_types),
-                            std::move(mutated_inputs),
                             std::move(host_read_inputs));
     p.add_primitive(*op, prim);
 }

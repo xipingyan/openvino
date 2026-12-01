@@ -10,6 +10,12 @@
  * (`ov_create_runtime_extensions`) that fills an `OvRuntimeExtensionManifest`.
  * OpenVINO validates the manifest (struct size, ABI version, OpenVINO version, toolchain
  * fingerprint, payload integrity) before touching any C++ object created by the library.
+ *
+ * Lifetime contract: once the handshake succeeds, the library is pinned for the lifetime of the
+ * process. It is never unloaded (no dlclose / FreeLibrary), cannot be hot-reloaded, and its code
+ * must not rely on being unloaded (e.g. on static destructors running at unload time). Objects it
+ * creates (operations, models, compiled models) may therefore outlive every ov::Core. The payload
+ * itself is still released through destroy_payload when the last extension object is released.
  */
 
 #pragma once

@@ -162,10 +162,12 @@ std::vector<ov::Extension::Ptr> ov::detail::load_runtime_extensions(std::shared_
         OPENVINO_THROW("Cannot pin runtime extension '", manifest_name(manifest), "': ", e.what());
     }
 
+    // The library is pinned, so the deleter does not need to keep it loaded: the SOExtension wrappers below are the
+    // only holders of the library handle.
     std::shared_ptr<void> payload_owner;
     if (manifest.extension_payload) {
         payload_owner = std::shared_ptr<void>(manifest.extension_payload,
-                                              [so, destroy = manifest.destroy_payload](void* payload) noexcept {
+                                              [destroy = manifest.destroy_payload](void* payload) noexcept {
                                                   if (payload && destroy) {
                                                       destroy(payload);
                                                   }

@@ -11,6 +11,7 @@
 #include "assign_inst.h"
 #include "condition_inst.h"
 #include "convert_color_inst.h"
+#include "external_op_inst.h"
 #include "fully_connected_inst.h"
 #include "mvn_inst.h"
 #include "pass_manager.h"
@@ -343,6 +344,22 @@ void add_required_reorders::run(program& p) {
         }
 
         eliminate_pad_for_onednn_impl(p, *usr);
+
+        // Runtime extension kernels (external_op) only accept dense inputs
+        if (usr->is_type<external_op>()) {
+            for (size_t i = 0; i < usr->get_dependencies().size(); i++) {
+                const auto [dep, port] = usr->get_dependency_with_port(i);
+                auto layout_wo_padding = dep->get_output_layout(false, port);
+                if (!layout_wo_padding.data_padding) {
+                    continue;
+                }
+                layout_wo_padding.data_padding = cldnn::padding{};
+                auto new_reorder = std::make_shared<reorder>(dep->id() + "_no_pad_reorder_" + usr->id(), input_info(dep->id(), port), layout_wo_padding);
+                auto& new_reorder_node = p.get_or_create(new_reorder);
+                p.add_intermediate(new_reorder_node, *usr, i);
+                new_reorder_node.recalc_output_layouts(false);
+            }
+        }
 
         if (usr->type()->has_impl_for(*usr)) {
             continue;

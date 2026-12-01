@@ -397,6 +397,14 @@ public:
 
     uint64_t get_extensions_epoch() const override;
 
+    /**
+     * @brief Creates an operation provided by an extension registered in this core (see ov::create_op).
+     */
+    ov::OutputVector create_op(const std::string& type,
+                               const std::string& version,
+                               const ov::OutputVector& inputs,
+                               const ov::AnyMap& attributes) const;
+
     bool device_supports_model_caching(const std::string& device_name) const override;
 
     // ov::ICore

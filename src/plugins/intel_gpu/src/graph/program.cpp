@@ -37,6 +37,7 @@
 #include "program_helpers.h"
 
 #include "matrix_nms_inst.h"
+#include "external_op_inst.h"
 #include "roi_pooling_inst.h"
 #include "reorg_yolo_inst.h"
 #include "eltwise_inst.h"
@@ -880,8 +881,8 @@ void program::apply_needed_padding(program_node& node, program_node& prev_node, 
         return;
     }
 
-    // Special handling for input nodes.
-    if (prev_node.is_type<input_layout>() || prev_node.is_type<mutable_data>()) {
+    // Special handling for input nodes and for runtime extension kernels, which only produce dense outputs.
+    if (prev_node.is_type<input_layout>() || prev_node.is_type<mutable_data>() || prev_node.is_type<external_op>()) {
         target_layout.data_padding = needed_padding;
 
         auto r_prim = std::make_shared<reorder>("reorder_input_" + node.id(), prev_node.id(), target_layout);
