@@ -26,7 +26,9 @@ commit with no extension-specific code and record it in
 
 ## Adding or changing an op
 
-Follow [docs/add_new_op.md](docs/add_new_op.md). Changing the semantics of an
+Follow [docs/add_new_op.md](docs/add_new_op.md); the full step by step workflow
+(op class, GPU provider, OCL kernel, tests) is the skill
+[.agents/skills/ov-runtime-extension-add-op](.agents/skills/ov-runtime-extension-add-op/SKILL.md). Changing the semantics of an
 existing op requires a new `ve<N>` namespace and IR version. Transformations are
 plugin-side passes registered through `IGpuPassRegistry`.
 
