@@ -70,8 +70,9 @@ See [ops.yaml](ops.yaml) and [docs/ops](docs/ops). Ops live in the
 ## GPU
 
 Kernel providers implement `ov::intel_gpu::ext::IGpuKernelProvider`. The GPU
-plugin executes them through its generic `external_op` primitive (exec graph
-layer type `external_op`), supports static and dynamic shapes, and stores
+plugin executes them through its generic `external_op` primitive (the exec graph
+reports the extension op type, e.g. `ExtScaleAdd`, with `ext_provider`,
+`ext_attr.*` and the fused op names), supports static and dynamic shapes, and stores
 `provider_id` + `content_hash` in exported blobs so cached models are rebuilt
 when the kernels change.
 

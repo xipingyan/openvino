@@ -5,8 +5,10 @@ description: Add a new public operation (ve<N>) with a GPU OpenCL (ocl) kernel t
 
 # Add a public op with a GPU OCL kernel to the runtime extension
 
-Scope: everything happens under `src/extension/`. **OpenVINO needs no change**
-for a new op: `ov::create_op`, `OpExtension`, the GPU `external_op` path and the
+Scope: everything happens under `src/extension/`. **OpenVINO needs no change
+for a new op** (a change to the generic infrastructure, e.g. execution graph
+reporting of `external_op`, is not part of adding an op and must be recorded in
+[docs/upstream_ledger.md](../../../docs/upstream_ledger.md)): `ov::create_op`, `OpExtension`, the GPU `external_op` path and the
 IR reader are generic (red lines R1, R7 in [AGENTS.md](../../../AGENTS.md)).
 Reference implementation: **`ExtScaleAdd` (`ve1`)** - copy its files and adapt.
 Short checklist: [docs/add_new_op.md](../../../docs/add_new_op.md).
@@ -33,8 +35,8 @@ modify an existing file.
 | 10 | Tests (public op, provider logic, GPU) + test CMake | EDIT `src/extension/tests/{test_utils.hpp,test_public_op.cpp,test_provider_logic.cpp,CMakeLists.txt}`, NEW `src/extension/tests/test_<op>_gpu.cpp` | yes |
 | 11 | Build and run checks | none (commands) | yes |
 
-Nothing outside `src/extension/` is touched (R1). OpenVINO itself
-(`src/inference`, `src/core`, `src/plugins/intel_gpu`) stays unchanged.
+Adding an op touches nothing outside `src/extension/` (R1). OpenVINO itself
+(`src/inference`, `src/core`, `src/plugins/intel_gpu`) stays unchanged for it.
 
 Order matters only loosely; the build breaks between steps 4 and 6-8 if
 CMake lists a file that does not exist yet, so create the files first.
@@ -242,15 +244,25 @@ ok &= registry.register_provider(ve<N>::<Op>::get_type_info_static(),
 
 Meaning: this maps the op type to the provider; the GPU plugin lowers every
 `<Op>` node to a generic `external_op` primitive driven by the provider. The
-plugin needs no change.
+plugin needs no change. In the execution graph (`get_runtime_model`,
+`benchmark_app -exec_graph_path`) the node is reported with `layerType = <Op>`,
+`ext_provider`, one `ext_attr.<name>` per captured attribute and
+`originalLayersNames` (main op first, then fused ops), never as `external_op`.
 
 ## Step 9 - Optional plugin-side pass
 
 Files: NEW `src/extension/src/gpu/passes/<pass>.{hpp,cpp}` (example:
 `src/extension/src/gpu/passes/fuse_scale_add.{hpp,cpp}`), EDIT
 `src/extension/src/gpu/gpu_runtime_kernel_extension.cpp`.
+Second example: `fuse_scale_add_relu.{hpp,cpp}` (POST stage, fuses an existing
+extension op with a Relu).
 Only if the op is produced by a fusion/decomposition. Register in `GpuExtensionBinder::bind_passes` at
-`PRE_GPU_TRANSFORMATIONS` / `POST_GPU_TRANSFORMATIONS`. The pass runs on every
+`PRE_GPU_TRANSFORMATIONS` / `POST_GPU_TRANSFORMATIONS`.
+Naming convention of a fused node (same as built-in fusions): keep the friendly
+name of the **main** op (not the absorbed one), copy the output tensor names of
+the replaced node with `output(0).set_names(...)`, and call
+`ov::copy_runtime_info({main, absorbed...}, fused)` so `FusedNames` ends up in
+`originalLayersNames` of the execution graph. The pass runs on every
 model compiled with the extension: match only what you fully recognize
 (gate with an rt_info flag if in doubt). Add to `OV_EXT_SOURCES`/`HEADERS` and
 to the unit test target.
@@ -264,7 +276,7 @@ All test files live in `src/extension/tests/`. Reference: `test_ext_scale_add_gp
 | EDIT `src/extension/tests/test_utils.hpp` | add a `make_<op>_model(core, ...)` helper using `ov::create_op(core, "<Op>", "ve<N>", {x}, {{"attr", v}})` | tests of `ov_runtime_extension_tests` use OpenVINO API only (no extension sources) |
 | EDIT `src/extension/tests/test_public_op.cpp` | IR round trip (`type="<Op>" version="ve<N>"`), `read_model` fails without the extension and works with explicit/auto-discovered one, `create_op` vs `read_model` equivalence, bad attribute rejected, CPU reports unsupported | model on the `ExtScaleAdd` cases |
 | EDIT `src/extension/tests/test_provider_logic.cpp` | provider unit tests without a GPU: `CaptureAttrs`, `Validate`, `StagesAndDispatch` (defines, args, gws/lws, scalars), `infer_outputs`; pass tests if any | built into `ov_runtime_extension_unit_tests` |
-| NEW `src/extension/tests/test_<op>_gpu.cpp` | GPU vs reference: static, dynamic shape, default precision, f16, `query_model`, cache round trip (`ov::loaded_from_cache == true`), pass isolation | skip with `GTEST_SKIP` when no GPU; use `EnvGuard("OV_DISABLE_AUTO_RUNTIME_EXTENSIONS")` + `add_extension(extension_library())` as in `test_ext_scale_add_gpu.cpp` |
+| NEW `src/extension/tests/test_<op>_gpu.cpp` | GPU vs reference: static, dynamic shape, default precision, f16, `query_model`, cache round trip (`ov::loaded_from_cache == true`), pass isolation; execution graph: runtime model node has rt_info `layerType == "<Op>"` (not `external_op`), the expected `ext_attr.<name>` values and, for fused nodes, all fused op names in `originalLayersNames` (give the model nodes explicit friendly names) | skip with `GTEST_SKIP` when no GPU; use `EnvGuard("OV_DISABLE_AUTO_RUNTIME_EXTENSIONS")` + `add_extension(extension_library())` as in `test_ext_scale_add_gpu.cpp` |
 | EDIT `src/extension/tests/CMakeLists.txt` | add `test_<op>_gpu.cpp` to `ov_runtime_extension_tests`; add op `.cpp`, provider `.cpp` (and pass `.cpp`) to `ov_runtime_extension_unit_tests` | unit tests compile the sources directly |
 
 ## Step 11 - Build and validate
@@ -281,8 +293,8 @@ python3 src/extension/tools/check_purity.py --all
 python3 src/extension/tools/check_op_completeness.py
 ```
 
-Also check `git diff --stat`: only `src/extension/**` should change (R1). If a
-change outside is truly needed, make it a separate commit and record it in
+Also check `git diff --stat`: adding an op should change only `src/extension/**`
+(R1). If a change outside is truly needed, make it a separate commit and record it in
 [docs/upstream_ledger.md](../../../docs/upstream_ledger.md).
 
 ## File map (ExtScaleAdd as reference)
