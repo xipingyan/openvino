@@ -218,7 +218,7 @@ TEST_F(ExtScaleAddGpu, ModelCacheDependsOnExtensions) {
         for (const auto& op : compiled.get_runtime_model()->get_ordered_ops()) {
             const auto& rt = op->get_rt_info();
             auto it = rt.find("layerType");
-            if (it != rt.end() && it->second.as<std::string>() == "external_op") {
+            if (it != rt.end() && it->second.as<std::string>() == "ExtScaleAdd") {
                 return true;
             }
         }
@@ -263,8 +263,8 @@ TEST_F(ExtScaleAddGpu, PluginPassIsolation) {
     for (const auto& op : gpu.get_runtime_model()->get_ordered_ops()) {
         const auto& rt = op->get_rt_info();
         auto it = rt.find("layerType");
-        // Operations executed by runtime extension kernel providers appear as the generic external_op primitive
-        if (it != rt.end() && it->second.as<std::string>() == "external_op") {
+        // Operations executed by runtime extension kernel providers appear with the type of the extension operation
+        if (it != rt.end() && it->second.as<std::string>() == "ExtScaleAdd") {
             fused = true;
         }
     }
@@ -317,7 +317,9 @@ std::shared_ptr<ov::Model> make_scale_add_relu_model(const ov::Core* ext_core,
     if (flag) {
         sa.get_node()->get_rt_info()["ov_ext_enable_scale_add_fusion"] = true;
     }
+    sa.get_node()->set_friendly_name("scale_add");
     auto relu = std::make_shared<ov::op::v0::Relu>(sa);
+    relu->set_friendly_name("relu");
     return std::make_shared<ov::Model>(ov::OutputVector{relu}, ov::ParameterVector{x});
 }
 
@@ -327,8 +329,23 @@ std::shared_ptr<ov::Model> make_scale_add_relu_model(const ov::Core* ext_core,
 TEST_F(ExtScaleAddGpu, PostPassFusesRelu) {
     const ov::AnyMap cfg{ov::hint::inference_precision(ov::element::f32)};
     auto actual = m_core->compile_model(make_scale_add_relu_model(m_core.get(), {1, 4, 8, 8}), "GPU", cfg);
-    EXPECT_EQ(count_layer_type(actual, "external_op"), 1u);
+    EXPECT_EQ(count_layer_type(actual, "ExtScaleAdd"), 1u);
     EXPECT_EQ(count_layer_type(actual, "Activation"), 0u);
+    // The execution graph reports the extension operation with its attributes and the fused operation names.
+    bool found = false;
+    for (const auto& op : actual.get_runtime_model()->get_ordered_ops()) {
+        const auto& rt = op->get_rt_info();
+        auto type = rt.find("layerType");
+        if (type == rt.end() || type->second.as<std::string>() != "ExtScaleAdd") {
+            continue;
+        }
+        found = true;
+        EXPECT_EQ(rt.at("ext_attr.relu").as<std::string>(), "true");
+        const auto names = rt.at("originalLayersNames").as<std::string>();
+        EXPECT_NE(names.find("scale_add"), std::string::npos) << names;
+        EXPECT_NE(names.find("relu"), std::string::npos) << names;
+    }
+    EXPECT_TRUE(found);
     auto expected = m_core->compile_model(make_scale_add_relu_model(nullptr, {1, 4, 8, 8}), "CPU");
     compare_with_reference(actual, expected, {1, 4, 8, 8});
 }
@@ -337,7 +354,7 @@ TEST_F(ExtScaleAddGpu, PostPassFusesRelu) {
 TEST_F(ExtScaleAddGpu, PreAndPostPassesChain) {
     const ov::AnyMap cfg{ov::hint::inference_precision(ov::element::f32)};
     auto actual = m_core->compile_model(make_scale_add_relu_model(nullptr, {1, 4, 8, 8}, true), "GPU", cfg);
-    EXPECT_EQ(count_layer_type(actual, "external_op"), 1u);
+    EXPECT_EQ(count_layer_type(actual, "ExtScaleAdd"), 1u);
     EXPECT_EQ(count_layer_type(actual, "Activation"), 0u);
     auto expected = m_core->compile_model(make_scale_add_relu_model(nullptr, {1, 4, 8, 8}), "CPU");
     compare_with_reference(actual, expected, {1, 4, 8, 8});
@@ -353,7 +370,7 @@ TEST_F(ExtScaleAddGpu, ReluNotFusedWhenScaleAddIsShared) {
     };
     const ov::AnyMap cfg{ov::hint::inference_precision(ov::element::f32)};
     auto actual = m_core->compile_model(make(m_core.get()), "GPU", cfg);
-    EXPECT_EQ(count_layer_type(actual, "external_op"), 1u);
+    EXPECT_EQ(count_layer_type(actual, "ExtScaleAdd"), 1u);
     EXPECT_GE(count_layer_type(actual, "Activation"), 1u);
     auto expected = m_core->compile_model(make(nullptr), "CPU");
     compare_with_reference(actual, expected, {1, 4, 8, 8});
@@ -370,7 +387,7 @@ TEST_F(ExtScaleAddGpu, FusedReluDynamicShape) {
 TEST_F(ExtScaleAddGpu, FusedReluFp16) {
     const ov::AnyMap cfg{ov::hint::inference_precision(ov::element::f16)};
     auto actual = m_core->compile_model(make_scale_add_relu_model(m_core.get(), {1, 4, 8, 8}), "GPU", cfg);
-    EXPECT_EQ(count_layer_type(actual, "external_op"), 1u);
+    EXPECT_EQ(count_layer_type(actual, "ExtScaleAdd"), 1u);
     EXPECT_EQ(count_layer_type(actual, "Activation"), 0u);
     auto expected = m_core->compile_model(make_scale_add_relu_model(nullptr, {1, 4, 8, 8}), "CPU");
     compare_with_reference(actual, expected, {1, 4, 8, 8}, 1e-2f);

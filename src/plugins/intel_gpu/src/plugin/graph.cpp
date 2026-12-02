@@ -24,6 +24,7 @@
 #include "intel_gpu/plugin/simple_math.hpp"
 
 #include "intel_gpu/primitives/dynamic_quantize.hpp"
+#include "intel_gpu/primitives/external_op.hpp"
 #include "intel_gpu/primitives/grouped_matmul.hpp"
 #include "intel_gpu/primitives/fully_connected.hpp"
 #include "intel_gpu/primitives/kv_cache.hpp"
@@ -494,7 +495,30 @@ std::shared_ptr<ov::Model> Graph::get_runtime_model(std::vector<cldnn::primitive
         info[ov::exec_model_info::IMPL_TYPE] = prim_info.kernel_id;
         info[ov::exec_model_info::RUNTIME_PRECISION] = ov::element::Type(prim_info.runtime_precision).get_type_name();
 
+        // Operations implemented by runtime extension kernel providers share one generic primitive: report the
+        // extension operation itself (type, provider, attributes) instead of the generic primitive name.
+        std::shared_ptr<const cldnn::external_op> ext_prim;
+        if (prim_info.type_id == "external_op" && get_network()->get_program()->has_node(prim_info.original_id)) {
+            const auto& node = get_network()->get_primitive(prim_info.original_id)->get_node();
+            if (node.is_type<cldnn::external_op>()) {
+                ext_prim = std::static_pointer_cast<const cldnn::external_op>(node.get_primitive());
+                info[ov::exec_model_info::LAYER_TYPE] = ext_prim->origin_op_type_name;
+                info["ext_provider"] = ext_prim->provider_id;
+                for (const auto& attr : ext_prim->attrs) {
+                    info["ext_attr." + attr.first] =
+                        attr.second.is<bool>() ? (attr.second.as<bool>() ? "true" : "false") : attr.second.as<std::string>();
+                }
+            }
+        }
+
         std::vector<std::string> originalNames{find_origin_layers(prim_info.original_id)};
+        if (ext_prim) {
+            for (const auto& name : ext_prim->fused_names) {
+                if (std::find(originalNames.begin(), originalNames.end(), name) == originalNames.end()) {
+                    originalNames.push_back(name);
+                }
+            }
+        }
         for (const auto& fused_id : prim_info.c_fused_ids) {
             for (auto& origin_id : find_origin_layers(fused_id)) {
                 if (std::find(originalNames.begin(), originalNames.end(), origin_id) == originalNames.end()) {

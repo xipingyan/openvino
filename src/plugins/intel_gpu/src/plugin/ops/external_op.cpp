@@ -8,6 +8,7 @@
 #include "intel_gpu/plugin/program_builder.hpp"
 #include "intel_gpu/runtime/extension_registry.hpp"
 #include "openvino/runtime/extension/gpu_extension_api.hpp"
+#include "transformations/rt_info/fused_names_attribute.hpp"
 
 namespace cldnn {
 extern bool check_cm_jit_support(cldnn::engine& e, const cldnn::ExecutionConfig& config);
@@ -71,6 +72,7 @@ void CreateExternalOp(ProgramBuilder& p, const std::shared_ptr<ov::Node>& op, co
                             op->get_output_size(),
                             std::move(output_types),
                             std::move(host_read_inputs));
+    prim.fused_names = ov::getFusedNamesVector(op);
     p.add_primitive(*op, prim);
 }
 

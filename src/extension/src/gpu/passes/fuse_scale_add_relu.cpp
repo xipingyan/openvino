@@ -25,7 +25,10 @@ FuseScaleAddRelu::FuseScaleAddRelu() {
         auto relu_node = map.at(relu).get_node_shared_ptr();
         auto sa = ov::as_type_ptr<ve1::ExtScaleAdd>(map.at(scale_add).get_node_shared_ptr());
         auto fused = std::make_shared<ve1::ExtScaleAdd>(sa->input_value(0), sa->get_alpha(), sa->get_beta(), true);
-        fused->set_friendly_name(relu_node->get_friendly_name());
+        // The fused operation keeps the name of the main operation (ExtScaleAdd); the Relu name is kept in the
+        // fused names (copy_runtime_info) and its output tensor names stay on the model output.
+        fused->set_friendly_name(sa->get_friendly_name());
+        fused->output(0).set_names(relu_node->output(0).get_names());
         ov::copy_runtime_info({sa, relu_node}, fused);
         ov::replace_node(relu_node, fused);
         return true;

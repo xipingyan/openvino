@@ -39,6 +39,9 @@ struct external_op : public primitive_base<external_op> {
     std::string attrs_blob;
     ov::AnyMap attrs;
     std::vector<uint32_t> host_read_inputs;
+    /// Friendly names of the operations fused into this one by transformations (debug / execution graph only,
+    /// does not affect hashing or comparison)
+    std::vector<std::string> fused_names;
 
     /// @brief Encodes attributes. Supported value types: bool, i32, i64, u32, u64, f32, f64, std::string,
     /// ov::element::Type and std::vector of i32 / i64 / u64 / f32. Throws for other types.
@@ -66,6 +69,7 @@ struct external_op : public primitive_base<external_op> {
         ob << provider_id;
         ob << attrs_blob;
         ob << host_read_inputs;
+        ob << fused_names;
     }
 
     void load(BinaryInputBuffer& ib) override {
@@ -73,6 +77,7 @@ struct external_op : public primitive_base<external_op> {
         ib >> provider_id;
         ib >> attrs_blob;
         ib >> host_read_inputs;
+        ib >> fused_names;
         attrs = decode_attrs(attrs_blob);
     }
 };
