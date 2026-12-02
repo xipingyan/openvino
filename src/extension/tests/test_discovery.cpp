@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-// UT-AUTO: automatic discovery of runtime extensions.
+// Automatic discovery of runtime extensions.
 
 #include <gtest/gtest.h>
 

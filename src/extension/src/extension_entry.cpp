@@ -12,8 +12,7 @@
 #endif
 
 // The only exported symbol of the library: ov_create_runtime_extensions (see cmake/version_script.map).
-OPENVINO_CREATE_RUNTIME_EXTENSIONS(
-    "openvino_runtime_extension",
-    OV_RUNTIME_EXTENSION_VERSION,
-    std::make_shared<ov::OpExtension<ov::op::extension::ve1::ExtScaleAdd>>(),
-    std::make_shared<ov::op::extension::gpu::GpuRuntimeKernelExtension>())
+OPENVINO_CREATE_RUNTIME_EXTENSIONS("openvino_runtime_extension",
+                                   OV_RUNTIME_EXTENSION_VERSION,
+                                   std::make_shared<ov::OpExtension<ov::op::extension::ve1::ExtScaleAdd>>(),
+                                   std::make_shared<ov::op::extension::gpu::GpuRuntimeKernelExtension>())

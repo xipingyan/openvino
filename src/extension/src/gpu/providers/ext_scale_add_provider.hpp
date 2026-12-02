@@ -8,7 +8,7 @@
 
 namespace ov::op::extension::gpu {
 
-/// @brief Single stage OpenCL provider of ov::op::extension::ve1::ExtScaleAdd (milestone M1).
+/// @brief Single stage OpenCL provider of ov::op::extension::ve1::ExtScaleAdd.
 class ExtScaleAddProvider final : public ov::intel_gpu::ext::IGpuKernelProvider {
 public:
     std::string provider_id() const override;

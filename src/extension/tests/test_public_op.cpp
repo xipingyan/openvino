@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-// UT-PUB: extension operations are available to OpenVINO users through IR (read_model) and the dev API
+// Extension operations are available to OpenVINO users through IR (read_model) and the dev API
 // (ov::create_op) only when the extension library is loaded. The tests depend on OpenVINO only.
 
 #include <gtest/gtest.h>

@@ -1,6 +1,6 @@
 # ExtScaleAdd (ve1)
 
-Demonstration operation (milestone M1) used to validate the runtime extension
+Demonstration operation used to validate the runtime extension
 infrastructure end to end.
 
 | Item | Value |

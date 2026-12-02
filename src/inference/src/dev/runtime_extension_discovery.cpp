@@ -29,9 +29,10 @@ bool check_posix_permissions(const std::filesystem::path& path, DiscoveryResult&
     struct stat st {};
     std::string error;
     if (::stat(path.c_str(), &st) != 0) {
-        error = "Cannot stat runtime extension path " + path.string();
+        error = "Cannot stat runtime extension path " + ov::util::path_to_string(path);
     } else if ((st.st_mode & S_IWOTH) != 0) {
-        error = "Refusing to load runtime extensions: " + path.string() + " is writable by other users";
+        error =
+            "Refusing to load runtime extensions: " + ov::util::path_to_string(path) + " is writable by other users";
     }
     if (!error.empty()) {
         OPENVINO_ASSERT(!result.strict, error);
@@ -40,8 +41,8 @@ bool check_posix_permissions(const std::filesystem::path& path, DiscoveryResult&
     }
     const auto uid = ::geteuid();
     if (st.st_uid != 0 && st.st_uid != uid) {
-        result.warnings.push_back("Runtime extension path " + path.string() + " is owned by another user (uid " +
-                                  std::to_string(st.st_uid) + ")");
+        result.warnings.push_back("Runtime extension path " + ov::util::path_to_string(path) +
+                                  " is owned by another user (uid " + std::to_string(st.st_uid) + ")");
     }
 #else
     (void)path;

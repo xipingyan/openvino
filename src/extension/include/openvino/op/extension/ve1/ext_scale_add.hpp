@@ -10,7 +10,7 @@ namespace ov::op::extension::ve1 {
 
 /**
  * @brief y = x * alpha + beta (element-wise), optionally followed by ReLU. Demonstration operation of the runtime
- * extension (milestone M1).
+ * extension.
  *
  * Input 0:  x, f16 or f32, any shape.
  * Output 0: y, same type and shape as x.

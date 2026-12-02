@@ -232,7 +232,8 @@ TEST(FuseScaleAddReluPass, FusesReluIntoScaleAdd) {
     EXPECT_TRUE(fused->get_relu());
     EXPECT_FLOAT_EQ(fused->get_alpha(), 2.0f);
     EXPECT_FLOAT_EQ(fused->get_beta(), -1.0f);
-    EXPECT_EQ(fused->get_friendly_name(), "relu_out");
+    // The fused operation keeps the name of the ExtScaleAdd; the Relu name stays in the fused names.
+    EXPECT_EQ(fused->get_friendly_name(), sa->get_friendly_name());
 }
 
 TEST(FuseScaleAddReluPass, DoesNotFuseSharedScaleAddOrOtherRelus) {

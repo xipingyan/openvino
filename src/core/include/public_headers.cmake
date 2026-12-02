@@ -34,8 +34,8 @@ set(PUBLIC_HEADERS
     ${CMAKE_CURRENT_LIST_DIR}/openvino/core/rank.hpp
     ${CMAKE_CURRENT_LIST_DIR}/openvino/core/rt_info.hpp
     ${CMAKE_CURRENT_LIST_DIR}/openvino/core/rtti.hpp
-    ${CMAKE_CURRENT_LIST_DIR}/openvino/core/runtime_extension.hpp
     ${CMAKE_CURRENT_LIST_DIR}/openvino/core/runtime_attribute.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/openvino/core/runtime_extension.hpp
     ${CMAKE_CURRENT_LIST_DIR}/openvino/core/shape.hpp
     ${CMAKE_CURRENT_LIST_DIR}/openvino/core/strides.hpp
     ${CMAKE_CURRENT_LIST_DIR}/openvino/core/symbol.hpp

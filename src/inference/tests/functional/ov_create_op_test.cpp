@@ -4,6 +4,7 @@
 
 #include <gtest/gtest.h>
 
+#include "common_test_utils/test_assertions.hpp"
 #include "openvino/core/attribute_visitor.hpp"
 #include "openvino/core/except.hpp"
 #include "openvino/core/op_extension.hpp"
@@ -91,45 +92,38 @@ TEST_F(CreateOpTest, AcceptsAccessorType) {
 }
 
 TEST_F(CreateOpTest, UnregisteredOperationThrows) {
-    try {
-        ov::create_op(m_core, "CreateOpTestOp", "other_version", {m_input});
-        FAIL() << "create_op must throw for an unregistered operation";
-    } catch (const ov::Exception& e) {
-        const std::string msg = e.what();
-        EXPECT_NE(msg.find("CreateOpTestOp"), std::string::npos) << msg;
-        EXPECT_NE(msg.find("other_version"), std::string::npos) << msg;
-        EXPECT_NE(msg.find("openvino_extensions"), std::string::npos) << msg;
-    }
+    OV_EXPECT_THROW(ov::create_op(m_core, "CreateOpTestOp", "other_version", {m_input}),
+                    ov::Exception,
+                    ::testing::AllOf(::testing::HasSubstr("CreateOpTestOp"),
+                                     ::testing::HasSubstr("other_version"),
+                                     ::testing::HasSubstr("openvino_extensions")));
 }
 
 TEST_F(CreateOpTest, OperationsOfAnotherCoreAreNotVisible) {
     ov::Core other;
-    EXPECT_THROW(ov::create_op(other, "CreateOpTestOp", "create_op_test", {m_input}), ov::Exception);
+    OV_EXPECT_THROW(ov::create_op(other, "CreateOpTestOp", "create_op_test", {m_input}), ov::Exception, ::testing::_);
 }
 
 TEST_F(CreateOpTest, BuiltinOperationsAreNotServed) {
-    EXPECT_THROW(ov::create_op(m_core, "Relu", "opset1", {m_input}), ov::Exception);
+    OV_EXPECT_THROW(ov::create_op(m_core, "Relu", "opset1", {m_input}), ov::Exception, ::testing::_);
 }
 
 TEST_F(CreateOpTest, UnknownAttributeThrows) {
-    try {
-        ov::create_op(m_core, "CreateOpTestOp", "create_op_test", {m_input}, {{"alhpa", 2.0f}});
-        FAIL() << "create_op must throw for an unknown attribute";
-    } catch (const ov::Exception& e) {
-        EXPECT_NE(std::string(e.what()).find("alhpa"), std::string::npos) << e.what();
-    }
+    OV_EXPECT_THROW_HAS_SUBSTRING(
+        ov::create_op(m_core, "CreateOpTestOp", "create_op_test", {m_input}, {{"alhpa", 2.0f}}),
+        ov::Exception,
+        "alhpa");
 }
 
 TEST_F(CreateOpTest, WrongAttributeTypeThrows) {
-    try {
-        ov::create_op(m_core, "CreateOpTestOp", "create_op_test", {m_input}, {{"count", std::string("three")}});
-        FAIL() << "create_op must throw for an attribute of a wrong type";
-    } catch (const ov::Exception& e) {
-        EXPECT_NE(std::string(e.what()).find("count"), std::string::npos) << e.what();
-    }
+    OV_EXPECT_THROW_HAS_SUBSTRING(
+        ov::create_op(m_core, "CreateOpTestOp", "create_op_test", {m_input}, {{"count", std::string("three")}}),
+        ov::Exception,
+        "count");
 }
 
 TEST_F(CreateOpTest, ValidationErrorIsReported) {
-    EXPECT_THROW(ov::create_op(m_core, "CreateOpTestOp", "create_op_test", {m_input}, {{"count", int64_t{-1}}}),
-                 ov::Exception);
+    OV_EXPECT_THROW(ov::create_op(m_core, "CreateOpTestOp", "create_op_test", {m_input}, {{"count", int64_t{-1}}}),
+                    ov::Exception,
+                    ::testing::_);
 }

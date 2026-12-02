@@ -192,7 +192,14 @@ std::vector<ov::Extension::Ptr> ov::detail::load_extensions(std::shared_ptr<void
     }
     using CreateFunction = void(std::vector<Extension::Ptr>&);
     std::vector<Extension::Ptr> extensions;
-    reinterpret_cast<CreateFunction*>(ov::util::get_symbol(so, "create_extensions"))(extensions);
+    void* create_extensions = nullptr;
+    try {
+        create_extensions = ov::util::get_symbol(so, "create_extensions");
+    } catch (const std::runtime_error& e) {
+        OPENVINO_THROW("Cannot add extension. Cannot find entry point to the extension library. This error happened: ",
+                       e.what());
+    }
+    reinterpret_cast<CreateFunction*>(create_extensions)(extensions);
 
     std::vector<Extension::Ptr> so_extensions;
     so_extensions.reserve(extensions.size());

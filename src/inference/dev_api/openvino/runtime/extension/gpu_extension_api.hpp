@@ -314,7 +314,7 @@ public:
 enum class GpuPassStage : uint32_t {
     PRE_GPU_TRANSFORMATIONS = 0,   ///< beginning of the GPU pipeline
     POST_GPU_TRANSFORMATIONS = 1,  ///< end of the GPU pipeline, before final validation. The model may contain GPU
-                                   ///< internal operations a pass cannot name (R3): match public operations only.
+                                   ///< internal operations a pass cannot name: match public operations only.
 };
 
 /// @brief Read-only device / compilation context passed to pass callbacks.

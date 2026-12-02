@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-// UT-LIFE: objects created by the extension may outlive every ov::Core (the library is pinned).
+// Objects created by the extension may outlive every ov::Core (the library is pinned).
 
 #include <gtest/gtest.h>
 
