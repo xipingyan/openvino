@@ -8,10 +8,11 @@
 
 namespace ov::op::extension::ve1 {
 
-ExtScaleAdd::ExtScaleAdd(const ov::Output<ov::Node>& x, float alpha, float beta)
+ExtScaleAdd::ExtScaleAdd(const ov::Output<ov::Node>& x, float alpha, float beta, bool relu)
     : ov::op::Op({x}),
       m_alpha(alpha),
-      m_beta(beta) {
+      m_beta(beta),
+      m_relu(relu) {
     constructor_validate_and_infer_types();
 }
 
@@ -28,12 +29,13 @@ void ExtScaleAdd::validate_and_infer_types() {
 bool ExtScaleAdd::visit_attributes(ov::AttributeVisitor& visitor) {
     visitor.on_attribute("alpha", m_alpha);
     visitor.on_attribute("beta", m_beta);
+    visitor.on_attribute("relu", m_relu);
     return true;
 }
 
 std::shared_ptr<ov::Node> ExtScaleAdd::clone_with_new_inputs(const ov::OutputVector& new_args) const {
     check_new_args_count(this, new_args);
-    return std::make_shared<ExtScaleAdd>(new_args.at(0), m_alpha, m_beta);
+    return std::make_shared<ExtScaleAdd>(new_args.at(0), m_alpha, m_beta, m_relu);
 }
 
 }  // namespace ov::op::extension::ve1

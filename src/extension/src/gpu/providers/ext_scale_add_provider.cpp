@@ -61,7 +61,11 @@ std::vector<StageSpec> ExtScaleAddProvider::make_stages(const NodeView& view) co
     stage.language = KernelLanguage::OCL;
     stage.source = kernels::ext_scale_add_cl;
     const bool f16 = view.inputs.at(0).type == ov::element::f16;
+    // Attributes captured by older compiled models may not contain "relu".
+    const auto relu_it = view.attrs.find("relu");
+    const bool relu = relu_it != view.attrs.end() && relu_it->second.as<bool>();
     stage.defines = {{"T", f16 ? "half" : "float"},
+                     {"RELU", relu ? "1" : "0"},
                      {"ALPHA", format_float(static_cast<float>(view.attrs.at("alpha").as<double>()))},
                      {"BETA", format_float(static_cast<float>(view.attrs.at("beta").as<double>()))}};
     if (f16) {

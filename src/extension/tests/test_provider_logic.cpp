@@ -12,8 +12,10 @@
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/op.hpp"
 #include "openvino/op/parameter.hpp"
+#include "openvino/op/relu.hpp"
 #include "openvino/pass/manager.hpp"
 #include "passes/fuse_scale_add.hpp"
+#include "passes/fuse_scale_add_relu.hpp"
 #include "providers/attribute_collector.hpp"
 #include "providers/ext_scale_add_provider.hpp"
 
@@ -62,6 +64,10 @@ TEST(ExtScaleAddProviderLogic, CaptureAttrs) {
     auto attrs = provider.capture_attrs(op);
     EXPECT_DOUBLE_EQ(attrs.at("alpha").as<double>(), 1.5);
     EXPECT_DOUBLE_EQ(attrs.at("beta").as<double>(), 0.25);
+    EXPECT_FALSE(attrs.at("relu").as<bool>());
+
+    ExtScaleAdd relu_op(x, 1.5f, 0.25f, true);
+    EXPECT_TRUE(provider.capture_attrs(relu_op).at("relu").as<bool>());
 }
 
 namespace {
@@ -164,6 +170,24 @@ TEST(ExtScaleAddProviderLogic, StagesAndDispatch) {
     EXPECT_EQ(d.scalars[0].v.u32, 65u);
 }
 
+TEST(ExtScaleAddProviderLogic, ReluIsAJitConstant) {
+    ExtScaleAddProvider provider;
+    const auto define = [&](NodeView view) {
+        for (const auto& d : provider.make_stages(view).at(0).defines) {
+            if (d.first == "RELU") {
+                return d.second;
+            }
+        }
+        return std::string("<missing>");
+    };
+    auto view = make_view(ov::element::f32, {1, 3, 8, 8});
+    EXPECT_EQ(define(view), "0");  // attribute absent (compiled model captured before it existed)
+    view.attrs["relu"] = false;
+    EXPECT_EQ(define(view), "0");
+    view.attrs["relu"] = true;
+    EXPECT_EQ(define(view), "1");
+}
+
 TEST(ExtScaleAddProviderLogic, ContentHashIsStable) {
     ExtScaleAddProvider a, b;
     EXPECT_EQ(a.content_hash(), b.content_hash());
@@ -182,4 +206,62 @@ TEST(FuseScaleAddPass, FusesOnlyWhenEnabled) {
     m2.register_pass<ov::op::extension::pass::FuseScaleAdd>();
     m2.run_passes(disabled);
     EXPECT_EQ(count_ext_ops(disabled), 0u);
+}
+
+TEST(FuseScaleAddReluPass, FusesReluIntoScaleAdd) {
+    auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, 4});
+    auto sa = std::make_shared<ExtScaleAdd>(x, 2.0f, -1.0f);
+    auto relu = std::make_shared<ov::op::v0::Relu>(sa);
+    relu->set_friendly_name("relu_out");
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{relu}, ov::ParameterVector{x});
+
+    ov::pass::Manager manager;
+    manager.register_pass<ov::op::extension::pass::FuseScaleAddRelu>();
+    manager.run_passes(model);
+
+    EXPECT_EQ(count_ext_ops(model), 1u);
+    size_t relus = 0;
+    for (const auto& op : model->get_ordered_ops()) {
+        relus += ov::is_type<ov::op::v0::Relu>(op) ? 1 : 0;
+    }
+    EXPECT_EQ(relus, 0u);
+    auto fused = ov::as_type_ptr<ExtScaleAdd>(model->get_results().at(0)->input_value(0).get_node_shared_ptr());
+    ASSERT_NE(fused, nullptr);
+    EXPECT_TRUE(fused->get_relu());
+    EXPECT_FLOAT_EQ(fused->get_alpha(), 2.0f);
+    EXPECT_FLOAT_EQ(fused->get_beta(), -1.0f);
+    EXPECT_EQ(fused->get_friendly_name(), "relu_out");
+}
+
+TEST(FuseScaleAddReluPass, DoesNotFuseSharedScaleAddOrOtherRelus) {
+    auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, 4});
+    auto sa = std::make_shared<ExtScaleAdd>(x, 2.0f, -1.0f);
+    auto relu = std::make_shared<ov::op::v0::Relu>(sa);
+    auto plain_relu = std::make_shared<ov::op::v0::Relu>(x);
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{relu, sa, plain_relu}, ov::ParameterVector{x});
+
+    ov::pass::Manager manager;
+    manager.register_pass<ov::op::extension::pass::FuseScaleAddRelu>();
+    manager.run_passes(model);
+
+    size_t relus = 0;
+    for (const auto& op : model->get_ordered_ops()) {
+        relus += ov::is_type<ov::op::v0::Relu>(op) ? 1 : 0;
+    }
+    EXPECT_EQ(relus, 2u);
+    EXPECT_FALSE(ov::as_type_ptr<ExtScaleAdd>(sa)->get_relu());
+}
+
+TEST(FuseScaleAddReluPass, DoesNotFuseTwice) {
+    auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, 4});
+    auto sa = std::make_shared<ExtScaleAdd>(x, 2.0f, -1.0f, true);
+    auto relu = std::make_shared<ov::op::v0::Relu>(sa);
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{relu}, ov::ParameterVector{x});
+
+    ov::pass::Manager manager;
+    manager.register_pass<ov::op::extension::pass::FuseScaleAddRelu>();
+    manager.run_passes(model);
+
+    EXPECT_EQ(count_ext_ops(model), 1u);
+    EXPECT_TRUE(ov::is_type<ov::op::v0::Relu>(model->get_results().at(0)->input_value(0).get_node_shared_ptr()));
 }

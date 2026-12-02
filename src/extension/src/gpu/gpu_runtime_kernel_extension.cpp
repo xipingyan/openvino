@@ -9,6 +9,7 @@
 #include "embedded_kernels.hpp"
 #include "openvino/op/extension/ve1/ext_scale_add.hpp"
 #include "passes/fuse_scale_add.hpp"
+#include "passes/fuse_scale_add_relu.hpp"
 #include "providers/ext_scale_add_provider.hpp"
 
 namespace ov::op::extension::gpu {
@@ -22,11 +23,19 @@ bool GpuExtensionBinder::bind_kernels(IGpuKernelRegistry& registry) const {
 }
 
 bool GpuExtensionBinder::bind_passes(IGpuPassRegistry& registry) const {
-    return registry.register_pass("ov_ext.FuseScaleAdd",
-                                  GpuPassStage::PRE_GPU_TRANSFORMATIONS,
-                                  [](ov::pass::Manager& manager, const GpuPassContext&) {
-                                      manager.register_pass<ov::op::extension::pass::FuseScaleAdd>();
-                                  });
+    bool ok = true;
+    ok &= registry.register_pass("ov_ext.FuseScaleAdd",
+                                 GpuPassStage::PRE_GPU_TRANSFORMATIONS,
+                                 [](ov::pass::Manager& manager, const GpuPassContext&) {
+                                     manager.register_pass<ov::op::extension::pass::FuseScaleAdd>();
+                                 });
+    // Runs after the core GPU transformations: also fuses the ExtScaleAdd produced by FuseScaleAdd.
+    ok &= registry.register_pass("ov_ext.FuseScaleAddRelu",
+                                 GpuPassStage::POST_GPU_TRANSFORMATIONS,
+                                 [](ov::pass::Manager& manager, const GpuPassContext&) {
+                                     manager.register_pass<ov::op::extension::pass::FuseScaleAddRelu>();
+                                 });
+    return ok;
 }
 
 std::string GpuExtensionBinder::content_hash() const {

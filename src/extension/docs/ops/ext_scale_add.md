@@ -7,10 +7,10 @@ infrastructure end to end.
 |---|---|
 | Type / IR version | `ExtScaleAdd` / `ve1` |
 | C++ | `ov::op::extension::ve1::ExtScaleAdd` |
-| Semantics | `y = x * alpha + beta`, element-wise |
+| Semantics | `y = x * alpha + beta`, element-wise; followed by `max(y, 0)` when `relu` is true |
 | Inputs | `x`: f16 or f32, any static or dynamic shape (static rank) |
 | Outputs | `y`: same type and shape as `x` |
-| Attributes | `alpha` (float, default 1), `beta` (float, default 0) |
+| Attributes | `alpha` (float, default 1), `beta` (float, default 0), `relu` (bool, default false; IR without it reads as false) |
 | Devices | GPU (`ExtScaleAdd@ve1` provider, 1 OpenCL stage). No CPU evaluate. |
 
 ## GPU plugin pass
@@ -20,7 +20,11 @@ infrastructure end to end.
 has rt_info `ov_ext_enable_scale_add_fusion = true`, `x` is f16/f32 and the
 constants do not broadcast `x`. The pass only runs inside the GPU plugin.
 
+`ov_ext.FuseScaleAddRelu` (POST_GPU_TRANSFORMATIONS) replaces `Relu(ExtScaleAdd)` with
+`ExtScaleAdd(relu=true)` when the `ExtScaleAdd` has the `Relu` as its only consumer. Running after the core GPU
+transformations it also fuses the `ExtScaleAdd` produced by `FuseScaleAdd`.
+
 ## Kernel
 
-`src/gpu/kernels/ocl/ext_scale_add.cl`; `T`, `ALPHA`, `BETA` are JIT constants;
+`src/gpu/kernels/ocl/ext_scale_add.cl`; `T`, `ALPHA`, `BETA`, `RELU` are JIT constants;
 scalar argument `n` is the element count; `lws = 64`.

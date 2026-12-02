@@ -146,3 +146,30 @@ TEST(RuntimeExtensionPublicOp, CreateOpRejectsInvalidAttributes) {
     auto i32 = std::make_shared<ov::op::v0::Parameter>(ov::element::i32, ov::PartialShape{1, 4});
     EXPECT_THROW(ov::create_op(core, "ExtScaleAdd", "ve1", {i32}), ov::Exception);
 }
+
+TEST(RuntimeExtensionPublicOp, ReluAttributeRoundTrip) {
+    auto core = core_with_extension();
+    auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, 4});
+    auto relu_op = ov::create_op(core, "ExtScaleAdd", "ve1", {x}, {{"alpha", 2.0f}, {"relu", true}});
+    const auto ir = serialize(std::make_shared<ov::Model>(relu_op, ov::ParameterVector{x}));
+    EXPECT_NE(ir.xml.find("relu=\"true\""), std::string::npos) << ir.xml;
+
+    auto model = core.read_model(ir.xml, ir.weights());
+    EXPECT_NE(serialize(model).xml.find("relu=\"true\""), std::string::npos);
+
+    EXPECT_THROW(ov::create_op(core, "ExtScaleAdd", "ve1", {x}, {{"relu", std::string("yes")}}), ov::Exception);
+}
+
+// IR written before the relu attribute existed has no such attribute: it must read as relu = false.
+TEST(RuntimeExtensionPublicOp, MissingReluAttributeDefaultsToFalse) {
+    auto ir = serialize(make_model());
+    const std::string attr = " relu=\"false\"";
+    const auto pos = ir.xml.find(attr);
+    ASSERT_NE(pos, std::string::npos) << ir.xml;
+    ir.xml.erase(pos, attr.size());
+    ASSERT_EQ(ir.xml.find("relu="), std::string::npos);
+
+    auto core = core_with_extension();
+    auto model = core.read_model(ir.xml, ir.weights());
+    EXPECT_NE(serialize(model).xml.find("relu=\"false\""), std::string::npos);
+}

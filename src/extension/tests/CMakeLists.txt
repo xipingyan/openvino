@@ -68,7 +68,8 @@ add_executable(${UNIT_TEST_TARGET}
     ${CMAKE_CURRENT_SOURCE_DIR}/test_provider_logic.cpp
     ${OV_EXT_ROOT}/src/ops/ve1/ext_scale_add.cpp
     ${OV_EXT_ROOT}/src/gpu/providers/ext_scale_add_provider.cpp
-    ${OV_EXT_ROOT}/src/gpu/passes/fuse_scale_add.cpp)
+    ${OV_EXT_ROOT}/src/gpu/passes/fuse_scale_add.cpp
+    ${OV_EXT_ROOT}/src/gpu/passes/fuse_scale_add_relu.cpp)
 
 target_include_directories(${UNIT_TEST_TARGET} PRIVATE
     ${OV_EXT_ROOT}/include

@@ -41,14 +41,16 @@ set(OV_EXT_SOURCES
     ${OV_EXT_ROOT}/src/ops/ve1/ext_scale_add.cpp
     ${OV_EXT_ROOT}/src/gpu/gpu_runtime_kernel_extension.cpp
     ${OV_EXT_ROOT}/src/gpu/providers/ext_scale_add_provider.cpp
-    ${OV_EXT_ROOT}/src/gpu/passes/fuse_scale_add.cpp)
+    ${OV_EXT_ROOT}/src/gpu/passes/fuse_scale_add.cpp
+    ${OV_EXT_ROOT}/src/gpu/passes/fuse_scale_add_relu.cpp)
 set(OV_EXT_HEADERS
     ${OV_EXT_ROOT}/include/openvino/op/extension/ve1/ext_scale_add.hpp
     ${OV_EXT_ROOT}/src/ops/legacy_alias.hpp
     ${OV_EXT_ROOT}/src/gpu/gpu_runtime_kernel_extension.hpp
     ${OV_EXT_ROOT}/src/gpu/providers/attribute_collector.hpp
     ${OV_EXT_ROOT}/src/gpu/providers/ext_scale_add_provider.hpp
-    ${OV_EXT_ROOT}/src/gpu/passes/fuse_scale_add.hpp)
+    ${OV_EXT_ROOT}/src/gpu/passes/fuse_scale_add.hpp
+    ${OV_EXT_ROOT}/src/gpu/passes/fuse_scale_add_relu.hpp)
 
 #
 # Kernel sources -> self-contained C++ strings (+ content hash)
