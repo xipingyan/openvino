@@ -313,3 +313,5 @@ change outside is truly needed, make it a separate commit and record it in
 - `gws` not a multiple of `lws`.
 - Tests that include the op class in `ov_runtime_extension_tests` (belongs in the unit target).
 - Changing an existing op's semantics instead of adding a new `ve<N>`.
+- Registering a provider for an OpenVINO op type (e.g. `ov::op::v1::Add`) to replace its kernel: the GPU plugin
+  uses built-in factories first, so it is never called. Rewrite the op into a `ve<N>` op with a plugin pass instead.

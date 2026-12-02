@@ -56,7 +56,10 @@ flowchart LR
   recognize. Extensions cannot reconfigure built-in GPU passes.
 - Ops without a built-in factory whose type has a provider become
   `cldnn::external_op` (provider id, typed attribute blob, host-read
-  inputs). The provider's `validate()` is checked when the program is built, so
+  inputs). Built-in factories are looked up first, so a provider registered for
+  an OpenVINO op type is never called (known limitation): to run an existing
+  op with an extension kernel, rewrite it into a `ve<N>` extension op with a
+  plugin pass (see `FuseScaleAdd`). The provider's `validate()` is checked when the program is built, so
   `query_model` reports unsupported nodes. New shape inference is forced for
   such models.
 - `ocl_v2::ExternalImpl` builds one stage per `StageSpec` (OpenCL C or CM,
