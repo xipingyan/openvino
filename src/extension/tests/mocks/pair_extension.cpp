@@ -8,14 +8,25 @@
 //
 //   ExtPair  : out0 = a + b, out1 = a - b, one stage
 //   ExtPair2 : same result, two stages whose names are equal after sanitizing ("s-1" / "s_1")
+//
+// With the environment variable OV_TEST_PAIR_PASS=1 (read when the GPU registry is built) the extension also
+// registers a PRE_GPU pass that replaces a Subtract carrying rt_info["ov_ext_test_pair_subtract"] by output 1 of
+// ExtPair: a multi-output extension operation that only exists after the plugin transformations. Without the
+// variable the extension registers no pass.
 
+#include <cstdlib>
 #include <cstring>
 
 #include "openvino/core/attribute_visitor.hpp"
+#include "openvino/core/graph_util.hpp"
 #include "openvino/core/op_extension.hpp"
+#include "openvino/core/rt_info.hpp"
 #include "openvino/core/runtime_extension.hpp"
 #include "openvino/core/shape.hpp"
 #include "openvino/op/op.hpp"
+#include "openvino/op/subtract.hpp"
+#include "openvino/pass/matcher_pass.hpp"
+#include "openvino/pass/pattern/op/wrap_type.hpp"
 #include "openvino/runtime/extension/gpu_extension_api.hpp"
 #include "openvino/runtime/extension/kernel_provider_extension.hpp"
 
@@ -86,6 +97,29 @@ public:
     }
 };
 
+constexpr const char* kPairSubtractFlag = "ov_ext_test_pair_subtract";
+
+// Subtract(a, b) with the rt_info flag -> output 1 of ExtPair(a, b)
+class FusePairSubtract : public ov::pass::MatcherPass {
+public:
+    OPENVINO_MATCHER_PASS_RTTI("FusePairSubtract");
+    FusePairSubtract() {
+        auto subtract = ov::pass::pattern::wrap_type<ov::op::v1::Subtract>();
+        ov::matcher_pass_callback callback = [](ov::pass::pattern::Matcher& m) {
+            auto node = m.get_match_root();
+            if (!node->get_rt_info().count(kPairSubtractFlag)) {
+                return false;
+            }
+            auto pair = std::make_shared<ExtPair>(node->input_value(0), node->input_value(1));
+            pair->set_friendly_name(node->get_friendly_name() + "_pair");
+            ov::copy_runtime_info(node, pair);
+            ov::replace_node(node, ov::OutputVector{pair->output(1)});
+            return true;
+        };
+        register_matcher(std::make_shared<ov::pass::pattern::Matcher>(subtract, "FusePairSubtract"), callback);
+    }
+};
+
 const char* kBothOutputs = R"CL(
 __kernel void KERNEL_NAME(const __global float* a, const __global float* b, __global float* o0, __global float* o1, uint n) {
     const uint i = get_global_id(0);
@@ -114,6 +148,7 @@ __kernel void KERNEL_NAME(const __global float* a, const __global float* b, __gl
 
 const std::vector<std::string> kNames{"first", "second"};
 const std::vector<double> kScales{0.5, 2.0};
+const std::vector<uint8_t> kBlob{0, 1, 2, 127, 128, 255};
 
 class PairProvider : public IGpuKernelProvider {
 public:
@@ -127,7 +162,7 @@ public:
     }
     // Constant attributes of the types that the model cache has to serialize (checked again in dispatch()).
     ov::AnyMap capture_attrs(const ov::Node&) const override {
-        return {{"names", kNames}, {"scales", kScales}};
+        return {{"names", kNames}, {"scales", kScales}, {"blob", kBlob}};
     }
     bool validate(const NodeView& view) const override {
         return view.inputs.size() == 2 && view.outputs.size() == 2 && view.inputs[0].type == ov::element::f32;
@@ -164,6 +199,7 @@ public:
                         "attribute 'names' is corrupted");
         OPENVINO_ASSERT(view.attrs.at("scales").as<std::vector<double>>() == kScales,
                         "attribute 'scales' is corrupted");
+        OPENVINO_ASSERT(view.attrs.at("blob").as<std::vector<uint8_t>>() == kBlob, "attribute 'blob' is corrupted");
         const size_t n = view.inputs.at(0).element_count();
         const size_t rounded = ((n + 63) / 64) * 64;
         out.gws = {rounded == 0 ? 64 : rounded, 1, 1};
@@ -182,8 +218,16 @@ public:
         ok &= registry.register_provider(ExtPair2::get_type_info_static(), std::make_shared<PairProvider>(true));
         return ok;
     }
-    bool bind_passes(IGpuPassRegistry&) const override {
-        return true;
+    bool bind_passes(IGpuPassRegistry& registry) const override {
+        const char* enabled = std::getenv("OV_TEST_PAIR_PASS");
+        if (!enabled || std::strcmp(enabled, "1") != 0) {
+            return true;
+        }
+        return registry.register_pass("test.FusePairSubtract",
+                                      GpuPassStage::PRE_GPU_TRANSFORMATIONS,
+                                      [](ov::pass::Manager& manager, const GpuPassContext&) {
+                                          manager.register_pass<FusePairSubtract>();
+                                      });
     }
     std::string content_hash() const override {
         return "test-pair-binder-1";

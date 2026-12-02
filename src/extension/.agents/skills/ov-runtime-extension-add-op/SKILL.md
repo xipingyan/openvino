@@ -122,9 +122,11 @@ File: EDIT `src/extension/CMakeLists.txt` (variables `OV_EXT_SOURCES`,
 `${OV_EXT_ROOT}/src/ops/ve<N>/<op>.cpp`).
 Add the `.cpp` files to `OV_EXT_SOURCES` and the `.hpp` files to
 `OV_EXT_HEADERS` (op source, op header, provider cpp/hpp, pass cpp/hpp).
-Meaning: both lists feed `kernels::sources_hash` - the binder hash that
-invalidates cached GPU compiled models when providers/passes change (the
-kernel hash covers only `.cl` content). Forgetting a file means stale caches.
+Meaning: both lists feed `kernels::sources_hash` - it covers provider and pass
+logic (the kernel hash covers only `.cl` content). It is part of the provider
+hash (cached models with the op) and of the binder hash (cached models of any
+kind, only if the extension registers passes). Forgetting a file means stale
+caches.
 No GLOB: lists are explicit.
 
 ## Step 5 - Entry registration
@@ -151,7 +153,7 @@ Methods and their meaning:
 | Method | What to do |
 |---|---|
 | `provider_id()` | `"<Op>@ve<N>"`; stored in exported compiled models, must be stable |
-| `content_hash()` | return the **generated** `kernels::<op>_cl_hash` (combine with `+` for several kernels). Never hand written (name rule: file `<op>.cl` -> `<op>_cl`) |
+| `content_hash()` | return `std::string(kernels::sources_hash) + ":" + kernels::<op>_cl_hash` (provider logic + kernel source; both **generated**, never hand written; name rule: file `<op>.cl` -> `<op>_cl`; add every further kernel hash with `+`). It is stored in exported blobs: a change recompiles cached models that contain the op (models without it are not affected) |
 | `capture_attrs(const ov::Node&)` | `return collect_attributes(node);` (`attribute_collector.hpp`, uses `visit_attributes`, no `dynamic_cast`, R4). float attributes arrive as `double`, integers as `int64_t`, `ov::Shape` and integer vectors as `std::vector<int64_t>`, enums and `ov::element::Type` as `std::string` |
 | `validate(NodeView)` | dtype/rank/device checks (`view.device.supports_fp16`); `false` = op unsupported on this device |
 | `infer_outputs(NodeView)` | output `TensorDesc`s from inputs only, no values |

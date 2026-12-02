@@ -17,8 +17,9 @@
    `ov_runtime_extension_unit_tests`.
 6. **GPU provider** (`src/gpu/providers/<op>_provider.{hpp,cpp}`):
    - `provider_id()` = `"<Type>@ve<N>"`;
-   - `content_hash()` = generated `kernels::<kernel>_hash` (combine several if
-     needed);
+   - `content_hash()` = `kernels::sources_hash` + generated
+     `kernels::<kernel>_hash` (provider logic + kernel source; add every
+     further kernel hash);
    - `capture_attrs()` returns `collect_attributes(node)`
      (`src/gpu/providers/attribute_collector.hpp`, through `visit_attributes`;
      float attributes become `double`);

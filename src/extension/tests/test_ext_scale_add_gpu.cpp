@@ -15,6 +15,7 @@
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/relu.hpp"
+#include "openvino/op/reshape.hpp"
 #include "openvino/op/variadic_split.hpp"
 #include "openvino/runtime/core.hpp"
 #include "openvino/runtime/properties.hpp"
@@ -117,6 +118,25 @@ std::shared_ptr<ov::Model> make_split_model(const ov::Core* ext_core) {
     auto ext0 = scale_add(ext_core, split->output(0), 2.0f, 0.5f);
     auto ext1 = scale_add(ext_core, split->output(1), -1.0f, 3.0f);
     return std::make_shared<ov::Model>(ov::OutputVector{ext0, ext1}, ov::ParameterVector{x});
+}
+
+// A dynamic VariadicSplit along the feature axis into size-1 slices, each squeezed by a Reshape (the pattern whose
+// in-place crop propagates a padded view through the Reshape) before it feeds ExtScaleAdd.
+std::shared_ptr<ov::Model> make_split_reshape_model(const ov::Core* ext_core) {
+    auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{-1, 3, 4, 8});
+    auto split =
+        std::make_shared<ov::op::v1::VariadicSplit>(x,
+                                                    ov::op::v0::Constant::create(ov::element::i64, {}, {1}),
+                                                    ov::op::v0::Constant::create(ov::element::i64, {3}, {1, 1, 1}));
+    ov::OutputVector outputs;
+    for (size_t i = 0; i < 3; ++i) {
+        auto squeezed = std::make_shared<ov::op::v1::Reshape>(
+            split->output(i),
+            ov::op::v0::Constant::create(ov::element::i64, {3}, std::vector<int64_t>{0, 4, 8}),
+            true);
+        outputs.push_back(scale_add(ext_core, squeezed, 1.0f + static_cast<float>(i), 0.5f));
+    }
+    return std::make_shared<ov::Model>(outputs, ov::ParameterVector{x});
 }
 
 void compare_with_reference(ov::CompiledModel& actual,
@@ -293,6 +313,15 @@ TEST_F(ExtScaleAddGpu, DynamicSplitFeedsExtensionOp) {
     auto expected = m_core->compile_model(make_split_model(nullptr), "CPU");
     compare_with_reference(actual, expected, {1, 8, 5, 7});
     compare_with_reference(actual, expected, {2, 8, 3, 4});
+}
+
+// The padded view of an in-place crop must not reach the dense external_op kernel through a Reshape either.
+TEST_F(ExtScaleAddGpu, DynamicSplitReshapeFeedsExtensionOp) {
+    const ov::AnyMap cfg{ov::hint::inference_precision(ov::element::f32)};
+    auto actual = m_core->compile_model(make_split_reshape_model(m_core.get()), "GPU", cfg);
+    auto expected = m_core->compile_model(make_split_reshape_model(nullptr), "CPU");
+    compare_with_reference(actual, expected, {5, 3, 4, 8});
+    compare_with_reference(actual, expected, {2, 3, 4, 8});
 }
 
 namespace {

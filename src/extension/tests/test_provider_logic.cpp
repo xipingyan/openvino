@@ -191,7 +191,9 @@ TEST(ExtScaleAddProviderLogic, ReluIsAJitConstant) {
 TEST(ExtScaleAddProviderLogic, ContentHashIsStable) {
     ExtScaleAddProvider a, b;
     EXPECT_EQ(a.content_hash(), b.content_hash());
-    EXPECT_EQ(a.content_hash().size(), 64u);
+    // sha256 of the library sources (provider logic) + ':' + sha256 of the kernel source
+    ASSERT_EQ(a.content_hash().size(), 64u + 1u + 64u);
+    EXPECT_EQ(a.content_hash()[64], ':');
 }
 
 TEST(FuseScaleAddPass, FusesOnlyWhenEnabled) {

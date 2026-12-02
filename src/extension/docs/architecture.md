@@ -68,11 +68,15 @@ flowchart LR
   values are not available there) and follows `execution_order()`.
 - Export stores `provider_id`, `content_hash` and the stage count; import fails
   (and Core recompiles) if the provider is missing or its hash changed.
-- Model cache compatibility: the registry content hash (binder hashes generated
-  from all extension sources, provider hashes, pass names) is part of the GPU
+- Model cache compatibility: models that contain extension operations are
+  protected by the provider hash stored in the blob (see above). In addition,
+  the hash of the registered plugin passes (names, stages and the hash of the
+  binders that registered them) is part of the GPU
   `compiled_model_runtime_properties` (`GPU_RUNTIME_EXTENSIONS`, `none` without
-  extensions). Adding, removing or changing an extension recompiles cached
-  models, even if they contain no extension operation.
+  passes), because passes may rewrite any model. Adding, removing or changing
+  an extension that registers passes recompiles cached models, even if they
+  contain no extension operation; an extension without passes (operations and
+  kernels only) never invalidates other models.
 
 ## Lifetime
 

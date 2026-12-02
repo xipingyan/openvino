@@ -32,7 +32,9 @@ std::string ExtScaleAddProvider::provider_id() const {
 }
 
 std::string ExtScaleAddProvider::content_hash() const {
-    return kernels::ext_scale_add_cl_hash;
+    // Provider logic (every source of the library) and kernel source: a change invalidates cached models that contain
+    // the operation.
+    return std::string(kernels::sources_hash) + ":" + kernels::ext_scale_add_cl_hash;
 }
 
 ov::AnyMap ExtScaleAddProvider::capture_attrs(const ov::Node& node) const {

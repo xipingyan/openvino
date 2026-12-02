@@ -23,6 +23,7 @@
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convolution.hpp"
 #include "openvino/op/if.hpp"
+#include "openvino/op/loop.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/relu.hpp"
 #include "openvino/op/subtract.hpp"
@@ -218,6 +219,40 @@ std::vector<float> infer_if_model(ov::CompiledModel& compiled) {
     return std::vector<float>(out.data<float>(), out.data<float>() + out.get_size());
 }
 
+// Loop (two iterations) whose body contains the operation: x -> pair(x, x)[0] = 2x
+std::shared_ptr<ov::Model> make_loop_model(const PairFn& pair) {
+    const ov::Shape shape{1, 4, 8, 8};
+    auto x = param(shape);
+    auto body_x = param(shape);
+    auto body_out = pair(body_x, body_x)[0];
+    auto body_cond = ov::op::v0::Constant::create(ov::element::boolean, {}, {true});
+    auto body = std::make_shared<ov::Model>(ov::OutputVector{body_cond, body_out}, ov::ParameterVector{body_x});
+    auto trip_count = ov::op::v0::Constant::create(ov::element::i64, {}, {2});
+    auto exec_condition = ov::op::v0::Constant::create(ov::element::boolean, {}, {true});
+    auto loop = std::make_shared<ov::op::v5::Loop>(trip_count, exec_condition);
+    loop->set_function(body);
+    loop->set_special_body_ports({-1, 0});
+    loop->set_merged_input(body_x, x, body_out);
+    auto result = loop->get_iter_value(body_out, -1);
+    return std::make_shared<ov::Model>(ov::OutputVector{result}, ov::ParameterVector{x});
+}
+
+// Marks every Subtract in the bodies of If operations: the extension pass of the pair library rewrites them into
+// output 1 of ExtPair.
+void flag_subtracts_in_if_bodies(const std::shared_ptr<ov::Model>& model) {
+    for (const auto& op : model->get_ordered_ops()) {
+        if (auto if_op = ov::as_type_ptr<ov::op::v8::If>(op)) {
+            for (const auto& body : {if_op->get_then_body(), if_op->get_else_body()}) {
+                for (const auto& body_op : body->get_ops()) {
+                    if (ov::is_type<ov::op::v1::Subtract>(body_op)) {
+                        body_op->get_rt_info()["ov_ext_test_pair_subtract"] = true;
+                    }
+                }
+            }
+        }
+    }
+}
+
 }  // namespace
 
 TEST_F(PairExtensionGpu, TwoInputsTwoOutputs) {
@@ -273,8 +308,9 @@ TEST_F(PairExtensionGpu, IfBodyModelCacheRoundTrip) {
     }
 }
 
-// The provider captures attributes of the types std::vector<std::string> and std::vector<double>: they have to
-// survive the export / import of the compiled model (the provider verifies them on every execution).
+// The provider captures attributes of the types std::vector<std::string>, std::vector<double> and
+// std::vector<uint8_t>: they have to survive the export / import of the compiled model (the provider verifies them
+// on every execution).
 TEST_F(PairExtensionGpu, ModelCacheRoundTrip) {
     TempDir cache;
     const ov::AnyMap cfg{ov::cache_dir(cache.path().string()), ov::hint::inference_precision(ov::element::f32)};
@@ -287,6 +323,101 @@ TEST_F(PairExtensionGpu, ModelCacheRoundTrip) {
     auto compiled = m_core->compile_model(model, "GPU", cfg);
     EXPECT_TRUE(compiled.get_property(ov::loaded_from_cache));
     EXPECT_NO_THROW(infer(compiled));
+}
+
+// The body of a Loop is imported with the configuration of the outer program as well
+TEST_F(PairExtensionGpu, LoopBodyModelCacheRoundTrip) {
+    TempDir cache;
+    const ov::AnyMap cfg{ov::cache_dir(cache.path().string()), ov::hint::inference_precision(ov::element::f32)};
+    auto model = make_loop_model(extension_pair(*m_core));
+    std::vector<std::vector<float>> first;
+    {
+        auto compiled = m_core->compile_model(model, "GPU", cfg);
+        EXPECT_FALSE(compiled.get_property(ov::loaded_from_cache));
+        first = infer(compiled);
+    }
+    auto compiled = m_core->compile_model(model, "GPU", cfg);
+    EXPECT_TRUE(compiled.get_property(ov::loaded_from_cache));
+    const auto second = infer(compiled);
+    ASSERT_EQ(first.size(), second.size());
+    for (size_t i = 0; i < first[0].size(); ++i) {
+        ASSERT_NEAR(first[0][i], second[0][i], 1e-5f) << "index " << i;
+    }
+    const auto expected = run(make_loop_model(reference_pair()));
+    for (size_t i = 0; i < expected[0].size(); ++i) {
+        ASSERT_NEAR(second[0][i], expected[0][i], 1e-3f) << "index " << i;
+    }
+}
+
+// An extension without plugin passes cannot change how other models are compiled: a model without extension
+// operations cached without the extension is still loaded from the cache when the extension is present.
+TEST_F(PairExtensionGpu, ModelCacheOfStandardModelIgnoresExtensionWithoutPasses) {
+    TempDir cache;
+    const ov::AnyMap cfg{ov::cache_dir(cache.path().string()), ov::hint::inference_precision(ov::element::f32)};
+    auto model = basic_topology()(reference_pair());
+    ov::Core plain;  // automatic discovery is disabled by the fixture
+    {
+        auto compiled = plain.compile_model(model, "GPU", cfg);
+        EXPECT_FALSE(compiled.get_property(ov::loaded_from_cache));
+    }
+    auto compiled = m_core->compile_model(model, "GPU", cfg);
+    EXPECT_TRUE(compiled.get_property(ov::loaded_from_cache));
+}
+
+namespace {
+
+// The pair extension additionally registers a plugin pass
+class PairPassGpu : public PairExtensionGpu {
+protected:
+    PairPassGpu() : m_pass("OV_TEST_PAIR_PASS", std::string("1")) {}
+
+    EnvGuard m_pass;
+};
+
+}  // namespace
+
+// An extension with plugin passes can change how any model is compiled: cached models are recompiled.
+TEST_F(PairPassGpu, ModelCacheOfStandardModelDependsOnExtensionWithPasses) {
+    TempDir cache;
+    const ov::AnyMap cfg{ov::cache_dir(cache.path().string()), ov::hint::inference_precision(ov::element::f32)};
+    auto model = basic_topology()(reference_pair());
+    ov::Core plain;
+    {
+        auto compiled = plain.compile_model(model, "GPU", cfg);
+        EXPECT_FALSE(compiled.get_property(ov::loaded_from_cache));
+    }
+    auto compiled = m_core->compile_model(model, "GPU", cfg);
+    EXPECT_FALSE(compiled.get_property(ov::loaded_from_cache));
+}
+
+// The pass creates the two-output operation inside the body of a static If. query_model finalizes the configuration
+// on the original model, which does not contain any extension operation yet.
+TEST_F(PairPassGpu, QueryModelOfIfWithPassGeneratedMultiOutputOp) {
+    auto model = make_if_model(reference_pair());
+    flag_subtracts_in_if_bodies(model);
+    const auto supported = m_core->query_model(model, "GPU", {ov::hint::inference_precision(ov::element::f32)});
+    size_t n_if = 0;
+    for (const auto& op : model->get_ordered_ops()) {
+        if (ov::is_type<ov::op::v8::If>(op)) {
+            ++n_if;
+            EXPECT_EQ(supported.count(op->get_friendly_name()), 1u);
+        }
+    }
+    EXPECT_EQ(n_if, 1u);
+}
+
+TEST_F(PairPassGpu, CompileModelOfIfWithPassGeneratedMultiOutputOp) {
+    const ov::AnyMap cfg{ov::hint::inference_precision(ov::element::f32)};
+    auto flagged = make_if_model(reference_pair());
+    flag_subtracts_in_if_bodies(flagged);
+    auto actual = m_core->compile_model(flagged, "GPU", cfg);
+    auto expected = m_core->compile_model(make_if_model(reference_pair()), "GPU", cfg);
+    const auto a = infer_if_model(actual);
+    const auto e = infer_if_model(expected);
+    ASSERT_EQ(a.size(), e.size());
+    for (size_t i = 0; i < a.size(); ++i) {
+        ASSERT_NEAR(a[i], e[i], 1e-3f) << "index " << i;
+    }
 }
 
 //

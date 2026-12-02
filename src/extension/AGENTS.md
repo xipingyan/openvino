@@ -39,9 +39,10 @@ plugin-side passes registered through `IGpuPassRegistry`.
   built-in factories first, so a provider registered for an OpenVINO op type is
   never called. To execute an existing op with an extension kernel, rewrite it
   into a `ve<N>` op with a plugin pass.
-- `content_hash()` must come from the generated `<kernel>_hash` constants, never written by hand.
+- `content_hash()` must come from the generated hash constants (`kernels::sources_hash` + `kernels::<kernel>_hash`), never written by hand.
 - New sources / headers must be listed in `OV_EXT_SOURCES` / `OV_EXT_HEADERS`: they feed `kernels::sources_hash`,
-  the binder hash that invalidates cached GPU compiled models when passes or providers change.
+  which invalidates cached GPU compiled models when passes or providers change (models with the op for a provider
+  change; every model if the extension registers passes).
 - Passes run on every model compiled by a core with the extension: match only what you fully recognize.
 - `internal_buffers()` depends on shapes / attributes only (no host values).
 - Global work size must be a multiple of the local work size.
