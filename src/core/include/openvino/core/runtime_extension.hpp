@@ -68,7 +68,10 @@ struct RuntimeExtensionPayload {
         }                                                                                                              \
         try {                                                                                                          \
             auto* payload = new ::ov::detail::RuntimeExtensionPayload{std::vector<::ov::Extension::Ptr>{__VA_ARGS__}}; \
-            out_manifest->struct_size = static_cast<uint32_t>(sizeof(OvRuntimeExtensionManifest));                     \
+            /* min(host size, own size): fields beyond the size passed by the host are never written */                \
+            out_manifest->struct_size = out_manifest->struct_size < sizeof(OvRuntimeExtensionManifest)                 \
+                                            ? out_manifest->struct_size                                                \
+                                            : static_cast<uint32_t>(sizeof(OvRuntimeExtensionManifest));               \
             out_manifest->abi_major = OV_RUNTIME_EXTENSION_ABI_MAJOR;                                                  \
             out_manifest->abi_minor = OV_RUNTIME_EXTENSION_ABI_MINOR;                                                  \
             out_manifest->ov_version_major = static_cast<uint32_t>(OPENVINO_VERSION_MAJOR);                            \

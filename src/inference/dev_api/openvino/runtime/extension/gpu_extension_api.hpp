@@ -246,10 +246,14 @@ public:
     /// @brief Stable provider id, e.g. "ExtScaleAdd@ve1". Stored in exported compiled models.
     virtual std::string provider_id() const = 0;
 
-    /// @brief Hash of kernel sources and provider logic. A mismatch invalidates cached compiled models.
+    /// @brief Hash of kernel sources and provider logic. A mismatch invalidates cached compiled models that contain
+    /// the operation (it is stored in exported blobs and checked on import).
     virtual std::string content_hash() const = 0;
 
     /// @brief Captures operation attributes into a serializable map. Only called at compile time.
+    /// Supported value types: bool, int32_t, int64_t, uint32_t, uint64_t, float, double, std::string,
+    /// ov::element::Type, std::vector of int32_t / int64_t / uint64_t / float / double / std::string and
+    /// std::vector<uint8_t> (opaque bytes for provider-defined structured attributes).
     virtual ov::AnyMap capture_attrs(const ov::Node& node) const = 0;
 
     /// @brief Returns true if this provider can execute the node on the device described in `view`.
@@ -335,8 +339,10 @@ public:
     virtual ~IGpuExtensionBinder_v1() = default;
     virtual bool bind_kernels(IGpuKernelRegistry& registry) const = 0;
     virtual bool bind_passes(IGpuPassRegistry& registry) const = 0;
-    /// @brief Hash of everything the binder registers (pass logic included). It is part of the GPU compiled model
-    /// compatibility info: when it changes, cached compiled models are recompiled.
+    /// @brief Hash of everything the binder registers (pass logic included). Only binders that register at least one
+    /// pass contribute to the GPU compiled model compatibility info (passes may rewrite any model): when it changes,
+    /// cached compiled models are recompiled. Models that contain extension operations are additionally protected
+    /// by IGpuKernelProvider::content_hash().
     virtual std::string content_hash() const = 0;
 };
 

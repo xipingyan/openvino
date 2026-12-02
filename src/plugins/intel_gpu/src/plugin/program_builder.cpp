@@ -286,6 +286,14 @@ std::vector<cldnn::input_info> ProgramBuilder::GetInputInfo(const std::shared_pt
             is_legacy_multiple_outputs = false;
         }
 
+        // Runtime extension operations always maintain the output port index. query_model finalizes the configuration
+        // before the plugin passes run, so an operation created by an extension pass is not known to it yet.
+        if (const auto& registry = m_config.get_extension_registry()) {
+            if (registry->find_provider(prevOp->get_type_info())) {
+                is_legacy_multiple_outputs = false;
+            }
+        }
+
         if (prevOp->get_output_size() > 1 && is_legacy_multiple_outputs) {
             prevName += ".out" + std::to_string(op->get_input_source_output(i).get_index());
         }

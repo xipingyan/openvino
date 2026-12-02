@@ -51,8 +51,10 @@ public:
     /// @brief Registers passes for `stage` into an existing manager. Returns true if any pass was registered.
     bool register_passes(ext::GpuPassStage stage, ov::pass::Manager& manager, const ext::GpuPassContext& ctx) const;
 
-    /// @brief Hash of all registered providers, passes and binders. Part of the GPU compiled model compatibility
-    /// info, so cached compiled models are recompiled when the set of extensions or their content changes.
+    /// @brief Hash of the registered plugin passes and of the binders that registered them, or "none" if there are no
+    /// passes. Part of the GPU compiled model compatibility info: passes can change how any model is compiled, so
+    /// cached compiled models are recompiled when they change. Providers are not part of it: they only affect models
+    /// with their operations, which store the provider hash in the exported blob.
     const std::string& content_hash() const {
         return m_content_hash;
     }
@@ -66,7 +68,7 @@ private:
     std::map<ov::DiscreteTypeInfo, std::shared_ptr<const ext::IGpuKernelProvider>> m_by_type;
     std::map<std::string, std::shared_ptr<const ext::IGpuKernelProvider>> m_by_id;
     std::vector<std::tuple<std::string, ext::GpuPassStage, ext::GpuPassRegisterFn>> m_passes;
-    std::vector<std::string> m_binder_hashes;
+    std::vector<std::string> m_pass_binder_hashes;
     std::vector<ov::Extension::Ptr> m_owners;
     std::string m_content_hash;
 };

@@ -18,7 +18,8 @@ extern bool check_cm_jit_support(cldnn::engine& e, const cldnn::ExecutionConfig&
 namespace {
 
 // Values are serialized into compiled models: new tags are only appended.
-enum class AttrTag : uint8_t { BOOL, I32, I64, U32, U64, F32, F64, STRING, ELEMENT_TYPE, VEC_I32, VEC_I64, VEC_U64, VEC_F32, VEC_F64, VEC_STRING };
+// BYTES (std::vector<uint8_t>) is an opaque escape hatch for provider-defined structured attributes.
+enum class AttrTag : uint8_t { BOOL, I32, I64, U32, U64, F32, F64, STRING, ELEMENT_TYPE, VEC_I32, VEC_I64, VEC_U64, VEC_F32, VEC_F64, VEC_STRING, BYTES };
 
 template <typename T>
 void put(std::string& out, const T& v) {
@@ -139,6 +140,8 @@ std::string external_op::encode_attrs(const ov::AnyMap& attrs) {
             put_vec(out, AttrTag::VEC_F32, value.as<std::vector<float>>());
         } else if (value.is<std::vector<double>>()) {
             put_vec(out, AttrTag::VEC_F64, value.as<std::vector<double>>());
+        } else if (value.is<std::vector<uint8_t>>()) {
+            put_vec(out, AttrTag::BYTES, value.as<std::vector<uint8_t>>());
         } else if (value.is<std::vector<std::string>>()) {
             const auto& strings = value.as<std::vector<std::string>>();
             put(out, AttrTag::VEC_STRING);
@@ -205,6 +208,9 @@ ov::AnyMap external_op::decode_attrs(const std::string& blob) {
             break;
         case AttrTag::VEC_F64:
             attrs[name] = r.get_vec<double>();
+            break;
+        case AttrTag::BYTES:
+            attrs[name] = r.get_vec<uint8_t>();
             break;
         case AttrTag::VEC_STRING: {
             const auto size = r.get<uint64_t>();

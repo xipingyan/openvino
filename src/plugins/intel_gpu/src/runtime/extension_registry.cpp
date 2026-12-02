@@ -88,10 +88,14 @@ GpuExtensionRegistry::Ptr GpuExtensionRegistry::create(const std::vector<ov::Ext
         OPENVINO_ASSERT(binder->bind_kernels(*registry),
                         "[GPU] Runtime extension failed to register kernel providers (duplicate operation type or provider id: "
                         "is the same runtime extension loaded twice from different paths?)");
+        const auto passes_before = registry->m_passes.size();
         OPENVINO_ASSERT(binder->bind_passes(*registry),
                         "[GPU] Runtime extension failed to register passes (duplicate pass name: is the same runtime "
                         "extension loaded twice from different paths?)");
-        registry->m_binder_hashes.push_back(binder->content_hash());
+        // Only passes can change how a model without extension operations is compiled
+        if (registry->m_passes.size() > passes_before) {
+            registry->m_pass_binder_hashes.push_back(binder->content_hash());
+        }
         registry->m_owners.push_back(ext);
     }
     if (registry->m_owners.empty()) {
@@ -128,17 +132,17 @@ bool GpuExtensionRegistry::register_pass(const std::string& name, ext::GpuPassSt
 }
 
 void GpuExtensionRegistry::freeze() {
+    // The hash describes what can change the compilation of any model: plugin passes. Kernel providers only affect
+    // models that contain their operations; those are protected by the provider hash stored in the exported blob.
     std::ostringstream ss;
-    for (const auto& h : m_binder_hashes) {
+    for (const auto& h : m_pass_binder_hashes) {
         ss << "binder:" << h << ";";
-    }
-    for (const auto& [id, provider] : m_by_id) {
-        ss << "provider:" << id << ":" << provider->content_hash() << ";";
     }
     for (const auto& p : m_passes) {
         ss << "pass:" << std::get<0>(p) << ":" << static_cast<uint32_t>(std::get<1>(p)) << ";";
     }
-    m_content_hash = stable_hash(ss.str());
+    const auto content = ss.str();
+    m_content_hash = content.empty() ? std::string{"none"} : stable_hash(content);
     m_frozen = true;
 }
 
