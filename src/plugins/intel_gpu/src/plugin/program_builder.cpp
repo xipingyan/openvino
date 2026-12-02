@@ -247,6 +247,9 @@ void ProgramBuilder::CreateSingleLayerPrimitive(const std::shared_ptr<ov::Node>&
     }
 
     if (!is_created) {
+        // Built-in factories take precedence: a runtime extension kernel provider is only used for operations that have no
+        // built-in factory (extension-defined operations). A provider registered for an OpenVINO operation type is never
+        // reached; such an operation has to be rewritten into an extension operation by a plugin pass instead.
         if (const auto& registry = m_config.get_extension_registry()) {
             if (auto provider = registry->find_provider(op->get_type_info())) {
                 CreateExternalOp(*this, op, provider);

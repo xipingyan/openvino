@@ -292,6 +292,11 @@ public:
 class IGpuKernelRegistry {
 public:
     virtual ~IGpuKernelRegistry() = default;
+    /// @brief Registers the kernel provider of an extension operation.
+    /// @note The GPU plugin looks up built-in operation factories first (along the parent type chain): a provider is used
+    ///       only for operations without a built-in factory. Registering a provider for an OpenVINO operation type
+    ///       succeeds but the provider is never called. To change how an OpenVINO operation is executed, rewrite it into
+    ///       an extension operation with a plugin pass (IGpuPassRegistry).
     /// @return false if the registry is frozen, the provider is null or the type is already registered
     virtual bool register_provider(const ov::DiscreteTypeInfo& op_type,
                                    std::shared_ptr<const IGpuKernelProvider> provider) = 0;
