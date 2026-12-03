@@ -37,7 +37,6 @@
 #include "program_helpers.h"
 
 #include "matrix_nms_inst.h"
-#include "external_op_inst.h"
 #include "roi_pooling_inst.h"
 #include "reorg_yolo_inst.h"
 #include "eltwise_inst.h"
@@ -881,9 +880,9 @@ void program::apply_needed_padding(program_node& node, program_node& prev_node, 
         return;
     }
 
-    // Special handling for input nodes and for runtime extension kernels, which only produce dense outputs.
-    if (prev_node.is_type<input_layout>() || prev_node.is_type<mutable_data>() || prev_node.is_type<external_op>()) {
-        // external_op may have several outputs: the reorder must read the output port the node is connected to
+    // Special handling for input nodes and for nodes that only write dense outputs (runtime extension kernels).
+    if (prev_node.is_type<input_layout>() || prev_node.is_type<mutable_data>() || prev_node.requires_dense_io()) {
+        // The node may have several outputs: the reorder must read the output port the node is connected to
         const auto port = static_cast<size_t>(node.get_dependency_with_port(0).second);
         target_layout = prev_node.get_output_layout(false, port);
         target_layout.data_padding = needed_padding;

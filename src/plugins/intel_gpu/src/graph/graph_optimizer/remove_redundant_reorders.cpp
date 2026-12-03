@@ -13,7 +13,6 @@
 #include "convert_color_inst.h"
 #include "depth_to_space_inst.h"
 #include "eltwise_inst.h"
-#include "external_op_inst.h"
 #include "fully_connected_inst.h"
 #include "gather_inst.h"
 #include "group_normalization_inst.h"
@@ -40,6 +39,13 @@ bool does_any_user_have_impl_type(program_node& node, impl_types impl) {
     const auto& users = node.get_users();
     return std::any_of(users.begin(), users.end(), [impl](const auto& user) {
         return user->get_preferred_impl_type() == impl;
+    });
+}
+
+bool does_any_user_require_dense_io(const program_node& node) {
+    const auto& users = node.get_users();
+    return std::any_of(users.begin(), users.end(), [](const auto& user) {
+        return user->requires_dense_io();
     });
 }
 
@@ -147,7 +153,7 @@ void remove_redundant_reorders::run(program& p) {
                     continue;
                 }
 
-                if (input.is_type<input_layout>() || input.is_type<external_op>()) {
+                if (input.is_type<input_layout>() || input.requires_dense_io()) {
                     continue;
                 }
 
@@ -356,7 +362,7 @@ void remove_redundant_reorders::run(program& p) {
             i_layout.spatial(1) == 1 && i_layout.data_padding._upper_size[2] == 0 && i_layout.data_padding._lower_size[2] == 0 &&
             i_layout.data_padding._upper_size[3] == 0 && i_layout.data_padding._lower_size[3] == 0 && !o_layout.data_padding &&
             i_layout.data_type == o_layout.data_type && !does_any_user_have_impl_type(r_node, impl_types::onednn) && !r_node.have_user_with_type<condition>() &&
-            !r_node.have_user_with_type<external_op>()) {
+            !does_any_user_require_dense_io(r_node)) {
             // If the newly aligned pad is merged into output layout during post_optimize_graph phase
             // and then buffer is reinterpreted, user node cannot handle pad properly for kernel execution
             if (!update_implementations || (i_layout.feature() % 16 == 0 && !i_layout.data_padding && !o_layout.data_padding) || i_layout.batch() == 1) {
@@ -564,8 +570,8 @@ void remove_redundant_reorders::run(program& p) {
             continue;
         }
 
-        // The padding of the reorder output would be merged into dep; runtime extension kernels only produce dense outputs.
-        if (dep.is_type<external_op>()) {
+        // The padding of the reorder output would be merged into dep; some producers only write dense outputs.
+        if (dep.requires_dense_io()) {
             continue;
         }
 
@@ -603,7 +609,7 @@ void remove_redundant_reorders::run(program& p) {
             return false;
         }
 
-        if (dep.is_type<input_layout>() || dep.is_type<external_op>()) {
+        if (dep.is_type<input_layout>() || dep.requires_dense_io()) {
             return false;
         }
 

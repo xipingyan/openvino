@@ -2,27 +2,31 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#include "gpu_runtime_kernel_extension.hpp"
+#pragma once
 
-#include <cstring>
+#include <memory>
 
-#include "embedded_kernels.hpp"
 #include "openvino/op/extension/ve1/ext_scale_add.hpp"
-#include "passes/fuse_scale_add.hpp"
-#include "passes/fuse_scale_add_relu.hpp"
-#include "providers/ext_scale_add_provider.hpp"
+#include "openvino/pass/manager.hpp"
+#include "openvino/runtime/extension/gpu_extension_api.hpp"
+#include "ve1/passes/fuse_scale_add.hpp"
+#include "ve1/passes/fuse_scale_add_relu.hpp"
+#include "ve1/providers/ext_scale_add_provider.hpp"
+
+// Everything the GPU side of the ve1 operations registers. The binder (binder/) calls these functions and knows
+// nothing else about ve1: removing an operation is a deletion of its files plus its line here.
 
 namespace ov::op::extension::gpu {
 
-using namespace ov::intel_gpu::ext;
-
-bool GpuExtensionBinder::bind_kernels(IGpuKernelRegistry& registry) const {
+inline bool bind_ve1_kernels(ov::intel_gpu::ext::IGpuKernelRegistry& registry) {
     bool ok = true;
     ok &= registry.register_provider(ve1::ExtScaleAdd::get_type_info_static(), std::make_shared<ExtScaleAddProvider>());
     return ok;
 }
 
-bool GpuExtensionBinder::bind_passes(IGpuPassRegistry& registry) const {
+inline bool bind_ve1_passes(ov::intel_gpu::ext::IGpuPassRegistry& registry) {
+    using ov::intel_gpu::ext::GpuPassContext;
+    using ov::intel_gpu::ext::GpuPassStage;
     bool ok = true;
     ok &= registry.register_pass("ov_ext.FuseScaleAdd",
                                  GpuPassStage::PRE_GPU_TRANSFORMATIONS,
@@ -36,19 +40,6 @@ bool GpuExtensionBinder::bind_passes(IGpuPassRegistry& registry) const {
                                      manager.register_pass<ov::op::extension::pass::FuseScaleAddRelu>();
                                  });
     return ok;
-}
-
-std::string GpuExtensionBinder::content_hash() const {
-    // Generated from every source of the library (passes and providers included), see CMakeLists.txt.
-    return kernels::sources_hash;
-}
-
-const void* GpuRuntimeKernelExtension::query_interface(const char* interface_id, uint32_t version) const noexcept {
-    if (interface_id && std::strcmp(interface_id, kGpuExtensionBinderV1Id) == 0 &&
-        version == kGpuExtensionBinderV1Version) {
-        return static_cast<const IGpuExtensionBinder_v1*>(&m_binder);
-    }
-    return nullptr;
 }
 
 }  // namespace ov::op::extension::gpu

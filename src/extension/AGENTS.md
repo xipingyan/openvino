@@ -14,7 +14,7 @@ Scope: everything under `src/extension/`. Read [README.md](README.md) and
 | R5 | Shared op helpers (attributes, shape inference) are header-only and depend on `openvino/core/**` only. | `check_purity.py --ext-includes` |
 | R6 | Every op registered in [ops.yaml](ops.yaml) has a header, sources, a public-op test and, if it has a GPU provider, provider logic and GPU tests. | `python3 src/extension/tools/check_op_completeness.py` |
 | R7 | Never change semantics of existing OpenVINO ops or core passes. Use a new `ve<N>` op, a plugin-side pass, or an upstream PR. | review |
-| R8 | Kernel sources handed to the plugin are self-contained (private headers are inlined at build time) and name the kernel `KERNEL_NAME`. | `cmake/embed_kernels.py` fails the build |
+| R8 | Kernel sources handed to the plugin are self-contained (a quoted `#include` fails the build) and name the kernel `KERNEL_NAME`. | `cmake/embed_kernels.py` fails the build |
 | R9 | No OpenVINO version conditionals on master (`#if OPENVINO_VERSION...`). Release adaptation happens only on release branches, see skill `ov-runtime-extension-release`. | grep |
 | R10 | Providers and passes hold no global mutable state (several `ov::Core` objects may coexist). | review + lifecycle tests |
 
@@ -30,7 +30,8 @@ Follow [docs/add_new_op.md](docs/add_new_op.md); the full step by step workflow
 (op class, GPU provider, OCL kernel, tests) is the skill
 [.agents/skills/ov-runtime-extension-add-op](.agents/skills/ov-runtime-extension-add-op/SKILL.md). Changing the semantics of an
 existing op requires a new `ve<N>` namespace and IR version. Transformations are
-plugin-side passes registered through `IGpuPassRegistry`.
+plugin-side passes registered through `IGpuPassRegistry`; they run only for a compilation that sets
+`ov::internal::enable_runtime_extension`.
 
 ## GPU
 
@@ -41,9 +42,9 @@ plugin-side passes registered through `IGpuPassRegistry`.
   into a `ve<N>` op with a plugin pass.
 - `content_hash()` must come from the generated hash constants (`kernels::sources_hash` + `kernels::<kernel>_hash`), never written by hand.
 - New sources / headers must be listed in `OV_EXT_SOURCES` / `OV_EXT_HEADERS`: they feed `kernels::sources_hash`,
-  which invalidates cached GPU compiled models when passes or providers change (models with the op for a provider
-  change; every model if the extension registers passes).
-- Passes run on every model compiled by a core with the extension: match only what you fully recognize.
+  which invalidates cached GPU compiled models that contain an operation of the extension when its passes or providers
+  change.
+- Passes run only for a compilation with `ov::internal::enable_runtime_extension`: match only what you fully recognize.
 - `internal_buffers()` depends on shapes / attributes only (no host values).
 - Global work size must be a multiple of the local work size.
 - Kernels must not write their inputs: in-place input mutation is not part of the GPU SPI v1.

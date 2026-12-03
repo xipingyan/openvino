@@ -15,19 +15,21 @@
    creation through `ov::create_op`) in `tests/test_public_op.cpp`. Functional
    tests use the OpenVINO API only; tests that need the op class belong to
    `ov_runtime_extension_unit_tests`.
-6. **GPU provider** (`src/gpu/providers/<op>_provider.{hpp,cpp}`):
+6. **GPU provider** (`src/gpu/ve1/providers/<op>_provider.{hpp,cpp}`):
    - `provider_id()` = `"<Type>@ve<N>"`;
    - `content_hash()` = `kernels::sources_hash` + generated
      `kernels::<kernel>_hash` (provider logic + kernel source; add every
      further kernel hash);
    - `capture_attrs()` returns `collect_attributes(node)`
-     (`src/gpu/providers/attribute_collector.hpp`, through `visit_attributes`;
+     (`src/gpu/binder/attribute_collector.hpp`, through `visit_attributes`;
      float attributes become `double`);
    - keep geometry / dispatch math in pure functions testable without GPU;
-   - register it in `GpuExtensionBinder::bind_kernels`.
-7. **Kernels**: `src/gpu/kernels/{ocl,cm}/...`, add the file to
-   `OV_EXT_KERNELS` in `CMakeLists.txt`. Name the kernel `KERNEL_NAME`; private
-   headers go to `src/gpu/kernels/cm/include/rtext_*.hpp` and are inlined.
+   - register it in `bind_ve<N>_kernels` of `src/gpu/ve<N>/registrations.hpp` (the binder in `src/gpu/binder/` is
+     framework code and does not change).
+7. **Kernels**: `src/gpu/ve1/kernels/ocl/...`, add the file to
+   `OV_EXT_KERNELS` in `CMakeLists.txt`. Name the kernel `KERNEL_NAME`. A kernel
+   source is self-contained (a quoted `#include` fails the build); only OpenCL C
+   is supported.
 8. **GPU tests**: provider logic test + GPU vs reference test (static, dynamic,
    cache round trip with `ov::loaded_from_cache == true`).
 9. Run `tools/check_op_completeness.py` and `tools/check_purity.py --all`.

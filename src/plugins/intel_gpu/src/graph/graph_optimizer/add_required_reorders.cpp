@@ -11,7 +11,6 @@
 #include "assign_inst.h"
 #include "condition_inst.h"
 #include "convert_color_inst.h"
-#include "external_op_inst.h"
 #include "fully_connected_inst.h"
 #include "mvn_inst.h"
 #include "pass_manager.h"
@@ -345,8 +344,8 @@ void add_required_reorders::run(program& p) {
 
         eliminate_pad_for_onednn_impl(p, *usr);
 
-        // Runtime extension kernels (external_op) only accept dense inputs
-        if (usr->is_type<external_op>()) {
+        // Kernels that index their inputs densely (runtime extension kernels) only accept inputs without padding
+        if (usr->requires_dense_io()) {
             for (size_t i = 0; i < usr->get_dependencies().size(); i++) {
                 const auto [dep, port] = usr->get_dependency_with_port(i);
                 auto layout_wo_padding = dep->get_output_layout(false, port);

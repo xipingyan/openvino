@@ -9,10 +9,9 @@
 //   ExtPair  : out0 = a + b, out1 = a - b, one stage
 //   ExtPair2 : same result, two stages whose names are equal after sanitizing ("s-1" / "s_1")
 //
-// With the environment variable OV_TEST_PAIR_PASS=1 (read when the GPU registry is built) the extension also
-// registers a PRE_GPU pass that replaces a Subtract carrying rt_info["ov_ext_test_pair_subtract"] by output 1 of
-// ExtPair: a multi-output extension operation that only exists after the plugin transformations. Without the
-// variable the extension registers no pass.
+// The extension also registers a PRE_GPU pass that replaces a Subtract carrying rt_info["ov_ext_test_pair_subtract"]
+// by output 1 of ExtPair: a multi-output extension operation that only exists after the plugin transformations. Like
+// every extension pass it runs only for a compilation with ov::internal::enable_runtime_extension.
 
 #include <cstdlib>
 #include <cstring>
@@ -219,18 +218,11 @@ public:
         return ok;
     }
     bool bind_passes(IGpuPassRegistry& registry) const override {
-        const char* enabled = std::getenv("OV_TEST_PAIR_PASS");
-        if (!enabled || std::strcmp(enabled, "1") != 0) {
-            return true;
-        }
         return registry.register_pass("test.FusePairSubtract",
                                       GpuPassStage::PRE_GPU_TRANSFORMATIONS,
                                       [](ov::pass::Manager& manager, const GpuPassContext&) {
                                           manager.register_pass<FusePairSubtract>();
                                       });
-    }
-    std::string content_hash() const override {
-        return "test-pair-binder-1";
     }
 };
 

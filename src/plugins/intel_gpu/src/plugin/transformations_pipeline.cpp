@@ -1018,8 +1018,13 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
     const bool cm_jit_supported = (device_info.arch == cldnn::gpu_arch::xe2 || device_info.arch == cldnn::gpu_arch::xe3) &&
                                   check_cm_jit_support(m_context->get_engine(), config);
 
-    // Runtime extensions: plugin-side passes
-    const auto& ext_registry = config.get_extension_registry();
+    // Runtime extensions: plugin-side passes. They run only for a compilation that asks for them
+    // (ov::internal::enable_runtime_extension), so loading an extension does not change other compilations.
+    const auto ext_registry = config.get_enable_runtime_extension() ? config.get_extension_registry() : nullptr;
+    if (config.get_enable_runtime_extension() && (!ext_registry || !ext_registry->has_passes())) {
+        OPENVINO_WARN("[GPU] ENABLE_RUNTIME_EXTENSION is set, but no loaded runtime extension provides transformation "
+                      "passes. The model is compiled as written.");
+    }
     ext::GpuPassContext ext_pass_ctx;
     if (ext_registry) {
         ext_pass_ctx.inference_precision = infer_precision;

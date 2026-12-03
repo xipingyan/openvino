@@ -8,14 +8,14 @@ if(NOT TARGET gtest_main)
 endif()
 
 #
-# Mock runtime extension libraries for handshake tests
+# Protocol mocks: libraries that follow or violate the C ABI handshake (mocks/protocol)
 #
 set(OV_EXT_MOCK_KINDS OK OV_NEXT_MINOR OV_PREV_MAJOR ABI_MAJOR ABI_MINOR TOOLCHAIN SMALL_STRUCT ENTRY_ERROR LEGACY)
 set(OV_EXT_MOCK_TARGETS)
 foreach(kind IN LISTS OV_EXT_MOCK_KINDS)
     string(TOLOWER ${kind} kind_lower)
     set(mock_target ov_runtime_ext_mock_${kind_lower})
-    add_library(${mock_target} MODULE ${CMAKE_CURRENT_SOURCE_DIR}/mocks/mock_extension.cpp)
+    add_library(${mock_target} MODULE ${CMAKE_CURRENT_SOURCE_DIR}/mocks/protocol/mock_extension.cpp)
     target_compile_definitions(${mock_target} PRIVATE MOCK_KIND_${kind})
     target_link_libraries(${mock_target} PRIVATE openvino::runtime)
     set_target_properties(${mock_target} PROPERTIES
@@ -25,10 +25,11 @@ foreach(kind IN LISTS OV_EXT_MOCK_KINDS)
 endforeach()
 
 #
-# Test-only extension with multi-input / multi-output / multi-stage GPU operations (loaded with mock_library("pair"))
+# Complex mock: a legitimate extension with multi-input / multi-output / multi-stage GPU operations and a plugin pass
+# (mocks/complex, loaded with mock_library("pair"))
 #
 set(pair_target ov_runtime_ext_mock_pair)
-add_library(${pair_target} MODULE ${CMAKE_CURRENT_SOURCE_DIR}/mocks/pair_extension.cpp)
+add_library(${pair_target} MODULE ${CMAKE_CURRENT_SOURCE_DIR}/mocks/complex/pair_extension.cpp)
 target_link_libraries(${pair_target} PRIVATE openvino::runtime openvino::runtime::dev)
 set_target_properties(${pair_target} PROPERTIES
     LIBRARY_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/mocks
@@ -67,9 +68,9 @@ set(UNIT_TEST_TARGET ov_runtime_extension_unit_tests)
 add_executable(${UNIT_TEST_TARGET}
     ${CMAKE_CURRENT_SOURCE_DIR}/test_provider_logic.cpp
     ${OV_EXT_ROOT}/src/ops/ve1/ext_scale_add.cpp
-    ${OV_EXT_ROOT}/src/gpu/providers/ext_scale_add_provider.cpp
-    ${OV_EXT_ROOT}/src/gpu/passes/fuse_scale_add.cpp
-    ${OV_EXT_ROOT}/src/gpu/passes/fuse_scale_add_relu.cpp)
+    ${OV_EXT_ROOT}/src/gpu/ve1/providers/ext_scale_add_provider.cpp
+    ${OV_EXT_ROOT}/src/gpu/ve1/passes/fuse_scale_add.cpp
+    ${OV_EXT_ROOT}/src/gpu/ve1/passes/fuse_scale_add_relu.cpp)
 
 target_include_directories(${UNIT_TEST_TARGET} PRIVATE
     ${OV_EXT_ROOT}/include

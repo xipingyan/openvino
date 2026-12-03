@@ -61,7 +61,8 @@ description: Maintain the OpenVINO runtime extension (src/extension) across Open
 | `Cannot find entry point` | Not an OpenVINO extension library | Check the path |
 | Extension not loaded, `[ WARNING ] OpenVINO runtime extension: ... skipped` on stderr | Library in the default directory failed (version / ABI / toolchain mismatch, path writable by other users) and was skipped | Install the extension built for this release, fix permissions, or set `OV_RUNTIME_EXTENSIONS_DIR` to get a hard error |
 | Extension silently not loaded | `OV_DISABLE_AUTO_RUNTIME_EXTENSIONS=1` | Unset it or use `core.add_extension(path)` |
-| Cached GPU model recompiled once | Extension added / removed / rebuilt (`GPU_RUNTIME_EXTENSIONS` hash in the blob header differs) | Expected |
+| Cached GPU model recompiled once | Model with extension ops: provider hash differs (extension or its passes rebuilt) | Expected |
+| Extension pass does not fire | The compilation did not set `ov::internal::enable_runtime_extension` (`ENABLE_RUNTIME_EXTENSION`) to `true` | Set it in the `compile_model` config |
 
 ## Never
 

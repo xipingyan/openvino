@@ -8,7 +8,7 @@
 #include <locale>
 #include <sstream>
 
-#include "attribute_collector.hpp"
+#include "binder/attribute_collector.hpp"
 #include "embedded_kernels.hpp"
 
 namespace ov::op::extension::gpu {

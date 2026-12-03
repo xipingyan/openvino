@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#include "gpu/gpu_runtime_kernel_extension.hpp"
+#include "gpu/binder/gpu_runtime_kernel_extension.hpp"
 #include "openvino/core/op_extension.hpp"
 #include "openvino/core/runtime_extension.hpp"
 #include "openvino/op/extension/ve1/ext_scale_add.hpp"

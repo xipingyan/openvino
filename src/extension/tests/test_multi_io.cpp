@@ -3,8 +3,8 @@
 //
 
 // Multi-input / multi-output / multi-stage runtime extension operations on GPU and ov::create_op attribute
-// handling. The operations (ExtPair, ExtPair2) come from the test-only extension mocks/pair_extension.cpp, which is
-// loaded like any other runtime extension library.
+// handling. The operations (ExtPair, ExtPair2) come from the test-only extension mocks/complex/pair_extension.cpp,
+// which is loaded like any other runtime extension library.
 //
 // GPU tests run with OV_GPU_USE_ONEDNN=0 (effective in builds with GPU debug capabilities): convolutions then use
 // OpenCL kernels that need padded inputs, which is the situation where the plugin has to keep the inputs and outputs
@@ -28,6 +28,7 @@
 #include "openvino/op/relu.hpp"
 #include "openvino/op/subtract.hpp"
 #include "openvino/runtime/core.hpp"
+#include "openvino/runtime/internal_properties.hpp"
 #include "openvino/runtime/properties.hpp"
 #include "test_utils.hpp"
 
@@ -349,35 +350,9 @@ TEST_F(PairExtensionGpu, LoopBodyModelCacheRoundTrip) {
     }
 }
 
-// An extension without plugin passes cannot change how other models are compiled: a model without extension
-// operations cached without the extension is still loaded from the cache when the extension is present.
-TEST_F(PairExtensionGpu, ModelCacheOfStandardModelIgnoresExtensionWithoutPasses) {
-    TempDir cache;
-    const ov::AnyMap cfg{ov::cache_dir(cache.path().string()), ov::hint::inference_precision(ov::element::f32)};
-    auto model = basic_topology()(reference_pair());
-    ov::Core plain;  // automatic discovery is disabled by the fixture
-    {
-        auto compiled = plain.compile_model(model, "GPU", cfg);
-        EXPECT_FALSE(compiled.get_property(ov::loaded_from_cache));
-    }
-    auto compiled = m_core->compile_model(model, "GPU", cfg);
-    EXPECT_TRUE(compiled.get_property(ov::loaded_from_cache));
-}
-
-namespace {
-
-// The pair extension additionally registers a plugin pass
-class PairPassGpu : public PairExtensionGpu {
-protected:
-    PairPassGpu() : m_pass("OV_TEST_PAIR_PASS", std::string("1")) {}
-
-    EnvGuard m_pass;
-};
-
-}  // namespace
-
-// An extension with plugin passes can change how any model is compiled: cached models are recompiled.
-TEST_F(PairPassGpu, ModelCacheOfStandardModelDependsOnExtensionWithPasses) {
+// An extension that registers plugin passes does not change how a compilation that does not ask for them is done: a
+// cached model is loaded although the extension is present.
+TEST_F(PairExtensionGpu, ModelCacheOfStandardModelIgnoresExtensionPassesWithoutOptIn) {
     TempDir cache;
     const ov::AnyMap cfg{ov::cache_dir(cache.path().string()), ov::hint::inference_precision(ov::element::f32)};
     auto model = basic_topology()(reference_pair());
@@ -387,15 +362,18 @@ TEST_F(PairPassGpu, ModelCacheOfStandardModelDependsOnExtensionWithPasses) {
         EXPECT_FALSE(compiled.get_property(ov::loaded_from_cache));
     }
     auto compiled = m_core->compile_model(model, "GPU", cfg);
-    EXPECT_FALSE(compiled.get_property(ov::loaded_from_cache));
+    EXPECT_TRUE(compiled.get_property(ov::loaded_from_cache));
 }
 
 // The pass creates the two-output operation inside the body of a static If. query_model finalizes the configuration
 // on the original model, which does not contain any extension operation yet.
-TEST_F(PairPassGpu, QueryModelOfIfWithPassGeneratedMultiOutputOp) {
+TEST_F(PairExtensionGpu, QueryModelOfIfWithPassGeneratedMultiOutputOp) {
     auto model = make_if_model(reference_pair());
     flag_subtracts_in_if_bodies(model);
-    const auto supported = m_core->query_model(model, "GPU", {ov::hint::inference_precision(ov::element::f32)});
+    const auto supported = m_core->query_model(
+        model,
+        "GPU",
+        {ov::hint::inference_precision(ov::element::f32), ov::internal::enable_runtime_extension(true)});
     size_t n_if = 0;
     for (const auto& op : model->get_ordered_ops()) {
         if (ov::is_type<ov::op::v8::If>(op)) {
@@ -406,11 +384,14 @@ TEST_F(PairPassGpu, QueryModelOfIfWithPassGeneratedMultiOutputOp) {
     EXPECT_EQ(n_if, 1u);
 }
 
-TEST_F(PairPassGpu, CompileModelOfIfWithPassGeneratedMultiOutputOp) {
+TEST_F(PairExtensionGpu, CompileModelOfIfWithPassGeneratedMultiOutputOp) {
     const ov::AnyMap cfg{ov::hint::inference_precision(ov::element::f32)};
     auto flagged = make_if_model(reference_pair());
     flag_subtracts_in_if_bodies(flagged);
-    auto actual = m_core->compile_model(flagged, "GPU", cfg);
+    auto actual = m_core->compile_model(
+        flagged,
+        "GPU",
+        {ov::hint::inference_precision(ov::element::f32), ov::internal::enable_runtime_extension(true)});
     auto expected = m_core->compile_model(make_if_model(reference_pair()), "GPU", cfg);
     const auto a = infer_if_model(actual);
     const auto e = infer_if_model(expected);

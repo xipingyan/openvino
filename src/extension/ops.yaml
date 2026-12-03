@@ -10,6 +10,6 @@ ops:
     status: example
     header: include/openvino/op/extension/ve1/ext_scale_add.hpp
     source: src/ops/ve1/ext_scale_add.cpp
-    gpu_provider: src/gpu/providers/ext_scale_add_provider.cpp
+    gpu_provider: src/gpu/ve1/providers/ext_scale_add_provider.cpp
     spec: docs/ops/ext_scale_add.md
     tests: [tests/test_public_op.cpp, tests/test_provider_logic.cpp, tests/test_ext_scale_add_gpu.cpp]

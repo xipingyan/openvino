@@ -20,6 +20,11 @@ struct typed_program_node<external_op> : public typed_program_node_base<external
 public:
     using parent::parent;
 
+    // Runtime extension kernels index their inputs and outputs densely.
+    bool requires_dense_io() const override {
+        return true;
+    }
+
     std::vector<size_t> get_shape_infer_dependencies() const override {
         const auto& idx = get_primitive()->host_read_inputs;
         return std::vector<size_t>(idx.begin(), idx.end());

@@ -15,7 +15,7 @@ src/extension/
 ├── src/
 │   ├── extension_entry.cpp                OPENVINO_CREATE_RUNTIME_EXTENSIONS(...)
 │   ├── ops/ve<N>/                         op implementations
-│   └── gpu/                               binder, providers, passes, kernels
+│   └── gpu/                               binder/ (framework), ve<N>/ (providers, passes, kernels, registrations.hpp)
 ├── tests/                 handshake, discovery, lifecycle, public op, provider logic, GPU
 ├── tools/                 check_purity.py, check_op_completeness.py
 └── .agents/skills/ov-runtime-extension-release/SKILL.md

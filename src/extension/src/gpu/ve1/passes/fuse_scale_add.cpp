@@ -29,16 +29,11 @@ FuseScaleAdd::FuseScaleAdd() {
     const auto is_scalar_constant = [](const ov::Output<ov::Node>& output) {
         return ov::shape_size(output.get_shape()) == 1;
     };
-    const auto is_fusion_enabled = [](const ov::Output<ov::Node>& output) {
-        const auto& rt = output.get_node()->get_rt_info();
-        const auto it = rt.find(kEnableScaleAddFusion);
-        return it != rt.end() && it->second.is<bool>() && it->second.as<bool>();
-    };
     auto x = any_input(type_matches_any({ov::element::f32, ov::element::f16}));
     auto alpha = wrap_type<ov::op::v0::Constant>(is_scalar_constant);
     auto mul = wrap_type<ov::op::v1::Multiply>({x, alpha}, consumers_count(1));
     auto beta = wrap_type<ov::op::v0::Constant>(is_scalar_constant);
-    auto add = wrap_type<ov::op::v1::Add>({mul, beta}, is_fusion_enabled);
+    auto add = wrap_type<ov::op::v1::Add>({mul, beta});
 
     ov::matcher_pass_callback callback = [=](Matcher& m) {
         const auto& map = m.get_pattern_value_map();

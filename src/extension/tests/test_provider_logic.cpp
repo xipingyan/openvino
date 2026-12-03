@@ -6,6 +6,7 @@
 
 #include <gtest/gtest.h>
 
+#include "binder/attribute_collector.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/extension/ve1/ext_scale_add.hpp"
@@ -14,10 +15,9 @@
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/relu.hpp"
 #include "openvino/pass/manager.hpp"
-#include "passes/fuse_scale_add.hpp"
-#include "passes/fuse_scale_add_relu.hpp"
-#include "providers/attribute_collector.hpp"
-#include "providers/ext_scale_add_provider.hpp"
+#include "ve1/passes/fuse_scale_add.hpp"
+#include "ve1/passes/fuse_scale_add_relu.hpp"
+#include "ve1/providers/ext_scale_add_provider.hpp"
 
 using namespace ov::intel_gpu::ext;
 using ov::op::extension::gpu::ExtScaleAddProvider;
@@ -35,15 +35,12 @@ NodeView make_view(ov::element::Type et, std::vector<int64_t> dims, bool fp16 = 
     return v;
 }
 
-std::shared_ptr<ov::Model> make_mul_add_model(bool enable_flag, float alpha_v = 3.0f, float beta_v = -0.5f) {
+std::shared_ptr<ov::Model> make_mul_add_model(float alpha_v = 3.0f, float beta_v = -0.5f) {
     auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, 3, 4, 4});
     auto alpha = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{}, {alpha_v});
     auto beta = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{}, {beta_v});
     auto mul = std::make_shared<ov::op::v1::Multiply>(x, alpha);
     auto add = std::make_shared<ov::op::v1::Add>(mul, beta);
-    if (enable_flag) {
-        add->get_rt_info()[ov::op::extension::pass::kEnableScaleAddFusion] = true;
-    }
     return std::make_shared<ov::Model>(ov::OutputVector{add}, ov::ParameterVector{x});
 }
 
@@ -196,18 +193,12 @@ TEST(ExtScaleAddProviderLogic, ContentHashIsStable) {
     EXPECT_EQ(a.content_hash()[64], ':');
 }
 
-TEST(FuseScaleAddPass, FusesOnlyWhenEnabled) {
-    auto enabled = make_mul_add_model(true);
-    ov::pass::Manager m1;
-    m1.register_pass<ov::op::extension::pass::FuseScaleAdd>();
-    m1.run_passes(enabled);
-    EXPECT_EQ(count_ext_ops(enabled), 1u);
-
-    auto disabled = make_mul_add_model(false);
-    ov::pass::Manager m2;
-    m2.register_pass<ov::op::extension::pass::FuseScaleAdd>();
-    m2.run_passes(disabled);
-    EXPECT_EQ(count_ext_ops(disabled), 0u);
+TEST(FuseScaleAddPass, FusesMulAdd) {
+    auto model = make_mul_add_model();
+    ov::pass::Manager manager;
+    manager.register_pass<ov::op::extension::pass::FuseScaleAdd>();
+    manager.run_passes(model);
+    EXPECT_EQ(count_ext_ops(model), 1u);
 }
 
 TEST(FuseScaleAddReluPass, FusesReluIntoScaleAdd) {

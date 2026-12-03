@@ -4,9 +4,6 @@
 
 #include "intel_gpu/runtime/extension_registry.hpp"
 
-#include <cstdint>
-#include <sstream>
-
 #include "openvino/core/except.hpp"
 #include "openvino/core/so_extension.hpp"
 #include "openvino/pass/manager.hpp"
@@ -51,22 +48,6 @@ ext::DeviceCaps make_ext_device_caps(const cldnn::device_info& info, bool use_cm
     return caps;
 }
 
-namespace {
-
-// FNV-1a: deterministic across processes and builds (the value is stored in cached compiled models).
-std::string stable_hash(const std::string& s) {
-    uint64_t h = 14695981039346656037ull;
-    for (unsigned char c : s) {
-        h ^= c;
-        h *= 1099511628211ull;
-    }
-    std::ostringstream hex;
-    hex << std::hex << h;
-    return hex.str();
-}
-
-}  // namespace
-
 GpuExtensionRegistry::Ptr GpuExtensionRegistry::create(const std::vector<ov::Extension::Ptr>& gpu_extensions) {
     auto registry = std::make_shared<GpuExtensionRegistry>();
     for (const auto& ext : gpu_extensions) {
@@ -88,14 +69,9 @@ GpuExtensionRegistry::Ptr GpuExtensionRegistry::create(const std::vector<ov::Ext
         OPENVINO_ASSERT(binder->bind_kernels(*registry),
                         "[GPU] Runtime extension failed to register kernel providers (duplicate operation type or provider id: "
                         "is the same runtime extension loaded twice from different paths?)");
-        const auto passes_before = registry->m_passes.size();
         OPENVINO_ASSERT(binder->bind_passes(*registry),
                         "[GPU] Runtime extension failed to register passes (duplicate pass name: is the same runtime "
                         "extension loaded twice from different paths?)");
-        // Only passes can change how a model without extension operations is compiled
-        if (registry->m_passes.size() > passes_before) {
-            registry->m_pass_binder_hashes.push_back(binder->content_hash());
-        }
         registry->m_owners.push_back(ext);
     }
     if (registry->m_owners.empty()) {
@@ -132,17 +108,6 @@ bool GpuExtensionRegistry::register_pass(const std::string& name, ext::GpuPassSt
 }
 
 void GpuExtensionRegistry::freeze() {
-    // The hash describes what can change the compilation of any model: plugin passes. Kernel providers only affect
-    // models that contain their operations; those are protected by the provider hash stored in the exported blob.
-    std::ostringstream ss;
-    for (const auto& h : m_pass_binder_hashes) {
-        ss << "binder:" << h << ";";
-    }
-    for (const auto& p : m_passes) {
-        ss << "pass:" << std::get<0>(p) << ":" << static_cast<uint32_t>(std::get<1>(p)) << ";";
-    }
-    const auto content = ss.str();
-    m_content_hash = content.empty() ? std::string{"none"} : stable_hash(content);
     m_frozen = true;
 }
 

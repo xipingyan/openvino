@@ -12,8 +12,8 @@
  *  - kernel providers (IGpuKernelProvider): multi-stage OpenCL / CM kernels for an operation type, and
  *  - plugin-side transformations (IGpuPassRegistry): passes injected into the GPU transformation pipeline.
  *
- * Passes run on every model compiled by a core that loaded the extension (including automatically discovered
- * extensions), so a pass must only rewrite subgraphs it fully recognizes and must leave other models untouched.
+ * Passes run only for a compilation that sets ov::internal::enable_runtime_extension (ENABLE_RUNTIME_EXTENSION), so
+ * loading an extension does not change other compilations. A pass must only rewrite subgraphs it fully recognizes.
  *
  * Any incompatible change of the types below requires a new binder interface id (IGpuExtensionBinder_v2, ...).
  */
@@ -339,11 +339,6 @@ public:
     virtual ~IGpuExtensionBinder_v1() = default;
     virtual bool bind_kernels(IGpuKernelRegistry& registry) const = 0;
     virtual bool bind_passes(IGpuPassRegistry& registry) const = 0;
-    /// @brief Hash of everything the binder registers (pass logic included). Only binders that register at least one
-    /// pass contribute to the GPU compiled model compatibility info (passes may rewrite any model): when it changes,
-    /// cached compiled models are recompiled. Models that contain extension operations are additionally protected
-    /// by IGpuKernelProvider::content_hash().
-    virtual std::string content_hash() const = 0;
 };
 
 }  // namespace ov::intel_gpu::ext

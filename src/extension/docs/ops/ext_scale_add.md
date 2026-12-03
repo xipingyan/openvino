@@ -15,10 +15,13 @@ infrastructure end to end.
 
 ## GPU plugin pass
 
+The passes run only for a compilation that sets `ov::internal::enable_runtime_extension`
+(`ENABLE_RUNTIME_EXTENSION`) to `true`; without it the model is compiled as written.
+
 `ov_ext.FuseScaleAdd` (PRE_GPU_TRANSFORMATIONS) replaces
-`Add(Multiply(x, scalar_const), scalar_const)` with `ExtScaleAdd` when the `Add`
-has rt_info `ov_ext_enable_scale_add_fusion = true`, `x` is f16/f32 and the
-constants do not broadcast `x`. The pass only runs inside the GPU plugin.
+`Add(Multiply(x, scalar_const), scalar_const)` with `ExtScaleAdd` when `x` is
+f16/f32 and the constants do not broadcast `x`. The pass only runs inside the
+GPU plugin.
 
 `ov_ext.FuseScaleAddRelu` (POST_GPU_TRANSFORMATIONS) replaces `Relu(ExtScaleAdd)` with
 `ExtScaleAdd(relu=true)` when the `ExtScaleAdd` has the `Relu` as its only consumer. Running after the core GPU
@@ -26,5 +29,5 @@ transformations it also fuses the `ExtScaleAdd` produced by `FuseScaleAdd`.
 
 ## Kernel
 
-`src/gpu/kernels/ocl/ext_scale_add.cl`; `T`, `ALPHA`, `BETA`, `RELU` are JIT constants;
+`src/gpu/ve1/kernels/ocl/ext_scale_add.cl`; `T`, `ALPHA`, `BETA`, `RELU` are JIT constants;
 scalar argument `n` is the element count; `lws = 64`.

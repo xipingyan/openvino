@@ -51,9 +51,12 @@ flowchart LR
   (providers by op type / id, passes, content hash) to every
   `ExecutionConfig` used for compile / import / query.
 - Transformations: PRE passes run before the GPU pipeline, POST passes just
-  before `ResolveNameCollisions`. Passes run on every model compiled by a core
-  that loaded the extension, so they must only rewrite subgraphs they fully
-  recognize. Extensions cannot reconfigure built-in GPU passes.
+  before `ResolveNameCollisions`. They run only for a compilation that sets
+  `ov::internal::enable_runtime_extension` (`ENABLE_RUNTIME_EXTENSION`, default
+  `false`), so loading an extension does not change other compilations, even in
+  the same `ov::Core`. Operations of a loaded extension compile without it. The
+  passes must only rewrite subgraphs they fully recognize. Extensions cannot
+  reconfigure built-in GPU passes.
 - Ops without a built-in factory whose type has a provider become
   `cldnn::external_op` (provider id, typed attribute blob, host-read
   inputs). Built-in factories are looked up first, so a provider registered for
@@ -69,14 +72,15 @@ flowchart LR
 - Export stores `provider_id`, `content_hash` and the stage count; import fails
   (and Core recompiles) if the provider is missing or its hash changed.
 - Model cache compatibility: models that contain extension operations are
-  protected by the provider hash stored in the blob (see above). In addition,
-  the hash of the registered plugin passes (names, stages and the hash of the
-  binders that registered them) is part of the GPU
-  `compiled_model_runtime_properties` (`GPU_RUNTIME_EXTENSIONS`, `none` without
-  passes), because passes may rewrite any model. Adding, removing or changing
-  an extension that registers passes recompiles cached models, even if they
-  contain no extension operation; an extension without passes (operations and
-  kernels only) never invalidates other models.
+  protected by the provider hash stored in the blob (see above).
+  `ENABLE_RUNTIME_EXTENSION` is a caching property, so a model compiled with
+  and without the passes is cached separately. The provider hash covers every
+  source of the extension, pass sources included, so a cached model that
+  contains an extension operation is recompiled when a pass changes. Known
+  limit: a model compiled with the passes that did not get an extension
+  operation is not recompiled when a pass changes (the cached result stays
+  correct, it only misses the new optimization). Compilations that do not ask
+  for the passes are never invalidated by an extension.
 
 ## Lifetime
 
