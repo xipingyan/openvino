@@ -7,7 +7,8 @@ is an independent, extension-agnostic upstream candidate.
 
 | Id | Change | Files | Test | Status |
 |---|---|---|---|---|
-| — | — | — | — | — |
+| B1 | GPU program import: `If` / `Loop` body programs are created with the configuration of the outermost imported program instead of a default `ExecutionConfig` | `intel_gpu/graph/serialization/binary_buffer.hpp`, `primitives/{condition,loop}.hpp`, `src/graph/program.cpp` (`program::load`) | `PairExtensionGpu.{If,Loop}BodyModelCacheRoundTrip` | open, no upstream PR yet |
+| B2 | `program::apply_needed_padding`: for `input_layout` / `mutable_data` producers the reorder reads the output port the consumer is connected to and its layout (wrong result for output port >= 1) | `src/graph/program.cpp` | `PairExtensionGpu.SecondOutputFeedsPaddedConvolution` | open, no upstream PR yet |
 
 ## O — infrastructure (extension SPI)
 
@@ -20,6 +21,10 @@ is an independent, extension-agnostic upstream candidate.
 | O5 | Device extension dev API | `src/inference/dev_api/openvino/runtime/extension/{kernel_provider_extension,gpu_extension_api}.hpp` |
 | O6 | GPU: registry, `external_op` primitive + ocl_v2 impl, ProgramBuilder fallback, PRE/POST passes | `src/plugins/intel_gpu/**` (`extension_registry.*`, `external_op*`, `plugin.cpp`, `program_builder.*`, `transformations_pipeline.cpp`, `execution_config.*`); execution graph reports the extension op type, provider, attributes and fused names (`graph.cpp`, `external_op.hpp` `fused_names`) |
 | O7 | Build option | `cmake/features.cmake` (`ENABLE_OV_RUNTIME_EXTENSION`), `src/CMakeLists.txt` |
+| O8 | Dev API `ov::create_op` | `src/inference/dev_api/openvino/runtime/extension/op_factory.hpp`, `core.cpp`, `core_impl.*`, one `friend` line in `core.hpp` |
+| O9 | Opt-in property for extension passes `ov::internal::enable_runtime_extension` (`ENABLE_RUNTIME_EXTENSION`), GPU option and caching property | `internal_properties.hpp`, `intel_gpu/runtime/options.inl`, `plugin.cpp` (`get_caching_properties`), `transformations_pipeline.cpp` |
+| O10 | `program_node::requires_dense_io()` trait (replaces `is_type<external_op>` checks) | `src/graph/include/program_node.h`, `add_required_reorders.cpp`, `prepare_buffer_fusing.cpp`, `remove_redundant_reorders.cpp`, `program.cpp` |
+| O11 | Registry binding failures are recorded, not thrown: a broken extension does not affect compilations that do not use extensions | `intel_gpu/runtime/extension_registry.*`, `program_builder.cpp`, `transformations_pipeline.cpp`, `graph/external_op.cpp` |
 
 ## Released extensions
 

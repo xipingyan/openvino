@@ -1021,6 +1021,9 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
     // Runtime extensions: plugin-side passes. They run only for a compilation that asks for them
     // (ov::internal::enable_runtime_extension), so loading an extension does not change other compilations.
     const auto ext_registry = config.get_enable_runtime_extension() ? config.get_extension_registry() : nullptr;
+    OPENVINO_ASSERT(!ext_registry || ext_registry->errors().empty(),
+                    "[GPU] ENABLE_RUNTIME_EXTENSION is set, but a runtime extension could not be bound: ",
+                    ext_registry ? ext_registry->errors_to_string() : std::string{});
     if (config.get_enable_runtime_extension() && (!ext_registry || !ext_registry->has_passes())) {
         OPENVINO_WARN("[GPU] ENABLE_RUNTIME_EXTENSION is set, but no loaded runtime extension provides transformation "
                       "passes. The model is compiled as written.");

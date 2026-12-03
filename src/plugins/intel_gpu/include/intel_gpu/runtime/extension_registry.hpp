@@ -34,7 +34,8 @@ class GpuExtensionRegistry final : public ext::IGpuKernelRegistry, public ext::I
 public:
     using Ptr = std::shared_ptr<const GpuExtensionRegistry>;
 
-    /// @brief Builds a frozen registry. Returns nullptr if no GPU extension is registered.
+    /// @brief Builds a frozen registry. Returns nullptr if no GPU extension is registered. Does not throw if an
+    /// extension cannot be bound: see errors().
     static Ptr create(const std::vector<ov::Extension::Ptr>& gpu_extensions);
 
     bool register_provider(const ov::DiscreteTypeInfo& op_type, std::shared_ptr<const ext::IGpuKernelProvider> provider) override;
@@ -59,8 +60,18 @@ public:
         return !m_passes.empty();
     }
 
+    /// @brief Binding failures of runtime extensions. A failing extension is skipped, so compilations that do not use
+    /// extensions are not affected; compilations that need them report these errors.
+    const std::vector<std::string>& errors() const {
+        return m_errors;
+    }
+
+    /// @brief Errors joined into one message (empty if there are none).
+    std::string errors_to_string() const;
+
 private:
     bool m_frozen = false;
+    std::vector<std::string> m_errors;
     std::map<ov::DiscreteTypeInfo, std::shared_ptr<const ext::IGpuKernelProvider>> m_by_type;
     std::map<std::string, std::shared_ptr<const ext::IGpuKernelProvider>> m_by_id;
     std::vector<std::tuple<std::string, ext::GpuPassStage, ext::GpuPassRegisterFn>> m_passes;

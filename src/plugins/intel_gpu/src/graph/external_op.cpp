@@ -234,7 +234,13 @@ std::shared_ptr<const ov::intel_gpu::ext::IGpuKernelProvider> external_op_inst::
     const auto& registry = params.get_program().get_config().get_extension_registry();
     OPENVINO_ASSERT(registry != nullptr, "[GPU] external_op ", desc->id, ": no runtime extension is registered, required provider: ", desc->provider_id);
     auto provider = registry->find_provider(desc->provider_id);
-    OPENVINO_ASSERT(provider != nullptr, "[GPU] external_op ", desc->id, ": kernel provider ", desc->provider_id, " is not registered");
+    OPENVINO_ASSERT(provider != nullptr,
+                    "[GPU] external_op ",
+                    desc->id,
+                    ": kernel provider ",
+                    desc->provider_id,
+                    " is not registered",
+                    registry->errors().empty() ? std::string{} : ". Runtime extension errors: " + registry->errors_to_string());
     return provider;
 }
 

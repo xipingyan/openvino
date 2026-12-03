@@ -217,3 +217,17 @@ TEST(external_op_dense_io, crop_feeding_the_kernel_is_not_in_place) {
         ASSERT_FLOAT_EQ(out_values[i], in_values[3 * 16 + i]) << "index " << i;
     }
 }
+
+// A runtime extension that cannot be bound (here: the same extension is registered twice) must not make the registry
+// creation fail: compilations that do not use extensions stay unaffected, the error is kept for those that do.
+TEST(extension_registry, binding_failure_is_recorded_and_not_thrown) {
+    ov::intel_gpu::GpuExtensionRegistry::Ptr registry;
+    ASSERT_NO_THROW(registry = ov::intel_gpu::GpuExtensionRegistry::create({std::make_shared<TestExtension>(), std::make_shared<TestExtension>()}));
+    ASSERT_NE(registry, nullptr);
+    EXPECT_FALSE(registry->errors().empty());
+    EXPECT_NE(registry->find_provider(std::string(kProviderId)), nullptr);
+
+    const auto healthy = ov::intel_gpu::GpuExtensionRegistry::create({std::make_shared<TestExtension>()});
+    ASSERT_NE(healthy, nullptr);
+    EXPECT_TRUE(healthy->errors().empty());
+}

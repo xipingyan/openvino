@@ -59,22 +59,27 @@ GpuExtensionRegistry::Ptr GpuExtensionRegistry::create(const std::vector<ov::Ext
         if (!provider_ext) {
             continue;
         }
+        // A runtime extension that cannot be bound must not break compilations that do not use it: the failure is
+        // recorded and reported by the compilations that need the extension (see GpuExtensionRegistry::errors()).
         const void* iface = provider_ext->query_interface(ext::kGpuExtensionBinderV1Id, ext::kGpuExtensionBinderV1Version);
-        OPENVINO_ASSERT(iface != nullptr,
-                        "[GPU] Runtime extension does not provide ",
-                        ext::kGpuExtensionBinderV1Id,
-                        " version ",
-                        ext::kGpuExtensionBinderV1Version);
-        const auto* binder = static_cast<const ext::IGpuExtensionBinder_v1*>(iface);
-        OPENVINO_ASSERT(binder->bind_kernels(*registry),
-                        "[GPU] Runtime extension failed to register kernel providers (duplicate operation type or provider id: "
-                        "is the same runtime extension loaded twice from different paths?)");
-        OPENVINO_ASSERT(binder->bind_passes(*registry),
-                        "[GPU] Runtime extension failed to register passes (duplicate pass name: is the same runtime "
-                        "extension loaded twice from different paths?)");
+        if (iface == nullptr) {
+            registry->m_errors.push_back(std::string("Runtime extension does not provide ") + ext::kGpuExtensionBinderV1Id + " version " +
+                                         std::to_string(ext::kGpuExtensionBinderV1Version));
+            continue;
+        }
         registry->m_owners.push_back(ext);
+        const auto* binder = static_cast<const ext::IGpuExtensionBinder_v1*>(iface);
+        if (!binder->bind_kernels(*registry)) {
+            registry->m_errors.push_back("Runtime extension failed to register kernel providers (duplicate operation type or provider id: is the same "
+                                         "runtime extension loaded twice from different paths?)");
+            continue;
+        }
+        if (!binder->bind_passes(*registry)) {
+            registry->m_errors.push_back("Runtime extension failed to register passes (duplicate pass name: is the same runtime extension loaded twice "
+                                         "from different paths?)");
+        }
     }
-    if (registry->m_owners.empty()) {
+    if (registry->m_owners.empty() && registry->m_errors.empty()) {
         return nullptr;
     }
     registry->freeze();
@@ -109,6 +114,14 @@ bool GpuExtensionRegistry::register_pass(const std::string& name, ext::GpuPassSt
 
 void GpuExtensionRegistry::freeze() {
     m_frozen = true;
+}
+
+std::string GpuExtensionRegistry::errors_to_string() const {
+    std::string result;
+    for (const auto& error : m_errors) {
+        result += (result.empty() ? "" : "; ") + error;
+    }
+    return result;
 }
 
 std::shared_ptr<const ext::IGpuKernelProvider> GpuExtensionRegistry::find_provider(const ov::DiscreteTypeInfo& op_type) const {

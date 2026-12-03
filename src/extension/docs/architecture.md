@@ -24,7 +24,7 @@ flowchart LR
 1. `ov::Core` discovers libraries (`OV_RUNTIME_EXTENSIONS_DIR` or
    `<libopenvino dir>/openvino_extensions`; disabled by
    `OV_DISABLE_AUTO_RUNTIME_EXTENSIONS=1`). Paths writable by other users are
-   rejected; paths owned by another user (not root) produce a warning.
+   rejected; paths owned by another user (neither root nor the current user) are rejected as well.
    - `OV_RUNTIME_EXTENSIONS_DIR` (explicit): any failure throws from the
      `ov::Core` constructor.
    - Default directory: a library that cannot be used (e.g. a stale extension

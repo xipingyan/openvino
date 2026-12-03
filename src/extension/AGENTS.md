@@ -8,7 +8,7 @@ Scope: everything under `src/extension/`. Read [README.md](README.md) and
 | Rule | Content | Check |
 |---|---|---|
 | R1 | OpenVINO code and binaries never reference the extension. Outside `src/extension/` only `cmake/features.cmake` (option) and `src/CMakeLists.txt` (gated `add_subdirectory(extension)`) may mention it. | `python3 src/extension/tools/check_purity.py --ov-tree` |
-| R2 | `ENABLE_OV_RUNTIME_EXTENSION` only controls building this directory; the infrastructure outside it (handshake, discovery, GPU `external_op`) is always built. With ON, no OpenVINO binary has the extension in `NEEDED`; the extension exports exactly one symbol (`ov_create_runtime_extensions`). | `readelf -d`, `nm -D --defined-only` |
+| R2 | `ENABLE_OV_RUNTIME_EXTENSION` only controls building this directory; the infrastructure outside it (handshake, discovery, GPU `external_op`) is always built and has no effect on a model that does not use an extension. With ON, no OpenVINO binary has the extension in `NEEDED`; the extension exports exactly one symbol (`ov_create_runtime_extensions`). | `readelf -d`, `nm -D --defined-only` |
 | R3 | The extension includes only public `openvino/**` headers and the `openvino::core::dev` / `openvino::runtime::dev` dev API (incl. `openvino/runtime/extension/*`). Never plugin internal headers. | `check_purity.py --ext-includes` |
 | R4 | GPU providers work only on `NodeView` / `RuntimeView`. Only `capture_attrs(const ov::Node&)` sees `ov::Node` (compile time only) and reads it through `visit_attributes` (`collect_attributes`), never `dynamic_cast`. | review + cache round-trip test |
 | R5 | Shared op helpers (attributes, shape inference) are header-only and depend on `openvino/core/**` only. | `check_purity.py --ext-includes` |
