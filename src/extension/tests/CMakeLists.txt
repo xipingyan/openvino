@@ -48,6 +48,7 @@ add_executable(${TEST_TARGET}
     ${CMAKE_CURRENT_SOURCE_DIR}/test_public_op.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test_lifecycle.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test_multi_io.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/test_derived_op_gpu.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test_ext_scale_add_gpu.cpp)
 
 target_link_libraries(${TEST_TARGET} PRIVATE gtest_main openvino::runtime openvino::runtime::dev openvino::util)

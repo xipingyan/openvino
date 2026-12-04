@@ -8,7 +8,6 @@
 #include <locale>
 #include <sstream>
 
-#include "binder/attribute_collector.hpp"
 #include "embedded_kernels.hpp"
 
 namespace ov::op::extension::gpu {
@@ -35,11 +34,6 @@ std::string ExtScaleAddProvider::content_hash() const {
     // Provider logic (every source of the library) and kernel source: a change invalidates cached models that contain
     // the operation.
     return std::string(kernels::sources_hash) + ":" + kernels::ext_scale_add_cl_hash;
-}
-
-ov::AnyMap ExtScaleAddProvider::capture_attrs(const ov::Node& node) const {
-    // Float attributes are visited as double (alpha, beta).
-    return collect_attributes(node);
 }
 
 bool ExtScaleAddProvider::validate(const NodeView& view) const {

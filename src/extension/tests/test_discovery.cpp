@@ -2,9 +2,13 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-// Automatic discovery of runtime extensions.
+// Runtime extensions are never loaded implicitly: a library is loaded only by ov::Core::add_extension(), and only
+// into the ov::Core object that was given its path.
 
 #include <gtest/gtest.h>
+
+#include <string>
+#include <vector>
 
 #include "openvino/core/except.hpp"
 #include "openvino/runtime/core.hpp"
@@ -24,93 +28,84 @@ void copy_into(const fs::path& lib, const fs::path& dir) {
     fs::copy_file(lib, dir / lib.filename(), fs::copy_options::overwrite_existing);
 }
 
+// A fresh ov::Core must fail to read the model with the unsupported operation error and must not print anything.
+void expect_op_not_loaded(const SerializedModel& ir) {
+    testing::internal::CaptureStderr();
+    std::string message;
+    try {
+        ov::Core core;
+        core.read_model(ir.xml, ir.weights());
+    } catch (const ov::Exception& e) {
+        message = e.what();
+    }
+    const auto err = testing::internal::GetCapturedStderr();
+    EXPECT_NE(message.find("ExtScaleAdd"), std::string::npos)
+        << "read_model must fail with the unsupported op error: " << message;
+    EXPECT_TRUE(err.empty()) << err;
+}
+
 }  // namespace
 
-TEST(RuntimeExtensionDiscovery, EnvDirectoryIsScanned) {
+TEST(RuntimeExtensionLoading, EnvironmentDirectoryIsIgnored) {
     TempDir dir;
     copy_into(extension_library(), dir.path());
-    EnvGuard disable("OV_DISABLE_AUTO_RUNTIME_EXTENSIONS", std::nullopt);
-    EnvGuard env("OV_RUNTIME_EXTENSIONS_DIR", dir.path().string());
-
-    const auto ir = serialize(make_scale_add_model());
-    ov::Core core;
-    std::shared_ptr<ov::Model> model;
-    ASSERT_NO_THROW(model = core.read_model(ir.xml, ir.weights()));
-    EXPECT_EQ(model->get_ordered_ops().size(), 3u);
-}
-
-TEST(RuntimeExtensionDiscovery, DisabledDiscoveryLoadsNothing) {
-    TempDir dir;
-    copy_into(extension_library(), dir.path());
-    EnvGuard env("OV_RUNTIME_EXTENSIONS_DIR", dir.path().string());
-    auto disable = disable_discovery();
-
-    const auto ir = serialize(make_scale_add_model());
-    ov::Core core;
-    EXPECT_THROW(core.read_model(ir.xml, ir.weights()), ov::Exception);
-}
-
-TEST(RuntimeExtensionDiscovery, MissingDirectoryIsIgnored) {
-    EnvGuard disable("OV_DISABLE_AUTO_RUNTIME_EXTENSIONS", std::nullopt);
-    EnvGuard env("OV_RUNTIME_EXTENSIONS_DIR", (fs::temp_directory_path() / "ov_ext_test_does_not_exist").string());
-    EXPECT_NO_THROW(ov::Core{});
-}
-
-TEST(RuntimeExtensionDiscovery, BrokenLibraryFailsFast) {
-    TempDir dir;
     copy_into(mock_library("ov_next_minor"), dir.path());
-    EnvGuard disable("OV_DISABLE_AUTO_RUNTIME_EXTENSIONS", std::nullopt);
     EnvGuard env("OV_RUNTIME_EXTENSIONS_DIR", dir.path().string());
-    try {
-        ov::Core core;
-        FAIL() << "Core construction must fail";
-    } catch (const ov::Exception& e) {
-        const std::string msg = e.what();
-        EXPECT_NE(msg.find("ov_runtime_ext_mock_ov_next_minor"), std::string::npos) << msg;
-        EXPECT_NE(msg.find("OV_DISABLE_AUTO_RUNTIME_EXTENSIONS"), std::string::npos) << msg;
-    }
+
+    const auto ir = serialize(make_scale_add_model());
+    expect_op_not_loaded(ir);
 }
 
-TEST(RuntimeExtensionDiscovery, LegacyLibraryIsNotAutoLoaded) {
-    TempDir dir;
-    copy_into(mock_library("legacy"), dir.path());
-    EnvGuard disable("OV_DISABLE_AUTO_RUNTIME_EXTENSIONS", std::nullopt);
-    EnvGuard env("OV_RUNTIME_EXTENSIONS_DIR", dir.path().string());
-    EXPECT_THROW(ov::Core{}, ov::Exception);
+// The extension is registered in the ov::Core object that called add_extension() only.
+TEST(RuntimeExtensionLoading, CoresAreIndependent) {
+    const auto ir = serialize(make_scale_add_model());
+    ov::Core with_extension;
+    ov::Core without_extension;
+    with_extension.add_extension(extension_library());
+
+    EXPECT_NO_THROW(with_extension.read_model(ir.xml, ir.weights()));
+    EXPECT_THROW(without_extension.read_model(ir.xml, ir.weights()), ov::Exception);
+    // The first core keeps working after the second one was used.
+    EXPECT_NO_THROW(with_extension.read_model(ir.xml, ir.weights()));
 }
 
-// A stale or broken library in the default directory must not prevent ov::Core from being created.
-TEST(RuntimeExtensionDiscovery, BrokenLibraryInDefaultDirectoryIsSkipped) {
+// The directory next to libopenvino is not scanned: neither a usable nor a broken library placed there is loaded, and
+// nothing is reported.
+TEST(RuntimeExtensionLoading, DefaultDirectoryIsNotScanned) {
     const auto default_dir = ov::util::get_ov_lib_path() / "openvino_extensions";
-    if (!fs::is_directory(default_dir)) {
-        GTEST_SKIP() << "Default runtime extension directory does not exist: " << default_dir;
-    }
-    const auto broken = default_dir / ("zz_test_broken_" + mock_library("ov_next_minor").filename().string());
-    fs::copy_file(mock_library("ov_next_minor"), broken, fs::copy_options::overwrite_existing);
-    struct Remove {
-        fs::path p;
-        ~Remove() {
-            std::error_code ec;
-            fs::remove(p, ec);
-        }
-    } remove{broken};
-    EnvGuard disable("OV_DISABLE_AUTO_RUNTIME_EXTENSIONS", std::nullopt);
-    EnvGuard env("OV_RUNTIME_EXTENSIONS_DIR", std::nullopt);
-    EXPECT_NO_THROW(ov::Core{});
-}
+    const auto ir = serialize(make_scale_add_model());
 
-#ifndef _WIN32
-TEST(RuntimeExtensionDiscovery, WorldWritableDirectoryIsRejected) {
-    TempDir dir;
-    copy_into(extension_library(), dir.path());
-    fs::permissions(dir.path(), fs::perms::others_write, fs::perm_options::add);
-    EnvGuard disable("OV_DISABLE_AUTO_RUNTIME_EXTENSIONS", std::nullopt);
-    EnvGuard env("OV_RUNTIME_EXTENSIONS_DIR", dir.path().string());
-    try {
-        ov::Core core;
-        FAIL() << "Core construction must fail";
-    } catch (const ov::Exception& e) {
-        EXPECT_NE(std::string(e.what()).find("writable by other users"), std::string::npos) << e.what();
+    std::vector<fs::path> placed;
+    struct Cleanup {
+        std::vector<fs::path>& files;
+        fs::path dir;
+        bool created_dir = false;
+        ~Cleanup() {
+            std::error_code ec;
+            for (const auto& f : files) {
+                fs::remove(f, ec);
+            }
+            if (created_dir) {
+                fs::remove(dir, ec);
+            }
+        }
+    } cleanup{placed, default_dir};
+
+    std::error_code ec;
+    if (!fs::is_directory(default_dir)) {
+        cleanup.created_dir = fs::create_directories(default_dir, ec);
+        if (ec) {
+            GTEST_SKIP() << "Cannot create " << default_dir << ": " << ec.message();
+        }
     }
+    for (const auto& lib : {extension_library(), mock_library("ov_next_minor")}) {
+        const auto target = default_dir / ("zz_test_" + lib.filename().string());
+        fs::copy_file(lib, target, fs::copy_options::overwrite_existing, ec);
+        if (ec) {
+            GTEST_SKIP() << "Cannot write to " << default_dir << ": " << ec.message();
+        }
+        placed.push_back(target);
+    }
+
+    expect_op_not_loaded(ir);
 }
-#endif

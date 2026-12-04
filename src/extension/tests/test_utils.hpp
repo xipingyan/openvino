@@ -63,11 +63,6 @@ private:
     std::optional<std::string> m_old;
 };
 
-/// Disables automatic runtime extension discovery for the lifetime of the guard.
-inline EnvGuard disable_discovery() {
-    return EnvGuard("OV_DISABLE_AUTO_RUNTIME_EXTENSIONS", std::string("1"));
-}
-
 /// Temporary directory removed on destruction.
 class TempDir {
 public:
@@ -110,9 +105,8 @@ inline SerializedModel serialize(const std::shared_ptr<ov::Model>& model) {
     return {xml.str(), bin.str()};
 }
 
-/// Core with the extension under test loaded explicitly (automatic discovery disabled).
+/// Core with the extension under test loaded through ov::Core::add_extension().
 inline ov::Core core_with_extension() {
-    auto disable = disable_discovery();
     ov::Core core;
     core.add_extension(extension_library());
     return core;

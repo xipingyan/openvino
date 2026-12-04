@@ -10,8 +10,11 @@ be silently dropped. System includes (`#include <...>`) are kept.
 For each kernel file `name.ext` the header defines
     inline constexpr char <name>_<ext>[] = {...};          // source, NUL terminated
     inline constexpr char <name>_<ext>_hash[] = "<sha256>"; // hash of the source
-If --hash-file is given, the header also defines
-    inline constexpr char sources_hash[] = "<sha256>";      // hash of all --hash-file contents (e.g. pass sources)
+If --hash-file or --hash-dir is given, the header also defines
+    inline constexpr char sources_hash[] = "<sha256>";      // hash of all --hash-file / --hash-dir contents
+A --hash-dir is hashed recursively: every regular file contributes its path relative to the parent of the directory
+(with '/' separators) and its content, in the sorted order of that path. The result does not depend on the build
+directory, the file system order or the order in which files were created.
 """
 
 import argparse
@@ -33,6 +36,19 @@ def read_source(path):
     return source
 
 
+def hash_dir_entries(directory):
+    """Returns (key, path) for every regular file under `directory`, sorted by key (path relative to its parent)."""
+    directory = os.path.abspath(directory)
+    parent = os.path.dirname(directory)
+    entries = []
+    for root, _, files in os.walk(directory):
+        for name in files:
+            path = os.path.join(root, name)
+            entries.append((os.path.relpath(path, parent).replace(os.sep, "/"), path))
+    entries.sort()
+    return entries
+
+
 def symbol_name(path):
     base = os.path.basename(path)
     return re.sub(r"[^0-9A-Za-z_]", "_", base)
@@ -46,6 +62,8 @@ def main():
                         help="file:symbol pairs that must be present in the source")
     parser.add_argument("--hash-file", action="append", default=[],
                         help="files whose content is combined into sources_hash (e.g. plugin pass sources)")
+    parser.add_argument("--hash-dir", action="append", default=[],
+                        help="directory whose files (recursively) are combined into sources_hash")
     parser.add_argument("inputs", nargs="+")
     args = parser.parse_args()
 
@@ -73,11 +91,14 @@ def main():
         body = ",".join(str(b) for b in data)
         lines.append(f"inline constexpr char {name}[] = {{{body},0}};")
         lines.append(f'inline constexpr char {name}_hash[] = "{digest}";')
-    if args.hash_file:
+    if args.hash_file or args.hash_dir:
+        entries = [(os.path.basename(path), path) for path in args.hash_file]
+        for directory in args.hash_dir:
+            entries += hash_dir_entries(directory)
         sources_digest = hashlib.sha256()
-        for path in args.hash_file:
+        for key, path in entries:
             with open(path, "rb") as f:
-                sources_digest.update(os.path.basename(path).encode("utf-8") + b"\0" + f.read() + b"\0")
+                sources_digest.update(key.encode("utf-8") + b"\0" + f.read() + b"\0")
         lines.append(f'inline constexpr char sources_hash[] = "{sources_digest.hexdigest()}";')
     lines.append(f"}}  // namespace {args.namespace}")
     lines.append("")

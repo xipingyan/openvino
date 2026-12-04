@@ -38,7 +38,6 @@ bool has_gpu(ov::Core& core) {
 class ExtScaleAddGpu : public ::testing::Test {
 protected:
     void SetUp() override {
-        m_disable = std::make_unique<EnvGuard>("OV_DISABLE_AUTO_RUNTIME_EXTENSIONS", std::string("1"));
         m_core = std::make_unique<ov::Core>();
         if (!has_gpu(*m_core)) {
             GTEST_SKIP() << "No GPU device available";
@@ -55,7 +54,6 @@ protected:
         return make_scale_add_model(*m_core, et, shape, a, b);
     }
 
-    std::unique_ptr<EnvGuard> m_disable;
     std::unique_ptr<ov::Core> m_core;
 };
 
@@ -347,7 +345,7 @@ TEST_F(ExtScaleAddGpu, EnableRuntimeExtensionWithoutExtensionIsNoOp) {
     auto add = std::make_shared<ov::op::v1::Add>(mul, ov::op::v0::Constant::create(ov::element::f32, {}, {-0.5f}));
     auto model = std::make_shared<ov::Model>(ov::OutputVector{add}, ov::ParameterVector{x});
 
-    ov::Core plain;  // no extension: automatic discovery is disabled by the fixture
+    ov::Core plain;  // no extension loaded
     auto compiled = plain.compile_model(model, "GPU", with_extension_passes());
     EXPECT_EQ(count_layer_type(compiled, "ExtScaleAdd"), 0u);
     auto req = compiled.create_infer_request();

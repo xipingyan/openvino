@@ -34,48 +34,33 @@ else()
 endif()
 
 #
-# Sources
+# Sources: derived from the directory layout, so a new file needs no edit here. CONFIGURE_DEPENDS re-runs the glob at
+# build time and regenerates the build system when a file is added or removed.
 #
-set(OV_EXT_SOURCES
-    ${OV_EXT_ROOT}/src/extension_entry.cpp
-    ${OV_EXT_ROOT}/src/ops/ve1/ext_scale_add.cpp
-    ${OV_EXT_ROOT}/src/gpu/binder/gpu_runtime_kernel_extension.cpp
-    ${OV_EXT_ROOT}/src/gpu/ve1/providers/ext_scale_add_provider.cpp
-    ${OV_EXT_ROOT}/src/gpu/ve1/passes/fuse_scale_add.cpp
-    ${OV_EXT_ROOT}/src/gpu/ve1/passes/fuse_scale_add_relu.cpp)
-set(OV_EXT_HEADERS
-    ${OV_EXT_ROOT}/include/openvino/op/extension/ve1/ext_scale_add.hpp
-    ${OV_EXT_ROOT}/src/ops/legacy_alias.hpp
-    ${OV_EXT_ROOT}/src/gpu/binder/gpu_runtime_kernel_extension.hpp
-    ${OV_EXT_ROOT}/src/gpu/ve1/registrations.hpp
-    ${OV_EXT_ROOT}/src/gpu/binder/attribute_collector.hpp
-    ${OV_EXT_ROOT}/src/gpu/ve1/providers/ext_scale_add_provider.hpp
-    ${OV_EXT_ROOT}/src/gpu/ve1/passes/fuse_scale_add.hpp
-    ${OV_EXT_ROOT}/src/gpu/ve1/passes/fuse_scale_add_relu.hpp)
+file(GLOB_RECURSE OV_EXT_SOURCES CONFIGURE_DEPENDS ${OV_EXT_ROOT}/src/*.cpp)
+file(GLOB_RECURSE OV_EXT_KERNELS CONFIGURE_DEPENDS ${OV_EXT_ROOT}/src/gpu/*/kernels/ocl/*.cl)
+# Every file of the library (sources, headers, kernels) contributes to kernels::sources_hash.
+file(GLOB_RECURSE OV_EXT_HASH_INPUTS CONFIGURE_DEPENDS ${OV_EXT_ROOT}/src/* ${OV_EXT_ROOT}/include/*)
 
 #
 # Kernel sources -> self-contained C++ strings (+ content hash)
 #
-set(OV_EXT_KERNELS
-    ${OV_EXT_ROOT}/src/gpu/ve1/kernels/ocl/ext_scale_add.cl)
 set(OV_EXT_GENERATED_DIR ${CMAKE_CURRENT_BINARY_DIR}/generated)
 set(OV_EXT_EMBEDDED_HEADER ${OV_EXT_GENERATED_DIR}/embedded_kernels.hpp)
 
-# Every source and header of the library contributes to kernels::sources_hash (part of the provider content_hash),
-# so GPU compiled models cached with another version of the passes / providers are recompiled.
-set(embed_hash_args)
-foreach(file IN LISTS OV_EXT_SOURCES OV_EXT_HEADERS)
-    list(APPEND embed_hash_args --hash-file ${file})
-endforeach()
+# kernels::sources_hash is part of the provider content_hash: GPU compiled models cached with another version of the
+# passes / providers are recompiled. embed_kernels.py hashes every file under src/ and include/ (relative path and
+# content, in sorted order), so a file that is included by a source but not otherwise listed is covered as well.
 
 add_custom_command(
     OUTPUT ${OV_EXT_EMBEDDED_HEADER}
     COMMAND ${Python3_EXECUTABLE} ${OV_EXT_ROOT}/cmake/embed_kernels.py
             --out ${OV_EXT_EMBEDDED_HEADER}
             --namespace ov::op::extension::gpu::kernels
-            ${embed_hash_args}
+            --hash-dir ${OV_EXT_ROOT}/src
+            --hash-dir ${OV_EXT_ROOT}/include
             ${OV_EXT_KERNELS}
-    DEPENDS ${OV_EXT_ROOT}/cmake/embed_kernels.py ${OV_EXT_KERNELS} ${OV_EXT_SOURCES} ${OV_EXT_HEADERS}
+    DEPENDS ${OV_EXT_ROOT}/cmake/embed_kernels.py ${OV_EXT_HASH_INPUTS}
     COMMENT "Embedding runtime extension kernels"
     VERBATIM)
 add_custom_target(${TARGET_NAME}_kernels DEPENDS ${OV_EXT_EMBEDDED_HEADER})
@@ -109,7 +94,8 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     set_property(TARGET ${TARGET_NAME} APPEND PROPERTY LINK_DEPENDS ${OV_EXT_ROOT}/cmake/version_script.map)
 endif()
 
-# The library is placed in <dir of libopenvino>/openvino_extensions so that ov::Core discovers it automatically.
+# In-tree the library is built into <dir of libopenvino>/openvino_extensions. It is never loaded implicitly:
+# load it with ov::Core::add_extension() (e.g. benchmark_app -extensions <path>).
 if(OV_EXT_STANDALONE)
     set(OV_EXT_OUTPUT_DIR ${CMAKE_BINARY_DIR}/openvino_extensions)
 else()
@@ -136,6 +122,23 @@ endif()
 install(TARGETS ${TARGET_NAME}
         LIBRARY DESTINATION ${OV_EXT_INSTALL_DIR} COMPONENT runtime_extension EXCLUDE_FROM_ALL
         RUNTIME DESTINATION ${OV_EXT_INSTALL_DIR} COMPONENT runtime_extension EXCLUDE_FROM_ALL)
+
+#
+# Checks (ctest -L OV_EXT): op completeness, dependency red lines and the sources_hash coverage test.
+#
+if(OV_EXT_STANDALONE)
+    enable_testing()
+endif()
+add_test(NAME ov_ext_op_completeness
+         COMMAND ${Python3_EXECUTABLE} ${OV_EXT_ROOT}/tools/check_op_completeness.py)
+add_test(NAME ov_ext_purity_ext_includes
+         COMMAND ${Python3_EXECUTABLE} ${OV_EXT_ROOT}/tools/check_purity.py --ext-includes --no-version-ifs)
+add_test(NAME ov_ext_purity_ov_tree
+         COMMAND ${Python3_EXECUTABLE} ${OV_EXT_ROOT}/tools/check_purity.py --ov-tree)
+add_test(NAME ov_ext_embed_kernels_hash
+         COMMAND ${Python3_EXECUTABLE} ${OV_EXT_ROOT}/tools/test_embed_kernels.py)
+set_tests_properties(ov_ext_op_completeness ov_ext_purity_ext_includes ov_ext_purity_ov_tree ov_ext_embed_kernels_hash
+                     PROPERTIES LABELS OV_EXT)
 
 if(ENABLE_TESTS OR OV_EXT_STANDALONE)
     add_subdirectory(tests)

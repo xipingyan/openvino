@@ -36,7 +36,6 @@ TEST(RuntimeExtensionPublicOp, SerializedIrUsesVeVersion) {
 
 TEST(RuntimeExtensionPublicOp, ReadModelFailsWithoutExtension) {
     const auto ir = serialize(make_model());
-    auto disable = disable_discovery();
     ov::Core core;
     try {
         core.read_model(ir.xml, ir.weights());
@@ -55,17 +54,6 @@ TEST(RuntimeExtensionPublicOp, ReadModelWorksWithExplicitExtension) {
     EXPECT_FLOAT_EQ(get_double_attribute(op, "alpha"), 2.5f);
     EXPECT_FLOAT_EQ(get_double_attribute(op, "beta"), -1.0f);
     EXPECT_EQ(op->get_output_partial_shape(0), (ov::PartialShape{-1, 4, -1, -1}));
-}
-
-TEST(RuntimeExtensionPublicOp, ReadModelWorksWithAutoDiscovery) {
-    const auto ir = serialize(make_model());
-    TempDir dir;
-    std::filesystem::copy_file(extension_library(), dir.path() / extension_library().filename());
-    EnvGuard disable("OV_DISABLE_AUTO_RUNTIME_EXTENSIONS", std::nullopt);
-    EnvGuard env("OV_RUNTIME_EXTENSIONS_DIR", dir.path().string());
-    ov::Core core;
-    auto model = core.read_model(ir.xml, ir.weights());
-    EXPECT_NE(find_scale_add(model), nullptr);
 }
 
 TEST(RuntimeExtensionPublicOp, RoundTripKeepsAttributes) {
@@ -89,7 +77,6 @@ TEST(RuntimeExtensionPublicOp, CpuReportsUnsupported) {
 }
 
 TEST(RuntimeExtensionPublicOp, CreateOpFailsWithoutExtension) {
-    auto disable = disable_discovery();
     ov::Core core;
     auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, 4});
     try {
@@ -112,16 +99,6 @@ TEST(RuntimeExtensionPublicOp, CreateOpWithExplicitExtension) {
     EXPECT_FLOAT_EQ(get_double_attribute(op, "beta"), 3.0f);
     EXPECT_EQ(outputs[0].get_element_type(), ov::element::f16);
     EXPECT_EQ(outputs[0].get_partial_shape(), (ov::PartialShape{2, -1}));
-}
-
-TEST(RuntimeExtensionPublicOp, CreateOpWithAutoDiscovery) {
-    TempDir dir;
-    std::filesystem::copy_file(extension_library(), dir.path() / extension_library().filename());
-    EnvGuard disable("OV_DISABLE_AUTO_RUNTIME_EXTENSIONS", std::nullopt);
-    EnvGuard env("OV_RUNTIME_EXTENSIONS_DIR", dir.path().string());
-    ov::Core core;
-    auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, 4});
-    EXPECT_NO_THROW(ov::create_op(core, "ExtScaleAdd", "ve1", {x}));
 }
 
 TEST(RuntimeExtensionPublicOp, CreateOpMatchesReadModel) {

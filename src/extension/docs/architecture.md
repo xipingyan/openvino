@@ -21,16 +21,11 @@ flowchart LR
 
 ## Loading
 
-1. `ov::Core` discovers libraries (`OV_RUNTIME_EXTENSIONS_DIR` or
-   `<libopenvino dir>/openvino_extensions`; disabled by
-   `OV_DISABLE_AUTO_RUNTIME_EXTENSIONS=1`). Paths writable by other users are
-   rejected; paths owned by another user (neither root nor the current user) are rejected as well.
-   - `OV_RUNTIME_EXTENSIONS_DIR` (explicit): any failure throws from the
-     `ov::Core` constructor.
-   - Default directory: a library that cannot be used (e.g. a stale extension
-     built for another OpenVINO release) is skipped with a warning on stderr,
-     so that it does not prevent every `ov::Core` from being created.
-   - `core.add_extension(path)` always reports failures.
+1. Extensions are loaded only through `core.add_extension(path)` (e.g.
+   `benchmark_app -extensions <path>`). Nothing is loaded implicitly: no default
+   directory is scanned and no environment variable selects a library. The
+   library is registered in that `ov::Core` object only. A failure is reported
+   as an `ov::Exception` from `add_extension`.
 2. `ov_create_runtime_extensions` returns a manifest
    (`openvino/core/extension_abi.h`). The loader validates struct size, C ABI
    version, toolchain flags, OpenVINO version window and payload, then pins the
@@ -62,7 +57,11 @@ flowchart LR
   inputs). Built-in factories are looked up first, so a provider registered for
   an OpenVINO op type is never called (known limitation): to run an existing
   op with an extension kernel, rewrite it into a `ve<N>` extension op with a
-  plugin pass (see `FuseScaleAdd`). The provider's `validate()` is checked when the program is built, so
+  plugin pass (see `FuseScaleAdd`). Extension ops derive directly from
+  `ov::op::Op`: when an op found only through the parent chain of a built-in
+  factory also has a provider for its exact type, `ProgramBuilder` throws
+  ("derives from built-in operation") instead of silently using the built-in
+  implementation, and `check_op_completeness.py` rejects such a base class. The provider's `validate()` is checked when the program is built, so
   `query_model` reports unsupported nodes. New shape inference is forced for
   such models.
 - `ocl_v2::ExternalImpl` builds one stage per `StageSpec` (OpenCL C or CM,

@@ -96,8 +96,8 @@ std::vector<float> random_data(size_t size, unsigned seed) {
 
 class PairExtensionGpu : public ::testing::Test {
 protected:
-    // The guards must outlive the Core: the environment is read when the GPU plugin is created.
-    PairExtensionGpu() : m_discovery(disable_discovery()), m_ocl_convolutions("OV_GPU_USE_ONEDNN", std::string("0")) {}
+    // The guard must outlive the Core: the environment is read when the GPU plugin is created.
+    PairExtensionGpu() : m_ocl_convolutions("OV_GPU_USE_ONEDNN", std::string("0")) {}
 
     void SetUp() override {
         m_core = std::make_unique<ov::Core>();
@@ -145,7 +145,6 @@ protected:
         }
     }
 
-    EnvGuard m_discovery;
     EnvGuard m_ocl_convolutions;
     std::unique_ptr<ov::Core> m_core;
 };
@@ -309,8 +308,8 @@ TEST_F(PairExtensionGpu, IfBodyModelCacheRoundTrip) {
     }
 }
 
-// The provider captures attributes of the types std::vector<std::string>, std::vector<double> and
-// std::vector<uint8_t>: they have to survive the export / import of the compiled model (the provider verifies them
+// The operation exposes attributes of the types std::vector<std::string> and std::vector<float> (read as the canonical
+// std::vector<double>): they have to survive the export / import of the compiled model (the provider verifies them
 // on every execution).
 TEST_F(PairExtensionGpu, ModelCacheRoundTrip) {
     TempDir cache;
@@ -427,7 +426,7 @@ public:
 
 class CreateOpAttributes : public ::testing::Test {
 protected:
-    CreateOpAttributes() : m_discovery(disable_discovery()) {
+    CreateOpAttributes() {
         m_core.add_extension(mock_library("pair"));
     }
 
@@ -441,7 +440,6 @@ protected:
         return reader;
     }
 
-    EnvGuard m_discovery;
     ov::Core m_core;
 };
 

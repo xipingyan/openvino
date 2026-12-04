@@ -179,7 +179,6 @@ TEST(RuntimeExtensionHandshake, LegacyEntryFallback) {
 }
 
 TEST(RuntimeExtensionHandshake, CoreAddExtensionReportsHandshakeError) {
-    auto guard = ov_ext_test::disable_discovery();
     ov::Core core;
     try {
         core.add_extension(mock_library("ov_next_minor"));
@@ -192,7 +191,6 @@ TEST(RuntimeExtensionHandshake, CoreAddExtensionReportsHandshakeError) {
 }
 
 TEST(RuntimeExtensionHandshake, RealExtensionDuplicateLoadIsIdempotent) {
-    auto guard = ov_ext_test::disable_discovery();
     ov::Core core;
     EXPECT_NO_THROW(core.add_extension(ov_ext_test::extension_library()));
     EXPECT_NO_THROW(core.add_extension(ov_ext_test::extension_library()));

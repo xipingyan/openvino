@@ -6,7 +6,6 @@
 
 #include <gtest/gtest.h>
 
-#include "binder/attribute_collector.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/extension/ve1/ext_scale_add.hpp"
@@ -15,6 +14,7 @@
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/relu.hpp"
 #include "openvino/pass/manager.hpp"
+#include "openvino/runtime/extension/op_attributes.hpp"
 #include "ve1/passes/fuse_scale_add.hpp"
 #include "ve1/passes/fuse_scale_add_relu.hpp"
 #include "ve1/providers/ext_scale_add_provider.hpp"
@@ -54,77 +54,16 @@ size_t count_ext_ops(const std::shared_ptr<ov::Model>& model) {
 
 }  // namespace
 
-TEST(ExtScaleAddProviderLogic, CaptureAttrs) {
-    ExtScaleAddProvider provider;
+TEST(ExtScaleAddProviderLogic, ReadAttributes) {
     auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{2});
     ExtScaleAdd op(x, 1.5f, 0.25f);
-    auto attrs = provider.capture_attrs(op);
+    auto attrs = ov::read_attributes(op);
     EXPECT_DOUBLE_EQ(attrs.at("alpha").as<double>(), 1.5);
     EXPECT_DOUBLE_EQ(attrs.at("beta").as<double>(), 0.25);
     EXPECT_FALSE(attrs.at("relu").as<bool>());
 
     ExtScaleAdd relu_op(x, 1.5f, 0.25f, true);
-    EXPECT_TRUE(provider.capture_attrs(relu_op).at("relu").as<bool>());
-}
-
-namespace {
-
-// Operation with attributes of every kind that AttributeVisitor offers
-class AttributeKindsOp : public ov::op::Op {
-public:
-    OPENVINO_OP("AttributeKindsOp", "test");
-    AttributeKindsOp() = default;
-    bool visit_attributes(ov::AttributeVisitor& visitor) override {
-        visitor.on_attribute("flag", m_flag);
-        visitor.on_attribute("u32", m_u32);
-        visitor.on_attribute("f32", m_f32);
-        visitor.on_attribute("text", m_text);
-        visitor.on_attribute("type", m_type);
-        visitor.on_attribute("shape", m_shape);
-        visitor.on_attribute("strides", m_strides);
-        visitor.on_attribute("i32s", m_i32s);
-        visitor.on_attribute("u64s", m_u64s);
-        visitor.on_attribute("f32s", m_f32s);
-        visitor.on_attribute("f64s", m_f64s);
-        visitor.on_attribute("texts", m_texts);
-        return true;
-    }
-    std::shared_ptr<ov::Node> clone_with_new_inputs(const ov::OutputVector&) const override {
-        return std::make_shared<AttributeKindsOp>();
-    }
-
-    bool m_flag = true;
-    uint32_t m_u32 = 4000000000u;
-    float m_f32 = 0.5f;
-    std::string m_text = "abc";
-    ov::element::Type m_type = ov::element::f16;
-    ov::Shape m_shape{2, 3};
-    ov::Strides m_strides{1, 2};
-    std::vector<int32_t> m_i32s{-1, 7};
-    std::vector<uint64_t> m_u64s{5, 6};
-    std::vector<float> m_f32s{0.25f, 0.5f};
-    std::vector<double> m_f64s{1.5, 2.5};
-    std::vector<std::string> m_texts{"x", "yz"};
-};
-
-}  // namespace
-
-// Every attribute that an operation can expose through AttributeVisitor is collected with one of a few types.
-TEST(AttributeCollector, CollectsEveryAttributeKind) {
-    AttributeKindsOp op;
-    const auto attrs = ov::op::extension::gpu::collect_attributes(op);
-    EXPECT_EQ(attrs.at("flag").as<bool>(), true);
-    EXPECT_EQ(attrs.at("u32").as<int64_t>(), 4000000000);
-    EXPECT_DOUBLE_EQ(attrs.at("f32").as<double>(), 0.5);
-    EXPECT_EQ(attrs.at("text").as<std::string>(), "abc");
-    EXPECT_EQ(attrs.at("type").as<std::string>(), "f16");
-    EXPECT_EQ(attrs.at("shape").as<std::vector<int64_t>>(), (std::vector<int64_t>{2, 3}));
-    EXPECT_EQ(attrs.at("strides").as<std::vector<int64_t>>(), (std::vector<int64_t>{1, 2}));
-    EXPECT_EQ(attrs.at("i32s").as<std::vector<int64_t>>(), (std::vector<int64_t>{-1, 7}));
-    EXPECT_EQ(attrs.at("u64s").as<std::vector<int64_t>>(), (std::vector<int64_t>{5, 6}));
-    EXPECT_EQ(attrs.at("f32s").as<std::vector<double>>(), (std::vector<double>{0.25, 0.5}));
-    EXPECT_EQ(attrs.at("f64s").as<std::vector<double>>(), (std::vector<double>{1.5, 2.5}));
-    EXPECT_EQ(attrs.at("texts").as<std::vector<std::string>>(), (std::vector<std::string>{"x", "yz"}));
+    EXPECT_TRUE(ov::read_attributes(relu_op).at("relu").as<bool>());
 }
 
 TEST(ExtScaleAddProviderLogic, Validate) {

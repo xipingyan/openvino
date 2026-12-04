@@ -1,7 +1,13 @@
 # Release maintenance
 
 One extension binary and one source snapshot correspond to exactly one
-OpenVINO release.
+OpenVINO release. The contract between the extension and OpenVINO is a
+per-release source-level contract, not a cross-release binary freeze: the
+extension is rebuilt for every release, so the types of `gpu_extension_api.hpp`
+may change between releases. The only persistent surfaces are `extension_abi.h`
+(the C ABI handshake) and the `ve<N>` operation versions (IR). The `external_op`
+attribute encoding is not persistent: it exists only inside GPU compiled models,
+which are bound to the runtime build.
 
 | Dimension | Rule | Enforced by |
 |---|---|---|
@@ -9,8 +15,8 @@ OpenVINO release.
 | OV patch | Same on Linux (SONAME `libopenvino.so.<major><minor><patch>`) | loader |
 | Compatibility window (`OV_RUNTIME_EXTENSION_COMPAT_PREV_*`) | Disabled (0). Enabling requires a platform without SONAME pinning and CI proof of C++ ABI compatibility | macro defaults + tests |
 | C ABI | Incompatible manifest change → MAJOR; tail-only append → MINOR | handshake |
-| GPU binder | Any incompatible change of `gpu_extension_api.hpp` types → new interface id (`IGpuExtensionBinder_v2`) | `query_interface` |
-| Toolchain | Flags must match bit by bit | handshake |
+| GPU binder | Versioned by interface id: an incompatible change of `gpu_extension_api.hpp` types → new interface id (`IGpuExtensionBinder_v2`); several binders can coexist within one release | `query_interface` |
+| Toolchain | C++ ABI flags fingerprint must match | handshake |
 | Op semantics | `ve<N>`, independent from all of the above | `ops.yaml` |
 
 ## Branches

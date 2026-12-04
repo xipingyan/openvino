@@ -26,10 +26,10 @@ modify an existing file.
 | 1 | Register in `ops.yaml` | EDIT `src/extension/ops.yaml` | yes |
 | 2 | Write the spec | NEW `src/extension/docs/ops/<op>.md` | yes |
 | 3 | Op class (header + source) | NEW `src/extension/include/openvino/op/extension/ve<N>/<op>.hpp`, NEW `src/extension/src/ops/ve<N>/<op>.cpp` | yes |
-| 4 | Add files to the build | EDIT `src/extension/CMakeLists.txt` | yes |
+| 4 | Build lists | none: sources, kernels and the hash input are globbed (`CONFIGURE_DEPENDS`) | no |
 | 5 | Register `OpExtension<Op>` | EDIT `src/extension/src/extension_entry.cpp` | yes |
 | 6 | GPU provider | NEW `src/extension/src/gpu/ve1/providers/<op>_provider.{hpp,cpp}` | if GPU |
-| 7 | OCL kernel + `OV_EXT_KERNELS` | NEW `src/extension/src/gpu/ve1/kernels/ocl/<op>.cl`, EDIT `src/extension/CMakeLists.txt` | if GPU |
+| 7 | OCL kernel | NEW `src/extension/src/gpu/ve1/kernels/ocl/<op>.cl` | if GPU |
 | 8 | Bind provider in `bind_ve<N>_kernels` | EDIT `src/extension/src/gpu/ve<N>/registrations.hpp` | if GPU |
 | 9 | Plugin-side pass | NEW `src/extension/src/gpu/ve1/passes/<pass>.{hpp,cpp}`, EDIT `src/extension/src/gpu/ve<N>/registrations.hpp` | optional |
 | 10 | Tests (public op, provider logic, GPU) + test CMake | EDIT `src/extension/tests/{test_utils.hpp,test_public_op.cpp,test_provider_logic.cpp,CMakeLists.txt}`, NEW `src/extension/tests/test_<op>_gpu.cpp` | yes |
@@ -44,7 +44,7 @@ CMake lists a file that does not exist yet, so create the files first.
 ## Step 0 - Define the contract
 
 Decide before coding: input order and dtypes, output shapes/dtypes, attribute
-names and types (everything `collect_attributes` can read, see step 6: `bool`, `int64_t`, `double`, `std::string`,
+names and types (the canonical set of `openvino/runtime/extension/op_attributes.hpp`, what `ov::read_attributes` returns: `bool`, `int64_t`, `double`, `std::string`,
 `std::vector<int64_t>`/`<double>`/`<std::string>`; integers, `float`, enums,
 `ov::element::Type` and `ov::Shape` map onto these), supported devices, and the
 IR version `ve<N>`. This is the interface seen by IR, `ov::create_op` and the
@@ -98,7 +98,11 @@ Example: `src/extension/include/openvino/op/extension/ve1/ext_scale_add.hpp`,
 `src/extension/src/ops/ve1/ext_scale_add.cpp`.
 
 Requirements:
-- `class <Op> : public ov::op::Op`, `OPENVINO_OP("<Op>", "ve<N>");`
+- `class <Op> : public ov::op::Op`, `OPENVINO_OP("<Op>", "ve<N>");`. Always
+  derive **directly** from `ov::op::Op`, never from a built-in op: the GPU
+  plugin would bind the op to the ancestor's factory (it throws "derives from
+  built-in operation" when a provider exists) and `check_op_completeness.py`
+  fails.
 - default constructor (required by the IR reader / `create_op`) plus a
   constructor that calls `constructor_validate_and_infer_types()`
 - `validate_and_infer_types()`: validate input count/dtypes with
@@ -108,7 +112,7 @@ Requirements:
   required).
 - `visit_attributes()`: `visitor.on_attribute("name", m_member)` for **all**
   attributes. It drives IR (de)serialization, `ov::create_op` attribute setting
-  and the GPU `capture_attrs`. A missing attribute is silently lost everywhere.
+  and the attributes the GPU plugin reads with `ov::read_attributes`. A missing attribute is silently lost everywhere.
 - `clone_with_new_inputs()`: `check_new_args_count` then copy attributes.
 - `has_evaluate()` returns `false` for GPU-only ops (CPU then reports the op
   as unsupported).
@@ -117,16 +121,14 @@ Requirements:
 
 ## Step 4 - Build lists
 
-File: EDIT `src/extension/CMakeLists.txt` (variables `OV_EXT_SOURCES`,
-`OV_EXT_HEADERS`; entries look like
-`${OV_EXT_ROOT}/src/ops/ve<N>/<op>.cpp`).
-Add the `.cpp` files to `OV_EXT_SOURCES` and the `.hpp` files to
-`OV_EXT_HEADERS` (op source, op header, provider cpp/hpp, pass cpp/hpp).
-Meaning: both lists feed `kernels::sources_hash` - it covers provider and pass
-logic (the kernel hash covers only `.cl` content). It is part of the provider
-hash (cached models with the op). Forgetting a file means stale
-caches.
-No GLOB: lists are explicit.
+Nothing to edit: `src/extension/CMakeLists.txt` derives the source list
+(`src/**/*.cpp`), the kernel list (`src/gpu/*/kernels/ocl/*.cl`) and the hash
+input with `file(GLOB_RECURSE ... CONFIGURE_DEPENDS)`.
+Meaning: `embed_kernels.py --hash-dir` hashes every file under `src/` and
+`include/` into `kernels::sources_hash` - it covers provider and pass logic and
+every header (the kernel hash covers only `.cl` content). It is part of the
+provider hash (cached models with the op), so no file can be forgotten.
+`ctest -L OV_EXT` runs `tools/test_embed_kernels.py`, which proves the coverage.
 
 ## Step 5 - Entry registration
 
@@ -145,7 +147,7 @@ Files: NEW `src/extension/src/gpu/ve1/providers/<op>_provider.hpp`, NEW
 ov::intel_gpu::ext::IGpuKernelProvider`. API header (read only, do not edit):
 `src/inference/dev_api/openvino/runtime/extension/gpu_extension_api.hpp`
 (include as `openvino/runtime/extension/gpu_extension_api.hpp`; the only GPU
-header you may use, R3). Helper: `src/extension/src/gpu/binder/attribute_collector.hpp`.
+header you may use, R3).
 Copy `src/extension/src/gpu/ve1/providers/ext_scale_add_provider.{hpp,cpp}`.
 Methods and their meaning:
 
@@ -153,9 +155,9 @@ Methods and their meaning:
 |---|---|
 | `provider_id()` | `"<Op>@ve<N>"`; stored in exported compiled models, must be stable |
 | `content_hash()` | return `std::string(kernels::sources_hash) + ":" + kernels::<op>_cl_hash` (provider logic + kernel source; both **generated**, never hand written; name rule: file `<op>.cl` -> `<op>_cl`; add every further kernel hash with `+`). It is stored in exported blobs: a change recompiles cached models that contain the op (models without it are not affected) |
-| `capture_attrs(const ov::Node&)` | `return collect_attributes(node);` (`attribute_collector.hpp`, uses `visit_attributes`, no `dynamic_cast`, R4). float attributes arrive as `double`, integers as `int64_t`, `ov::Shape` and integer vectors as `std::vector<int64_t>`, enums and `ov::element::Type` as `std::string` |
+| attributes (`view.attrs`) | nothing to implement: the plugin reads them with `ov::read_attributes` through `visit_attributes` (R4). They arrive with the canonical types of `openvino/runtime/extension/op_attributes.hpp`: float as `double`, integers as `int64_t`, `ov::Shape` and integer vectors as `std::vector<int64_t>`, enums and `ov::element::Type` as `std::string` |
 | `validate(NodeView)` | dtype/rank/device checks (`view.device.supports_fp16`); `false` = op unsupported on this device |
-| `infer_outputs(NodeView)` | output `TensorDesc`s from inputs only, no values |
+| `infer_outputs(NodeView)` | output `TensorDesc`s from inputs only, no values; `view.outputs` is empty here (`provider_id`, `attrs`, `inputs`, `device` are valid); in every other callback `view.outputs` is valid |
 | `make_stages(NodeView)` | one `StageSpec` per kernel: name, `KernelLanguage::OCL`, `source = kernels::<op>_cl`, JIT `defines`, `build_options`, `args` |
 | `dispatch(stage, RuntimeView, DispatchSpec&)` | `gws`, `lws`, `scalars` (all shapes static here) |
 | optional `internal_buffers`, `execution_order`, `host_read_inputs`, `dispatch_depends_on_values` | scratch buffers (shape/attr dependent only), multi-stage order, small host-read inputs |
@@ -174,8 +176,6 @@ order**. `{ArgKind::INPUT, i}`, `{ArgKind::OUTPUT, i}`,
 Files:
 - NEW `src/extension/src/gpu/ve1/kernels/ocl/<op>.cl`
   (example: `src/extension/src/gpu/ve1/kernels/ocl/ext_scale_add.cl`)
-- EDIT `src/extension/CMakeLists.txt`: add
-  `${OV_EXT_ROOT}/src/gpu/ve1/kernels/ocl/<op>.cl` to `OV_EXT_KERNELS`
 - generated (do not edit): `build/src/extension/generated/embedded_kernels.hpp`
   by `src/extension/cmake/embed_kernels.py`
 
@@ -265,8 +265,8 @@ the replaced node with `output(0).set_names(...)`, and call
 `ov::copy_runtime_info({main, absorbed...}, fused)` so `FusedNames` ends up in
 `originalLayersNames` of the execution graph. The pass runs on every
 model compiled with the extension: match only what you fully recognize
-(gate with an rt_info flag if in doubt). Add to `OV_EXT_SOURCES`/`HEADERS` and
-to the unit test target.
+(gate with an rt_info flag if in doubt). Add the pass `.cpp` to the unit test
+target.
 
 ## Step 10 - Tests
 
@@ -275,9 +275,9 @@ All test files live in `src/extension/tests/`. Reference: `test_ext_scale_add_gp
 | File | Purpose | Notes |
 |---|---|---|
 | EDIT `src/extension/tests/test_utils.hpp` | add a `make_<op>_model(core, ...)` helper using `ov::create_op(core, "<Op>", "ve<N>", {x}, {{"attr", v}})` | tests of `ov_runtime_extension_tests` use OpenVINO API only (no extension sources) |
-| EDIT `src/extension/tests/test_public_op.cpp` | IR round trip (`type="<Op>" version="ve<N>"`), `read_model` fails without the extension and works with explicit/auto-discovered one, `create_op` vs `read_model` equivalence, bad attribute rejected, CPU reports unsupported | model on the `ExtScaleAdd` cases |
-| EDIT `src/extension/tests/test_provider_logic.cpp` | provider unit tests without a GPU: `CaptureAttrs`, `Validate`, `StagesAndDispatch` (defines, args, gws/lws, scalars), `infer_outputs`; pass tests if any | built into `ov_runtime_extension_unit_tests` |
-| NEW `src/extension/tests/test_<op>_gpu.cpp` | GPU vs reference: static, dynamic shape, default precision, f16, `query_model`, cache round trip (`ov::loaded_from_cache == true`), pass isolation; execution graph: runtime model node has rt_info `layerType == "<Op>"` (not `external_op`), the expected `ext_attr.<name>` values and, for fused nodes, all fused op names in `originalLayersNames` (give the model nodes explicit friendly names) | skip with `GTEST_SKIP` when no GPU; use `EnvGuard("OV_DISABLE_AUTO_RUNTIME_EXTENSIONS")` + `add_extension(extension_library())` as in `test_ext_scale_add_gpu.cpp` |
+| EDIT `src/extension/tests/test_public_op.cpp` | IR round trip (`type="<Op>" version="ve<N>"`), `read_model` fails without the extension and works with an explicit one (`add_extension`), `create_op` vs `read_model` equivalence, bad attribute rejected, CPU reports unsupported | model on the `ExtScaleAdd` cases |
+| EDIT `src/extension/tests/test_provider_logic.cpp` | provider unit tests without a GPU: `Validate`, `StagesAndDispatch` (defines, args, gws/lws, scalars), `infer_outputs`; pass tests if any | built into `ov_runtime_extension_unit_tests` |
+| NEW `src/extension/tests/test_<op>_gpu.cpp` | GPU vs reference: static, dynamic shape, default precision, f16, `query_model`, cache round trip (`ov::loaded_from_cache == true`), pass isolation; execution graph: runtime model node has rt_info `layerType == "<Op>"` (not `external_op`), the expected `ext_attr.<name>` values and, for fused nodes, all fused op names in `originalLayersNames` (give the model nodes explicit friendly names) | skip with `GTEST_SKIP` when no GPU; use `add_extension(extension_library())` on a fresh `ov::Core` as in `test_ext_scale_add_gpu.cpp` (extensions are never loaded implicitly) |
 | EDIT `src/extension/tests/CMakeLists.txt` | add `test_<op>_gpu.cpp` to `ov_runtime_extension_tests`; add op `.cpp`, provider `.cpp` (and pass `.cpp`) to `ov_runtime_extension_unit_tests` | unit tests compile the sources directly |
 
 ## Step 11 - Build and validate
@@ -292,6 +292,7 @@ bin/intel64/Release/ov_runtime_extension_tests
 bin/intel64/Release/ov_runtime_extension_unit_tests
 python3 src/extension/tools/check_purity.py --all
 python3 src/extension/tools/check_op_completeness.py
+(cd build && ctest -L OV_EXT)   # same checks (+ sources_hash coverage test) through ctest
 ```
 
 Also check `git diff --stat`: adding an op should change only `src/extension/**`
@@ -310,17 +311,17 @@ Also check `git diff --stat`: adding an op should change only `src/extension/**`
 | Kernel | `src/extension/src/gpu/ve1/kernels/ocl/ext_scale_add.cl` |
 | Registration | `src/extension/src/gpu/ve1/registrations.hpp` |
 | Pass (optional) | `src/extension/src/gpu/ve1/passes/fuse_scale_add.{hpp,cpp}` |
-| Build | `src/extension/CMakeLists.txt` (`OV_EXT_SOURCES`, `OV_EXT_HEADERS`, `OV_EXT_KERNELS`), `src/extension/tests/CMakeLists.txt` |
+| Build | `src/extension/CMakeLists.txt` (globs, no per-file edits), `src/extension/tests/CMakeLists.txt` |
 | Tests | `src/extension/tests/test_public_op.cpp`, `src/extension/tests/test_provider_logic.cpp`, `src/extension/tests/test_ext_scale_add_gpu.cpp`, `src/extension/tests/test_utils.hpp` |
-| Checks | `src/extension/tools/check_op_completeness.py`, `src/extension/tools/check_purity.py` |
+| Checks | `src/extension/tools/check_op_completeness.py`, `src/extension/tools/check_purity.py`, `src/extension/tools/test_embed_kernels.py` (all run by `ctest -L OV_EXT`) |
 | Read only (OV side, do not edit) | `src/inference/dev_api/openvino/runtime/extension/{gpu_extension_api,op_factory,kernel_provider_extension}.hpp` |
 
 ## Common mistakes
 
 - Attribute missing in `visit_attributes()`: lost in IR, `create_op` and GPU.
 - `StageSpec::args` order differs from the kernel parameter order.
-- Kernel not named `KERNEL_NAME` or source file not in `OV_EXT_KERNELS`.
-- Provider/pass file not in `OV_EXT_SOURCES`/`HEADERS`: stale compiled-model cache.
+- Kernel not named `KERNEL_NAME` or not under `src/gpu/ve<N>/kernels/ocl/` (not embedded).
+- Op not registered in `bind_ve<N>_kernels` (`registrations.hpp`): `check_op_completeness.py` fails.
 - Hand written `content_hash()`.
 - `internal_buffers()` or `infer_outputs()` depending on tensor values.
 - `gws` not a multiple of `lws`.

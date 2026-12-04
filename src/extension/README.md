@@ -16,14 +16,14 @@ src/extension/
 │   ├── extension_entry.cpp                OPENVINO_CREATE_RUNTIME_EXTENSIONS(...)
 │   ├── ops/ve<N>/                         op implementations
 │   └── gpu/                               binder/ (framework), ve<N>/ (providers, passes, kernels, registrations.hpp)
-├── tests/                 handshake, discovery, lifecycle, public op, provider logic, GPU
+├── tests/                 handshake, loading, lifecycle, public op, provider logic, GPU
 ├── tools/                 check_purity.py, check_op_completeness.py
 └── .agents/skills/ov-runtime-extension-release/SKILL.md
 ```
 
 ## Build
 
-In-tree (the library is placed next to `libopenvino` in `openvino_extensions/`):
+In-tree (the library is built into `openvino_extensions/` next to `libopenvino`; it is never loaded implicitly, see [Use](#use)):
 
 ```bash
 cmake -S . -B build -DENABLE_OV_RUNTIME_EXTENSION=ON
@@ -39,11 +39,12 @@ cmake --build build_ext -j
 
 ## Use
 
-- Automatic: `ov::Core` loads every runtime extension found in
-  `$OV_RUNTIME_EXTENSIONS_DIR` or `<dir of libopenvino>/openvino_extensions`.
-  Set `OV_DISABLE_AUTO_RUNTIME_EXTENSIONS=1` to disable.
-- Explicit: `core.add_extension("<path>/libopenvino_runtime_extension.so")`
-  (e.g. `benchmark_app -extensions <path>`).
+Extensions are loaded only through `ov::Core::add_extension()`. Nothing is loaded implicitly: the directory next to
+`libopenvino` is not scanned and no environment variable selects a library.
+
+- `core.add_extension("<path>/libopenvino_runtime_extension.so")`
+  (e.g. `benchmark_app -extensions <path>`). The library is registered in that
+  `ov::Core` object only; other `ov::Core` objects in the process are not affected.
 
 Loading performs an ABI handshake (OpenVINO version, C ABI version, toolchain).
 A mismatch is reported as an `ov::Exception` with the reason.

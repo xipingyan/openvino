@@ -33,6 +33,11 @@ namespace {
 
 using namespace ov::intel_gpu::ext;
 
+// Attributes of the canonical types that the model cache has to serialize: the kernel provider checks them in
+// dispatch() after a compile -> export -> import round trip.
+const std::vector<std::string> kNames{"first", "second"};
+const std::vector<float> kScales{0.5f, 2.0f};
+
 class PairBase : public ov::op::Op {
 public:
     PairBase() = default;
@@ -46,6 +51,16 @@ public:
     bool has_evaluate() const override {
         return false;
     }
+
+protected:
+    void visit_provider_attributes(ov::AttributeVisitor& visitor) {
+        visitor.on_attribute("names", m_names);
+        visitor.on_attribute("scales", m_scales);
+    }
+
+private:
+    std::vector<std::string> m_names = kNames;
+    std::vector<float> m_scales = kScales;  // read as the canonical std::vector<double>
 };
 
 class ExtPair : public PairBase {
@@ -55,8 +70,9 @@ public:
     ExtPair(const ov::Output<ov::Node>& a, const ov::Output<ov::Node>& b) : PairBase(a, b) {
         constructor_validate_and_infer_types();
     }
-    // Attributes of several types: they only exercise ov::create_op, the kernel does not use them.
+    // dtype, u32, count and shape only exercise ov::create_op, the kernel does not use them.
     bool visit_attributes(ov::AttributeVisitor& visitor) override {
+        visit_provider_attributes(visitor);
         visitor.on_attribute("dtype", m_dtype);
         visitor.on_attribute("u32", m_u32);
         visitor.on_attribute("count", m_count);
@@ -87,7 +103,8 @@ public:
     ExtPair2(const ov::Output<ov::Node>& a, const ov::Output<ov::Node>& b) : PairBase(a, b) {
         constructor_validate_and_infer_types();
     }
-    bool visit_attributes(ov::AttributeVisitor&) override {
+    bool visit_attributes(ov::AttributeVisitor& visitor) override {
+        visit_provider_attributes(visitor);
         return true;
     }
     std::shared_ptr<ov::Node> clone_with_new_inputs(const ov::OutputVector& new_args) const override {
@@ -145,10 +162,6 @@ __kernel void KERNEL_NAME(const __global float* a, const __global float* b, __gl
 }
 )CL";
 
-const std::vector<std::string> kNames{"first", "second"};
-const std::vector<double> kScales{0.5, 2.0};
-const std::vector<uint8_t> kBlob{0, 1, 2, 127, 128, 255};
-
 class PairProvider : public IGpuKernelProvider {
 public:
     explicit PairProvider(bool two_stages) : m_two_stages(two_stages) {}
@@ -158,10 +171,6 @@ public:
     }
     std::string content_hash() const override {
         return "test-pair-1";
-    }
-    // Constant attributes of the types that the model cache has to serialize (checked again in dispatch()).
-    ov::AnyMap capture_attrs(const ov::Node&) const override {
-        return {{"names", kNames}, {"scales", kScales}, {"blob", kBlob}};
     }
     bool validate(const NodeView& view) const override {
         return view.inputs.size() == 2 && view.outputs.size() == 2 && view.inputs[0].type == ov::element::f32;
@@ -196,9 +205,8 @@ public:
         // Attributes must survive the compile -> export -> import round trip unchanged
         OPENVINO_ASSERT(view.attrs.at("names").as<std::vector<std::string>>() == kNames,
                         "attribute 'names' is corrupted");
-        OPENVINO_ASSERT(view.attrs.at("scales").as<std::vector<double>>() == kScales,
+        OPENVINO_ASSERT(view.attrs.at("scales").as<std::vector<double>>() == (std::vector<double>{0.5, 2.0}),
                         "attribute 'scales' is corrupted");
-        OPENVINO_ASSERT(view.attrs.at("blob").as<std::vector<uint8_t>>() == kBlob, "attribute 'blob' is corrupted");
         const size_t n = view.inputs.at(0).element_count();
         const size_t rounded = ((n + 63) / 64) * 64;
         out.gws = {rounded == 0 ? 64 : rounded, 1, 1};

@@ -21,7 +21,6 @@ SerializedModel make_ir() {
 }  // namespace
 
 TEST(RuntimeExtensionLifecycle, ModelAndNodeOutliveCore) {
-    auto disable = disable_discovery();
     const auto ir = make_ir();
     std::shared_ptr<ov::Model> model;
     std::shared_ptr<ov::Node> node;
@@ -47,7 +46,6 @@ TEST(RuntimeExtensionLifecycle, ModelAndNodeOutliveCore) {
 }
 
 TEST(RuntimeExtensionLifecycle, ManyCoresLoadAndReleaseTheExtension) {
-    auto disable = disable_discovery();
     const auto ir = make_ir();
     for (int i = 0; i < 5; ++i) {
         ov::Core core;

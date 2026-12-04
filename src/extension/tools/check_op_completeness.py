@@ -9,6 +9,15 @@ import sys
 from pathlib import Path
 
 EXT_DIR = Path(__file__).resolve().parents[1]
+BASE_CLASS = "ov::op::Op"
+
+
+def class_bases(header: str, name: str):
+    """Returns the base classes of `class|struct name` declared in the header, or None if it is not found."""
+    match = re.search(rf"\b(?:class|struct)\s+{re.escape(name)}\b\s*(?:final\s*)?:\s*([^{{;]+)\{{", header)
+    if not match:
+        return None
+    return [re.sub(r"^(?:public|protected|private)\s+", "", base.strip()).lstrip(":") for base in match.group(1).split(",")]
 
 
 def parse_value(raw: str):
@@ -69,9 +78,28 @@ def check_op(op: dict) -> list:
     if f"namespace ov::op::extension::ve{op['ve']}" not in header:
         err(f"{op['header']} is not in namespace ov::op::extension::ve{op['ve']}")
 
+    # Extension ops derive directly from ov::op::Op: the GPU plugin binds an operation that derives from a built-in
+    # operation to the built-in implementation (and rejects it when a provider exists), see AGENTS.md.
+    if op["base"] != BASE_CLASS:
+        err(f"base must be {BASE_CLASS} (extension ops derive directly from it), got '{op['base']}'")
+    bases = class_bases(header, name)
+    if bases is None:
+        err(f"{op['header']} does not declare class {name} with a base class")
+    elif bases != [BASE_CLASS]:
+        err(f"{name} must derive directly from {BASE_CLASS} (only), got: {', '.join(bases)}")
+
     entry = (EXT_DIR / "src" / "extension_entry.cpp").read_text(encoding="utf-8")
     if not re.search(rf"OpExtension<[^>]*\b{re.escape(name)}\b", entry):
         err("not registered with ov::OpExtension in src/extension_entry.cpp")
+
+    if "GPU" in op["devices"]:
+        registrations_rel = f"src/gpu/ve{op['ve']}/registrations.hpp"
+        registrations_path = EXT_DIR / registrations_rel
+        registered = re.compile(rf"\b{re.escape(name)}::get_type_info_static\s*\(\)")
+        if not registrations_path.is_file():
+            err(f"missing file {registrations_rel}")
+        elif not registered.search(registrations_path.read_text(encoding="utf-8")):
+            err(f"GPU provider is not registered: {registrations_rel} does not use {name}::get_type_info_static()")
 
     tests = "".join((EXT_DIR / t).read_text(encoding="utf-8") for t in op["tests"])
     if name not in tests:
