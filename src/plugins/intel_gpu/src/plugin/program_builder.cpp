@@ -10,6 +10,7 @@
 #include "intel_gpu/primitives/data.hpp"
 #include "intel_gpu/primitives/mutable_data.hpp"
 #include "intel_gpu/runtime/debug_configuration.hpp"
+#include "intel_gpu/runtime/extension_registry.hpp"
 #include "intel_gpu/runtime/internal_properties.hpp"
 #include "intel_gpu/runtime/itt.hpp"
 #include "openvino/core/rt_info/weightless_caching_attributes.hpp"
@@ -227,17 +228,33 @@ void ProgramBuilder::CreateSingleLayerPrimitive(const std::shared_ptr<ov::Node>&
     GPU_DEBUG_LOG << "Process " << "op::" << op->get_type_info().version_id << "::" << op->get_type_name() << " operation "
                   << "(friendly_name=" << op->get_friendly_name() << ")" << std::endl;
 
+    const auto customLayer = m_custom_layers.find(op->get_type_name());
+    if (customLayer != m_custom_layers.end()) {
+        CreateCustomOp(*this, op, customLayer->second);
+        return;
+    }
+
+    const auto& ext_registry = m_config.get_extension_registry();
     bool is_created = false;
     const ov::NodeTypeInfo* op_type_info = &op->get_type_info();
     while (op_type_info != nullptr) {
-        auto customLayer = m_custom_layers.find(op->get_type_name());
-        if (customLayer != m_custom_layers.end()) {
-            CreateCustomOp(*this, op, customLayer->second);
-            return;
-        }
-
         auto factory_it = factories_map.find(*op_type_info);
         if (factory_it != factories_map.end()) {
+            // The factory was found only through the parent chain: the operation derives from a built-in operation. If a
+            // runtime extension provides a kernel for the exact type, running the inherited built-in implementation would
+            // silently give the extension operation the semantics of its ancestor.
+            if (op_type_info != &op->get_type_info() && ext_registry && ext_registry->find_provider(op->get_type_info())) {
+                OPENVINO_THROW("Operation: ",
+                               op->get_friendly_name(),
+                               " of type ",
+                               op->get_type_name(),
+                               "(",
+                               op->get_type_info().version_id,
+                               ") derives from built-in operation ",
+                               op_type_info->name,
+                               " and has a runtime extension kernel provider. Extension operations must derive directly from "
+                               "ov::op::Op, otherwise the built-in implementation would be used instead of the provider");
+            }
             factory_it->second(*this, op);
             is_created = true;
             break;
@@ -246,9 +263,23 @@ void ProgramBuilder::CreateSingleLayerPrimitive(const std::shared_ptr<ov::Node>&
     }
 
     if (!is_created) {
-        OPENVINO_THROW("Operation: ", op->get_friendly_name(),
-                       " of type ", op->get_type_name(),
-                       "(", op->get_type_info().version_id, ") is not supported");
+        // Built-in factories take precedence: a runtime extension kernel provider is only used for operations that have no
+        // built-in factory (extension-defined operations). A provider registered for an OpenVINO operation type is never
+        // reached; such an operation has to be rewritten into an extension operation by a plugin pass instead.
+        if (ext_registry) {
+            if (auto provider = ext_registry->find_provider(op->get_type_info())) {
+                CreateExternalOp(*this, op, provider);
+                return;
+            }
+        }
+        OPENVINO_THROW("Operation: ",
+                       op->get_friendly_name(),
+                       " of type ",
+                       op->get_type_name(),
+                       "(",
+                       op->get_type_info().version_id,
+                       ") is not supported",
+                       (ext_registry && !ext_registry->errors().empty() ? ". Runtime extension errors: " + ext_registry->errors_to_string() : std::string{}));
     }
 }
 
@@ -274,6 +305,14 @@ std::vector<cldnn::input_info> ProgramBuilder::GetInputInfo(const std::shared_pt
         // Custom op need to maintain output port index for multiple outputs.
         if (m_custom_layers.find(prevOp->get_type_name()) != m_custom_layers.end()) {
             is_legacy_multiple_outputs = false;
+        }
+
+        // Runtime extension operations always maintain the output port index. query_model finalizes the configuration
+        // before the plugin passes run, so an operation created by an extension pass is not known to it yet.
+        if (const auto& registry = m_config.get_extension_registry()) {
+            if (registry->find_provider(prevOp->get_type_info())) {
+                is_legacy_multiple_outputs = false;
+            }
         }
 
         if (prevOp->get_output_size() > 1 && is_legacy_multiple_outputs) {

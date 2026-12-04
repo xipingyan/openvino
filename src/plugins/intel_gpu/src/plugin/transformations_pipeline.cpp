@@ -17,6 +17,7 @@
 #include <type_traits>
 
 #include "intel_gpu/runtime/debug_configuration.hpp"
+#include "intel_gpu/runtime/extension_registry.hpp"
 #include "intel_gpu/runtime/itt.hpp"
 #include "intel_gpu/primitives/paged_attention.hpp"
 #include "intel_gpu/op/fully_connected_compressed.hpp"
@@ -1016,6 +1017,26 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
     }
     const bool cm_jit_supported = (device_info.arch == cldnn::gpu_arch::xe2 || device_info.arch == cldnn::gpu_arch::xe3) &&
                                   check_cm_jit_support(m_context->get_engine(), config);
+
+    // Runtime extensions: plugin-side passes. They run only for a compilation that asks for them
+    // (ov::internal::enable_runtime_extension), so loading an extension does not change other compilations.
+    const auto ext_registry = config.get_enable_runtime_extension() ? config.get_extension_registry() : nullptr;
+    OPENVINO_ASSERT(!ext_registry || ext_registry->errors().empty(),
+                    "[GPU] ENABLE_RUNTIME_EXTENSION is set, but a runtime extension could not be bound: ",
+                    ext_registry ? ext_registry->errors_to_string() : std::string{});
+    if (config.get_enable_runtime_extension() && (!ext_registry || !ext_registry->has_passes())) {
+        OPENVINO_WARN("[GPU] ENABLE_RUNTIME_EXTENSION is set, but no loaded runtime extension provides transformation "
+                      "passes. The model is compiled as written.");
+    }
+    ext::GpuPassContext ext_pass_ctx;
+    if (ext_registry) {
+        ext_pass_ctx.inference_precision = infer_precision;
+        const bool use_cm = config.get_use_cm();
+        ext_pass_ctx.device = make_ext_device_caps(device_info, use_cm, use_cm && check_cm_jit_support(m_context->get_engine(), config));
+        if (ext_registry->run_passes(ext::GpuPassStage::PRE_GPU_TRANSFORMATIONS, func, ext_pass_ctx)) {
+            is_model_quantized = ov::pass::low_precision::LowPrecision::isFunctionQuantized(func);
+        }
+    }
     {
         using namespace ov::pass::low_precision;
         const auto enableQDQStripping = LowPrecision::isFunctionQuantized(func, std::set<levels>{levels::int16});
@@ -2145,6 +2166,10 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         manager.register_pass<ov::pass::MultiScaleDeformableAttnGridSampleFusion>();
 
         manager.register_pass<ov::intel_gpu::PreserveSingleSelectiveSSMOutput>();
+
+        if (ext_registry) {
+            ext_registry->register_passes(ext::GpuPassStage::POST_GPU_TRANSFORMATIONS, manager, ext_pass_ctx);
+        }
 
         // This is supposed to be the last pass to ensure that we don't have name collisions until
         // GPU plugin stops using friendly names for program creation

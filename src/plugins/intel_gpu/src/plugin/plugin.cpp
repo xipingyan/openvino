@@ -289,6 +289,26 @@ Plugin::Plugin() {
     m_compiled_model_runtime_properties["OV_VERSION"] = ov_version.buildNumber;
 }
 
+std::shared_ptr<const GpuExtensionRegistry> Plugin::get_extension_registry() const {
+    auto core = get_core();
+    if (!core) {
+        return nullptr;
+    }
+    std::lock_guard<std::mutex> lock(m_extension_registry_mutex);
+    const auto epoch = core->get_extensions_epoch();
+    if (epoch != m_extension_registry_epoch) {
+        m_extension_registry = GpuExtensionRegistry::create(core->get_extensions_for_device(get_device_name()));
+        m_extension_registry_epoch = epoch;
+    }
+    return m_extension_registry;
+}
+
+ExecutionConfig Plugin::get_config_for_device(const std::string& device_id) const {
+    ExecutionConfig config = m_configs_map.at(device_id);
+    config.set_extension_registry(get_extension_registry());
+    return config;
+}
+
 std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<const ov::Model>& model, const ov::AnyMap& orig_config) const {
     OV_ITT_SCOPED_TASK(itt::domains::intel_gpu_plugin, "Plugin::compile_model");
     std::string device_id = get_device_id(orig_config);
@@ -297,7 +317,7 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
 
     OPENVINO_ASSERT(m_configs_map.find(device_id) != m_configs_map.end(), "[GPU] compile_model: Couldn't find config for GPU with id ", device_id);
 
-    ExecutionConfig config = m_configs_map.at(device_id);
+    ExecutionConfig config = get_config_for_device(device_id);
     auto user_config = orig_config;
     auto weight_sharing_context = extract_weight_sharing_context(user_config);
     config.set_user_property(user_config, OptionVisibility::RELEASE);
@@ -329,7 +349,7 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
 
     OPENVINO_ASSERT(m_configs_map.find(device_id) != m_configs_map.end(), "[GPU] compile_model: Couldn't find config for GPU with id ", device_id);
 
-    ExecutionConfig config = m_configs_map.at(device_id);
+    ExecutionConfig config = get_config_for_device(device_id);
     auto user_config = orig_config;
     auto weight_sharing_context = extract_weight_sharing_context(user_config);
     config.set_user_property(user_config, OptionVisibility::RELEASE);
@@ -439,7 +459,7 @@ ov::SupportedOpsMap Plugin::query_model(const std::shared_ptr<const ov::Model>& 
 
     auto ctx = get_default_context(device_id);
 
-    ExecutionConfig config = m_configs_map.at(device_id);
+    ExecutionConfig config = get_config_for_device(device_id);
     config.set_user_property(orig_config, OptionVisibility::RELEASE);
     config.finalize(ctx.get(), model.get());
 
@@ -499,7 +519,7 @@ std::shared_ptr<ov::ICompiledModel> Plugin::import_model(std::istream& model,
 
     auto weight_sharing_context = extract_weight_sharing_context(_orig_config);
 
-    ExecutionConfig config = m_configs_map.at(device_id);
+    ExecutionConfig config = get_config_for_device(device_id);
     config.set_user_property(_orig_config, OptionVisibility::RELEASE);
     config.apply_weightless_options();
 
@@ -845,6 +865,7 @@ std::vector<ov::PropertyName> Plugin::get_caching_properties() {
         ov::PropertyName{ov::hint::dynamic_quantization_group_size.name(), PropertyMutability::RW},
         ov::PropertyName{ov::hint::activations_scale_factor.name(), PropertyMutability::RW},
         ov::PropertyName{ov::hint::kv_cache_precision.name(), PropertyMutability::RW},
+        ov::PropertyName{ov::internal::enable_runtime_extension.name(), PropertyMutability::RW},
         ov::PropertyName{ov::intel_gpu::runtime_type.name(), PropertyMutability::RO},
     };
 
@@ -956,7 +977,7 @@ uint32_t Plugin::get_max_batch_size(const ov::AnyMap& options) const {
     auto context = get_default_contexts().at(device_id);
     GPU_DEBUG_SET_ACTIVE_LUID(context->get_device().get_info().luid);
     const auto& device_info = context->get_device().get_info();
-    auto config = m_configs_map.at(device_id);
+    auto config = get_config_for_device(device_id);
     config.set_property(ov::intel_gpu::partial_build_program(true));
     uint32_t n_streams = static_cast<uint32_t>(config.get_num_streams());
     uint64_t occupied_device_mem = 0;
@@ -1139,7 +1160,7 @@ uint32_t Plugin::get_optimal_batch_size(const ov::AnyMap& options) const {
     context->initialize();
 
     float L3_cache_size = static_cast<float>(device_info.max_global_cache_size);
-    auto config = m_configs_map.at(device_id);
+    auto config = get_config_for_device(device_id);
     auto cloned_model = clone_and_transform_model(model, config, context);
     ov::MemBandwidthPressure memPressure = ov::mem_bandwidth_pressure_tolerance(cloned_model, L3_cache_size);
     uint32_t batch = 1;

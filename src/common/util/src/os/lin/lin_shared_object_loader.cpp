@@ -49,4 +49,23 @@ void* get_symbol(const std::shared_ptr<void>& shared_object, const char* symbol_
     }
     return proc_addr;
 }
+
+void pin_shared_object(const void* address_in_library) {
+    Dl_info info{};
+    if (address_in_library == nullptr || dladdr(address_in_library, &info) == 0 || info.dli_fname == nullptr) {
+        throw std::runtime_error("Cannot resolve shared object to pin");
+    }
+    // RTLD_NOLOAD: only take a reference to the already loaded object.
+    // RTLD_NODELETE: the object is never unloaded, even after all dlclose() calls.
+    // The returned handle is intentionally never closed.
+    void* pinned = dlopen(info.dli_fname, RTLD_NOW | RTLD_NOLOAD | RTLD_NODELETE);
+    if (pinned == nullptr) {
+        std::stringstream ss;
+        ss << "Cannot pin shared object " << info.dli_fname;
+        if (auto error = dlerror()) {
+            ss << ": " << error;
+        }
+        throw std::runtime_error(ss.str());
+    }
+}
 }  // namespace ov::util

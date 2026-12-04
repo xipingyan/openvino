@@ -5,25 +5,34 @@
 #include "core_impl.hpp"
 
 #include <filesystem>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <system_error>
+#include <utility>
 #include <variant>
 
 #include "check_network_batchable.hpp"
 #include "itt.hpp"
 #include "model_reader.hpp"
 #include "openvino/core/any.hpp"
+#include "openvino/core/attribute_adapter.hpp"
+#include "openvino/core/axis_vector.hpp"
+#include "openvino/core/coordinate.hpp"
 #include "openvino/core/except.hpp"
 #include "openvino/core/model_util.hpp"
 #include "openvino/core/op_extension.hpp"
 #include "openvino/core/preprocess/pre_post_process.hpp"
+#include "openvino/core/shape.hpp"
 #include "openvino/core/so_extension.hpp"
+#include "openvino/core/strides.hpp"
 #include "openvino/core/version.hpp"
 #include "openvino/opsets/opset.hpp"
 #include "openvino/pass/manager.hpp"
 #include "openvino/runtime/compilation_context.hpp"
 #include "openvino/runtime/device_id_parser.hpp"
+#include "openvino/runtime/extension/kernel_provider_extension.hpp"
+#include "openvino/runtime/extension/op_attributes.hpp"
 #include "openvino/runtime/hsm_format.hpp"
 #include "openvino/runtime/icompiled_model.hpp"
 #include "openvino/runtime/internal_properties.hpp"
@@ -48,6 +57,16 @@
 #endif
 
 ov::ICore::~ICore() = default;
+
+ov::KernelProviderExtension::~KernelProviderExtension() = default;
+
+std::vector<ov::Extension::Ptr> ov::ICore::get_extensions_for_device(const std::string&) const {
+    return {};
+}
+
+uint64_t ov::ICore::get_extensions_epoch() const {
+    return 0;
+}
 
 namespace {
 
@@ -1871,17 +1890,96 @@ void ov::CoreImpl::set_property_for_device(const ov::AnyMap& config, const std::
     }
 }
 void ov::CoreImpl::add_extensions_unsafe(const std::vector<ov::Extension::Ptr>& exts) const {
+    // Runtime extension libraries are registered once per core: loading the same library again through
+    // add_extension is idempotent.
+    std::unordered_set<const void*> new_runtime_handles;
+    bool added = false;
     for (const auto& ext : exts) {
-        m_extensions.emplace_back(ext);
         auto ext_obj = ext;
-        if (auto so_ext = std::dynamic_pointer_cast<ov::detail::SOExtension>(ext_obj))
+        if (auto so_ext = std::dynamic_pointer_cast<ov::detail::SOExtension>(ext_obj)) {
+            const auto so = so_ext->shared_object();
+            if (so && ov::detail::has_runtime_extension_entry(so)) {
+                if (m_loaded_runtime_extension_handles.count(so.get())) {
+                    continue;
+                }
+                new_runtime_handles.insert(so.get());
+            }
             ext_obj = so_ext->extension();
+        }
+        m_extensions.emplace_back(ext);
+        added = true;
         if (auto op_base_ext = std::dynamic_pointer_cast<ov::BaseOpExtension>(ext_obj)) {
             for (const auto& attached_ext : op_base_ext->get_attached_extensions()) {
                 m_extensions.emplace_back(attached_ext);
             }
         }
     }
+    m_loaded_runtime_extension_handles.insert(new_runtime_handles.begin(), new_runtime_handles.end());
+    if (added) {
+        ++m_extensions_epoch;
+    }
+}
+
+std::vector<ov::Extension::Ptr> ov::CoreImpl::get_extensions_for_device(const std::string& device_name) const {
+    const auto base_device = device_name.substr(0, device_name.find('.'));
+    std::vector<ov::Extension::Ptr> result;
+    for (const auto& ext : get_extensions_copy()) {
+        auto ext_obj = ext;
+        if (auto so_ext = std::dynamic_pointer_cast<ov::detail::SOExtension>(ext_obj)) {
+            ext_obj = so_ext->extension();
+        }
+        if (auto provider = ov::as_type_ptr<ov::KernelProviderExtension>(ext_obj)) {
+            const char* target = provider->get_target_device();
+            if (target && base_device == target) {
+                result.emplace_back(ext);
+            }
+        }
+    }
+    return result;
+}
+
+uint64_t ov::CoreImpl::get_extensions_epoch() const {
+    return m_extensions_epoch.load();
+}
+
+ov::OutputVector ov::CoreImpl::create_op(const std::string& type,
+                                         const std::string& version,
+                                         const ov::OutputVector& inputs,
+                                         const ov::AnyMap& attributes) const {
+    std::shared_ptr<ov::BaseOpExtension> op_extension;
+    for (const auto& ext : get_extensions_copy()) {
+        auto ext_obj = ext;
+        if (auto so_ext = std::dynamic_pointer_cast<ov::detail::SOExtension>(ext_obj)) {
+            ext_obj = so_ext->extension();
+        }
+        if (auto candidate = std::dynamic_pointer_cast<ov::BaseOpExtension>(ext_obj)) {
+            const auto& type_info = candidate->get_type_info();
+            if (type == type_info.name && version == type_info.version_id) {
+                op_extension = std::move(candidate);
+                break;
+            }
+        }
+    }
+    OPENVINO_ASSERT(op_extension,
+                    "Operation ",
+                    type,
+                    " (version ",
+                    version,
+                    ") is not provided by any extension registered in this ov::Core. If it is implemented by a runtime "
+                    "extension, load its library with ov::Core::add_extension().");
+
+    ov::AnyMapAttributeReader reader(attributes);
+    auto outputs = op_extension->create(inputs, reader);
+    const auto unused = reader.unused();
+    OPENVINO_ASSERT(unused.empty(),
+                    "Operation ",
+                    type,
+                    " (version ",
+                    version,
+                    ") has no attribute '",
+                    unused.front(),
+                    "'");
+    return outputs;
 }
 
 std::vector<ov::Extension::Ptr> ov::CoreImpl::get_extensions_copy() const {

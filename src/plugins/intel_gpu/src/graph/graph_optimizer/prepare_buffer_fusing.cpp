@@ -51,6 +51,10 @@ bool concat_noop_optimization::match(concatenation_node& node) {
     if (node.is_dynamic()) {
         return false;
     }
+    // The padding of the concatenation output would be merged into the producer; some producers only write dense outputs.
+    if (node.get_dependencies().size() == 1 && node.get_dependency(0).requires_dense_io()) {
+        return false;
+    }
     return node.get_dependencies().size() == 1 && !node.has_fused_primitives();
 }
 
@@ -453,8 +457,9 @@ static bool is_optimizable_padding_for_crop(const crop_node& node,
 // If another kernel is found to make the same assumption, add it here too.
 // gemm is here for the same reason (ocl gemm_tiled_opt), reached when a non-f16 precision
 // decomposes sdpa. Unconditional: preferred impl type is not the impl that gets built.
+// Nodes that require dense inputs (runtime extension kernels) are covered by requires_dense_io().
 static bool requires_contiguous_input(const program_node& node) {
-    return node.is_type<scaled_dot_product_attention>() || node.is_type<gemm>();
+    return node.is_type<scaled_dot_product_attention>() || node.is_type<gemm>() || node.requires_dense_io();
 }
 
 bool crop_in_place_optimization::can_crop_be_optimized_along_feature(const layout& crop_layout,
@@ -611,6 +616,10 @@ bool crop_in_place_optimization::match(const program_node& node,
             return false;
         }
         if (user->is_type<lora>()) {
+            return false;
+        }
+        // Kernels that index their inputs densely do not support padded (in-place crop) views
+        if (user->requires_dense_io()) {
             return false;
         }
         // The QSA kernels address their activations as dense arrays.

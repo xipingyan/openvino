@@ -4,10 +4,12 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <map>
 #include <optional>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include "cache_guard.hpp"
@@ -251,6 +253,10 @@ private:
     std::shared_ptr<ov::threading::ExecutorManager> m_executor_manager;
     mutable std::unordered_set<std::string> m_opset_names;
     mutable std::vector<Extension::Ptr> m_extensions;
+    // Runtime extension libraries already registered in this core (by library handle) and a counter that changes
+    // whenever extensions are added, so plugins can refresh their extension snapshots.
+    mutable std::unordered_set<const void*> m_loaded_runtime_extension_handles;
+    mutable std::atomic<uint64_t> m_extensions_epoch{0};
     std::map<std::string, PluginDescriptor> m_plugin_registry;
 
     ov::SoPtr<ov::ICompiledModel> compile_model_and_cache(ov::Plugin& plugin,
@@ -380,6 +386,18 @@ public:
     void set_property_for_device(const ov::AnyMap& config, const std::string& device_name);
 
     void add_extension(const std::vector<ov::Extension::Ptr>& extensions);
+
+    std::vector<ov::Extension::Ptr> get_extensions_for_device(const std::string& device_name) const override;
+
+    uint64_t get_extensions_epoch() const override;
+
+    /**
+     * @brief Creates an operation provided by an extension registered in this core (see ov::create_op).
+     */
+    ov::OutputVector create_op(const std::string& type,
+                               const std::string& version,
+                               const ov::OutputVector& inputs,
+                               const ov::AnyMap& attributes) const;
 
     bool device_supports_model_caching(const std::string& device_name) const override;
 

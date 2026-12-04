@@ -80,6 +80,12 @@ public:
         return nullptr;
     }
 
+    // The kernel of the node reads its inputs and writes its outputs as dense arrays. Such a node never receives a padded
+    // input (also not as a view of an in-place crop) and padding is never merged into its outputs.
+    virtual bool requires_dense_io() const {
+        return false;
+    }
+
     virtual std::vector<size_t> get_shape_infer_dependencies() const {
         // Default impl will request all deps for shape infer
         // It means that update_shape impl will wait for all memory deps

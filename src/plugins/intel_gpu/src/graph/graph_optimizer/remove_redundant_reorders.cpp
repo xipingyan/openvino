@@ -42,6 +42,13 @@ bool does_any_user_have_impl_type(program_node& node, impl_types impl) {
     });
 }
 
+bool does_any_user_require_dense_io(const program_node& node) {
+    const auto& users = node.get_users();
+    return std::any_of(users.begin(), users.end(), [](const auto& user) {
+        return user->requires_dense_io();
+    });
+}
+
 // Weights reorder for a convolution that replaces a stride-1 deconvolution, which rotates the weights by 180 degrees
 bool rotates_weights(const program_node& reorder_node) {
     const auto& weights_params = reorder_node.as<reorder>().get_primitive()->weights_reorder_params;
@@ -146,7 +153,7 @@ void remove_redundant_reorders::run(program& p) {
                     continue;
                 }
 
-                if (input.is_type<input_layout>()) {
+                if (input.is_type<input_layout>() || input.requires_dense_io()) {
                     continue;
                 }
 
@@ -354,7 +361,8 @@ void remove_redundant_reorders::run(program& p) {
         if (i_layout.format == format::b_fs_yx_fsv16 && o_layout.format == format::bfyx && !r_node.is_output() && i_layout.spatial(0) == 1 &&
             i_layout.spatial(1) == 1 && i_layout.data_padding._upper_size[2] == 0 && i_layout.data_padding._lower_size[2] == 0 &&
             i_layout.data_padding._upper_size[3] == 0 && i_layout.data_padding._lower_size[3] == 0 && !o_layout.data_padding &&
-            i_layout.data_type == o_layout.data_type && !does_any_user_have_impl_type(r_node, impl_types::onednn) && !r_node.have_user_with_type<condition>()) {
+            i_layout.data_type == o_layout.data_type && !does_any_user_have_impl_type(r_node, impl_types::onednn) && !r_node.have_user_with_type<condition>() &&
+            !does_any_user_require_dense_io(r_node)) {
             // If the newly aligned pad is merged into output layout during post_optimize_graph phase
             // and then buffer is reinterpreted, user node cannot handle pad properly for kernel execution
             if (!update_implementations || (i_layout.feature() % 16 == 0 && !i_layout.data_padding && !o_layout.data_padding) || i_layout.batch() == 1) {
@@ -562,6 +570,11 @@ void remove_redundant_reorders::run(program& p) {
             continue;
         }
 
+        // The padding of the reorder output would be merged into dep; some producers only write dense outputs.
+        if (dep.requires_dense_io()) {
+            continue;
+        }
+
         auto same_data_type = node.get_input_layout().data_type == node.get_output_layout().data_type;
         if (!same_data_type && !convert_color_opt) {
             continue;
@@ -596,7 +609,7 @@ void remove_redundant_reorders::run(program& p) {
             return false;
         }
 
-        if (dep.is_type<input_layout>()) {
+        if (dep.is_type<input_layout>() || dep.requires_dense_io()) {
             return false;
         }
 

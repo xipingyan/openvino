@@ -125,4 +125,16 @@ void* get_symbol(const std::shared_ptr<void>& shared_object, const char* symbol_
     }
     return proc_addr;
 }
+
+void pin_shared_object(const void* address_in_library) {
+    HMODULE pinned = nullptr;
+    if (address_in_library == nullptr ||
+        !GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                            reinterpret_cast<LPCWSTR>(address_in_library),
+                            &pinned)) {
+        std::stringstream ss;
+        ss << "Cannot pin shared object: " << GetLastError();
+        throw std::runtime_error(ss.str());
+    }
+}
 }  // namespace ov::util

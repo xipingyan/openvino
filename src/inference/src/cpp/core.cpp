@@ -9,6 +9,7 @@
 #include "openvino/core/so_extension.hpp"
 #include "openvino/frontend/manager.hpp"
 #include "openvino/runtime/device_id_parser.hpp"
+#include "openvino/runtime/extension/op_factory.hpp"
 #include "openvino/runtime/iremote_context.hpp"
 #include "openvino/util/file_util.hpp"
 
@@ -183,14 +184,15 @@ CompiledModel Core::compile_model(const std::shared_ptr<const ov::Model>& model,
 }
 
 void Core::add_extension(const std::filesystem::path& library_path) {
+    std::shared_ptr<void> so;
     try {
-        add_extension(ov::detail::load_extensions(library_path));
+        so = ov::util::load_shared_object(ov::detail::resolve_extension_path(library_path));
     } catch (const std::runtime_error& e) {
-        OPENVINO_THROW(
-            std::string(
-                "Cannot add extension. Cannot find entry point to the extension library. This error happened: ") +
-            e.what());
+        OPENVINO_THROW("Cannot add extension. Cannot find entry point to the extension library. This error happened: ",
+                       e.what());
     }
+    // Runtime extension handshake / validation errors already carry a precise diagnostic and are not wrapped.
+    add_extension(ov::detail::load_extensions(so));
 }
 
 void Core::add_extension(const std::string& library_path) {
@@ -329,6 +331,21 @@ RemoteContext Core::get_default_context(const std::string& device_name) {
 
 void shutdown() {
     frontend::FrontEndManager::shutdown();
+}
+
+class CoreImplAccessor {
+public:
+    static const CoreImpl& get(const Core& core) {
+        return *core._impl;
+    }
+};
+
+OutputVector create_op(const Core& core,
+                       const std::string& type,
+                       const std::string& version,
+                       const OutputVector& inputs,
+                       const AnyMap& attributes) {
+    OV_CORE_CALL_STATEMENT(return CoreImplAccessor::get(core).create_op(type, version, inputs, attributes););
 }
 
 }  // namespace ov
