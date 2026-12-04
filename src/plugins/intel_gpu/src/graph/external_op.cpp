@@ -18,8 +18,8 @@ extern bool check_cm_jit_support(cldnn::engine& e, const cldnn::ExecutionConfig&
 namespace {
 
 // Values are serialized into compiled models: new tags are only appended.
-// BYTES (std::vector<uint8_t>) is an opaque escape hatch for provider-defined structured attributes.
-enum class AttrTag : uint8_t { BOOL, I32, I64, U32, U64, F32, F64, STRING, ELEMENT_TYPE, VEC_I32, VEC_I64, VEC_U64, VEC_F32, VEC_F64, VEC_STRING, BYTES };
+// The tags are the canonical attribute types listed in openvino/runtime/extension/op_attributes.hpp.
+enum class AttrTag : uint8_t { BOOL, I64, F64, STRING, VEC_I64, VEC_F64, VEC_STRING };
 
 template <typename T>
 void put(std::string& out, const T& v) {
@@ -105,21 +105,9 @@ std::string external_op::encode_attrs(const ov::AnyMap& attrs) {
         if (value.is<bool>()) {
             put(out, AttrTag::BOOL);
             put<uint8_t>(out, value.as<bool>() ? 1 : 0);
-        } else if (value.is<int32_t>()) {
-            put(out, AttrTag::I32);
-            put(out, value.as<int32_t>());
         } else if (value.is<int64_t>()) {
             put(out, AttrTag::I64);
             put(out, value.as<int64_t>());
-        } else if (value.is<uint32_t>()) {
-            put(out, AttrTag::U32);
-            put(out, value.as<uint32_t>());
-        } else if (value.is<uint64_t>()) {
-            put(out, AttrTag::U64);
-            put(out, value.as<uint64_t>());
-        } else if (value.is<float>()) {
-            put(out, AttrTag::F32);
-            put(out, value.as<float>());
         } else if (value.is<double>()) {
             put(out, AttrTag::F64);
             put(out, value.as<double>());
@@ -127,21 +115,10 @@ std::string external_op::encode_attrs(const ov::AnyMap& attrs) {
             put(out, AttrTag::STRING);
             const auto& s = value.as<std::string>();
             put_bytes(out, s.data(), s.size());
-        } else if (value.is<ov::element::Type>()) {
-            put(out, AttrTag::ELEMENT_TYPE);
-            put<uint32_t>(out, static_cast<uint32_t>(ov::element::Type_t(value.as<ov::element::Type>())));
-        } else if (value.is<std::vector<int32_t>>()) {
-            put_vec(out, AttrTag::VEC_I32, value.as<std::vector<int32_t>>());
         } else if (value.is<std::vector<int64_t>>()) {
             put_vec(out, AttrTag::VEC_I64, value.as<std::vector<int64_t>>());
-        } else if (value.is<std::vector<uint64_t>>()) {
-            put_vec(out, AttrTag::VEC_U64, value.as<std::vector<uint64_t>>());
-        } else if (value.is<std::vector<float>>()) {
-            put_vec(out, AttrTag::VEC_F32, value.as<std::vector<float>>());
         } else if (value.is<std::vector<double>>()) {
             put_vec(out, AttrTag::VEC_F64, value.as<std::vector<double>>());
-        } else if (value.is<std::vector<uint8_t>>()) {
-            put_vec(out, AttrTag::BYTES, value.as<std::vector<uint8_t>>());
         } else if (value.is<std::vector<std::string>>()) {
             const auto& strings = value.as<std::vector<std::string>>();
             put(out, AttrTag::VEC_STRING);
@@ -150,7 +127,11 @@ std::string external_op::encode_attrs(const ov::AnyMap& attrs) {
                 put_bytes(out, s.data(), s.size());
             }
         } else {
-            OPENVINO_THROW("[GPU] external_op: unsupported type of attribute '", name, "': ", value.type_info().name());
+            OPENVINO_THROW("[GPU] external_op: attribute '",
+                           name,
+                           "' has type ",
+                           value.type_info().name(),
+                           " that is not a canonical attribute type (see openvino/runtime/extension/op_attributes.hpp)");
         }
     }
     return out;
@@ -170,20 +151,8 @@ ov::AnyMap external_op::decode_attrs(const std::string& blob) {
         case AttrTag::BOOL:
             attrs[name] = r.get<uint8_t>() != 0;
             break;
-        case AttrTag::I32:
-            attrs[name] = r.get<int32_t>();
-            break;
         case AttrTag::I64:
             attrs[name] = r.get<int64_t>();
-            break;
-        case AttrTag::U32:
-            attrs[name] = r.get<uint32_t>();
-            break;
-        case AttrTag::U64:
-            attrs[name] = r.get<uint64_t>();
-            break;
-        case AttrTag::F32:
-            attrs[name] = r.get<float>();
             break;
         case AttrTag::F64:
             attrs[name] = r.get<double>();
@@ -191,26 +160,11 @@ ov::AnyMap external_op::decode_attrs(const std::string& blob) {
         case AttrTag::STRING:
             attrs[name] = r.get_bytes();
             break;
-        case AttrTag::ELEMENT_TYPE:
-            attrs[name] = ov::element::Type(static_cast<ov::element::Type_t>(r.get<uint32_t>()));
-            break;
-        case AttrTag::VEC_I32:
-            attrs[name] = r.get_vec<int32_t>();
-            break;
         case AttrTag::VEC_I64:
             attrs[name] = r.get_vec<int64_t>();
             break;
-        case AttrTag::VEC_U64:
-            attrs[name] = r.get_vec<uint64_t>();
-            break;
-        case AttrTag::VEC_F32:
-            attrs[name] = r.get_vec<float>();
-            break;
         case AttrTag::VEC_F64:
             attrs[name] = r.get_vec<double>();
-            break;
-        case AttrTag::BYTES:
-            attrs[name] = r.get_vec<uint8_t>();
             break;
         case AttrTag::VEC_STRING: {
             const auto size = r.get<uint64_t>();
@@ -250,7 +204,7 @@ ov::intel_gpu::ext::DeviceCaps external_op_inst::get_device_caps(const kernel_im
     return ov::intel_gpu::make_ext_device_caps(params.get_device_info(), use_cm, use_cm && check_cm_jit_support(prog.get_engine(), prog.get_config()));
 }
 
-ov::intel_gpu::ext::NodeView external_op_inst::make_node_view(const kernel_impl_params& params) {
+ov::intel_gpu::ext::NodeView external_op_inst::make_input_view(const kernel_impl_params& params) {
     const auto desc = params.typed_desc<external_op>();
     ov::intel_gpu::ext::NodeView view;
     view.provider_id = desc->provider_id;
@@ -258,10 +212,15 @@ ov::intel_gpu::ext::NodeView external_op_inst::make_node_view(const kernel_impl_
     for (const auto& l : params.input_layouts) {
         view.inputs.push_back(to_tensor_desc(l));
     }
+    view.device = get_device_caps(params);
+    return view;
+}
+
+ov::intel_gpu::ext::NodeView external_op_inst::make_node_view(const kernel_impl_params& params) {
+    auto view = make_input_view(params);
     for (const auto& l : params.output_layouts) {
         view.outputs.push_back(to_tensor_desc(l));
     }
-    view.device = get_device_caps(params);
     return view;
 }
 
@@ -270,12 +229,9 @@ std::vector<layout> external_op_inst::calc_output_layouts(const external_op_node
     const auto desc = impl_param.typed_desc<external_op>();
     auto provider = get_provider(impl_param);
 
-    ov::intel_gpu::ext::NodeView view;
-    view.provider_id = desc->provider_id;
-    view.attrs = desc->attrs;
-    for (const auto& l : impl_param.input_layouts) {
-        view.inputs.push_back(to_tensor_desc(l));
-    }
+    // The output layouts in impl_param are not valid yet (placeholders at compile time, stale shapes at run time):
+    // infer_outputs() gets a view without outputs.
+    const auto view = make_input_view(impl_param);
     const auto outputs = provider->infer_outputs(view);
     OPENVINO_ASSERT(outputs.size() == desc->num_outputs,
                     "[GPU] external_op ",

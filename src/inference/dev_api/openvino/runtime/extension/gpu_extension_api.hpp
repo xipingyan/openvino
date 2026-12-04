@@ -15,7 +15,15 @@
  * Passes run only for a compilation that sets ov::internal::enable_runtime_extension (ENABLE_RUNTIME_EXTENSION), so
  * loading an extension does not change other compilations. A pass must only rewrite subgraphs it fully recognizes.
  *
- * Any incompatible change of the types below requires a new binder interface id (IGpuExtensionBinder_v2, ...).
+ * Compatibility: this header is a source-level contract between one OpenVINO release and the extension binary that is
+ * rebuilt for it, not a binary-stable interface across releases. The extension must be built for the same OpenVINO
+ * major.minor (and, on Linux, the same patch: libopenvino.so is pinned by its SONAME) and with a matching toolchain ABI
+ * fingerprint, so the layout of the types below may change from release to release. The only persistent surfaces are
+ * extension_abi.h (the C ABI handshake) and the ve<N> operation versions (IR). The external_op attribute encoding is not
+ * one of them: it exists only inside GPU compiled models, which are bound to the runtime build.
+ * Within one release the binder is versioned by its interface id: an incompatible change of the types below requires a
+ * new binder interface id (IGpuExtensionBinder_v2, ...), so that several binders can coexist and an interface mismatch is
+ * an explicit error.
  */
 
 #pragma once
@@ -83,11 +91,14 @@ struct DeviceCaps {
 };
 
 /// @brief Compile time view of an operation instance. Fully serializable (used to rebuild impls on cache import).
+/// @details Field validity per callback: `provider_id`, `attrs`, `inputs` and `device` are valid in every callback.
+/// `outputs` is empty in infer_outputs() (the output descriptors are its result) and valid in all other callbacks.
 struct NodeView {
     std::string provider_id;
+    /// Operation attributes, with the canonical types of openvino/runtime/extension/op_attributes.hpp
     ov::AnyMap attrs;
     std::vector<TensorDesc> inputs;
-    std::vector<TensorDesc> outputs;
+    std::vector<TensorDesc> outputs;  ///< empty in infer_outputs(), see above
     DeviceCaps device;
 };
 
@@ -207,7 +218,7 @@ struct BufferSpec {
     ov::element::Type type = ov::element::f32;
 };
 
-/// @brief Kernel language.
+/// @brief Kernel language. `CM` is reserved: it is not tested until the first CM kernel exists, use `OCL`.
 enum class KernelLanguage : uint8_t { OCL, CM };
 
 /// @brief One kernel (stage) of an operation implementation.
@@ -236,8 +247,8 @@ struct DispatchSpec {
 /**
  * @brief Implements one operation type on GPU.
  *
- * All methods must be thread safe and free of global mutable state. Except capture_attrs(), methods only see
- * NodeView / RuntimeView so that an implementation can be recreated after a compiled model is imported from cache.
+ * All methods must be thread safe and free of global mutable state. Methods only see NodeView / RuntimeView so that
+ * an implementation can be recreated after a compiled model is imported from cache.
  */
 class IGpuKernelProvider {
 public:
@@ -250,19 +261,18 @@ public:
     /// the operation (it is stored in exported blobs and checked on import).
     virtual std::string content_hash() const = 0;
 
-    /// @brief Captures operation attributes into a serializable map. Only called at compile time.
-    /// Supported value types: bool, int32_t, int64_t, uint32_t, uint64_t, float, double, std::string,
-    /// ov::element::Type, std::vector of int32_t / int64_t / uint64_t / float / double / std::string and
-    /// std::vector<uint8_t> (opaque bytes for provider-defined structured attributes).
-    virtual ov::AnyMap capture_attrs(const ov::Node& node) const = 0;
-
     /// @brief Returns true if this provider can execute the node on the device described in `view`.
     virtual bool validate(const NodeView& view) const = 0;
 
     /// @brief Output descriptors computed from input descriptors (must not depend on input values).
+    /// `view.outputs` is empty; `view.provider_id`, `view.attrs`, `view.inputs` and `view.device` are valid. Dynamic
+    /// input dimensions are reported as -1.
     virtual std::vector<TensorDesc> infer_outputs(const NodeView& view) const = 0;
 
     /// @brief Inputs whose values must be copied to the host before each execution (small tensors only).
+    /// @note Cost: the plugin waits for the producers of these inputs (strm.finish() unless the copy is already
+    /// blocking) and performs a device -> host transfer before every execution, so the stream is synchronized once per
+    /// execution. Keep the list short and the tensors tiny.
     virtual std::vector<uint32_t> host_read_inputs(const NodeView& /*view*/) const {
         return {};
     }

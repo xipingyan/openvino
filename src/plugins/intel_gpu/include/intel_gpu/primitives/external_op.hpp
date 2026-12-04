@@ -43,8 +43,8 @@ struct external_op : public primitive_base<external_op> {
     /// does not affect hashing or comparison)
     std::vector<std::string> fused_names;
 
-    /// @brief Encodes attributes. Supported value types: bool, i32, i64, u32, u64, f32, f64, std::string,
-    /// ov::element::Type and std::vector of i32 / i64 / u64 / f32. Throws for other types.
+    /// @brief Encodes attributes. Accepts exactly the canonical attribute types listed in
+    /// openvino/runtime/extension/op_attributes.hpp and throws for any other type.
     static std::string encode_attrs(const ov::AnyMap& attrs);
     static ov::AnyMap decode_attrs(const std::string& blob);
 

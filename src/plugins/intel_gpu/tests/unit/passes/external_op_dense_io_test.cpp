@@ -44,9 +44,6 @@ public:
     std::string content_hash() const override {
         return "dense-io-test-1";
     }
-    ov::AnyMap capture_attrs(const ov::Node&) const override {
-        return {};
-    }
     bool validate(const NodeView& view) const override {
         return view.inputs.size() == 1 && view.inputs[0].type == ov::element::f32;
     }
@@ -101,6 +98,74 @@ public:
 
 private:
     TestBinder m_binder;
+};
+
+// A copy provider that records the views it gets in infer_outputs().
+class InferProbeProvider final : public IGpuKernelProvider {
+public:
+    std::string provider_id() const override {
+        return "InferProbe@test";
+    }
+    std::string content_hash() const override {
+        return "infer-probe-test-1";
+    }
+    bool validate(const NodeView& view) const override {
+        return m_copy.validate(view);
+    }
+    std::vector<TensorDesc> infer_outputs(const NodeView& view) const override {
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_views.push_back(view);
+        }
+        return m_copy.infer_outputs(view);
+    }
+    std::vector<StageSpec> make_stages(const NodeView& view) const override {
+        return m_copy.make_stages(view);
+    }
+    void dispatch(uint32_t stage_idx, const RuntimeView& view, DispatchSpec& out) const override {
+        m_copy.dispatch(stage_idx, view, out);
+    }
+
+    std::vector<NodeView> views() const {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_views;
+    }
+
+private:
+    CopyProvider m_copy;
+    mutable std::mutex m_mutex;
+    mutable std::vector<NodeView> m_views;
+};
+
+class InferProbeBinder final : public IGpuExtensionBinder_v1 {
+public:
+    explicit InferProbeBinder(std::shared_ptr<const IGpuKernelProvider> provider) : m_provider(std::move(provider)) {}
+    bool bind_kernels(IGpuKernelRegistry& registry) const override {
+        return registry.register_provider(ov::DiscreteTypeInfo{"InferProbe", "test"}, m_provider);
+    }
+    bool bind_passes(IGpuPassRegistry&) const override {
+        return true;
+    }
+
+private:
+    std::shared_ptr<const IGpuKernelProvider> m_provider;
+};
+
+class InferProbeExtension final : public ov::KernelProviderExtension {
+public:
+    explicit InferProbeExtension(std::shared_ptr<const IGpuKernelProvider> provider) : m_binder(std::move(provider)) {}
+    const char* get_target_device() const noexcept override {
+        return "GPU";
+    }
+    const void* query_interface(const char* interface_id, uint32_t version) const noexcept override {
+        if (interface_id && std::string(interface_id) == kGpuExtensionBinderV1Id && version == kGpuExtensionBinderV1Version) {
+            return static_cast<const IGpuExtensionBinder_v1*>(&m_binder);
+        }
+        return nullptr;
+    }
+
+private:
+    InferProbeBinder m_binder;
 };
 
 // With `has_conv`, the topology contains a convolution with id "conv" that is forced to the OpenCL implementation.
@@ -230,4 +295,119 @@ TEST(extension_registry, binding_failure_is_recorded_and_not_thrown) {
     const auto healthy = ov::intel_gpu::GpuExtensionRegistry::create({std::make_shared<TestExtension>()});
     ASSERT_NE(healthy, nullptr);
     EXPECT_TRUE(healthy->errors().empty());
+}
+
+// The attribute blob accepts exactly the canonical attribute types of openvino/runtime/extension/op_attributes.hpp.
+TEST(external_op_attrs, non_canonical_types_are_rejected) {
+    const std::vector<std::pair<std::string, ov::Any>> unsupported = {{"i32", int32_t{1}},
+                                                                      {"u32", uint32_t{1}},
+                                                                      {"u64", uint64_t{1}},
+                                                                      {"f32", 1.5f},
+                                                                      {"type", ov::element::f16},
+                                                                      {"i32s", std::vector<int32_t>{1}},
+                                                                      {"u64s", std::vector<uint64_t>{1}},
+                                                                      {"f32s", std::vector<float>{1.5f}},
+                                                                      {"bytes", std::vector<uint8_t>{1}}};
+    for (const auto& [name, value] : unsupported) {
+        try {
+            external_op::encode_attrs({{name, value}});
+            ADD_FAILURE() << "attribute '" << name << "' is accepted";
+        } catch (const ov::Exception& e) {
+            EXPECT_NE(std::string(e.what()).find("'" + name + "'"), std::string::npos) << e.what();
+        }
+    }
+}
+
+TEST(external_op_attrs, canonical_types_round_trip) {
+    const ov::AnyMap attrs = {{"flag", true},
+                              {"i64", int64_t{-9000000000}},
+                              {"f64", 0.1},
+                              {"text", std::string("abc")},
+                              {"i64s", std::vector<int64_t>{-1, 7, 9000000000}},
+                              {"f64s", std::vector<double>{0.25, 1e-300}},
+                              {"texts", std::vector<std::string>{"x", "", "yz"}}};
+    const auto blob = external_op::encode_attrs(attrs);
+    const auto decoded = external_op::decode_attrs(blob);
+    ASSERT_EQ(decoded.size(), attrs.size());
+    EXPECT_EQ(decoded.at("flag").as<bool>(), true);
+    EXPECT_EQ(decoded.at("i64").as<int64_t>(), int64_t{-9000000000});
+    EXPECT_EQ(decoded.at("f64").as<double>(), 0.1);
+    EXPECT_EQ(decoded.at("text").as<std::string>(), "abc");
+    EXPECT_EQ(decoded.at("i64s").as<std::vector<int64_t>>(), (std::vector<int64_t>{-1, 7, 9000000000}));
+    EXPECT_EQ(decoded.at("f64s").as<std::vector<double>>(), (std::vector<double>{0.25, 1e-300}));
+    EXPECT_EQ(decoded.at("texts").as<std::vector<std::string>>(), (std::vector<std::string>{"x", "", "yz"}));
+    // The blob is the source of truth for hashing and the model cache: encoding the decoded attributes is identical
+    EXPECT_EQ(external_op::encode_attrs(decoded), blob);
+}
+
+namespace {
+
+void expect_infer_views_have_device_and_no_outputs(engine& engine, const std::vector<NodeView>& views) {
+    ASSERT_FALSE(views.empty());
+    const auto& info = engine.get_device_info();
+    for (const auto& view : views) {
+        EXPECT_EQ(view.provider_id, "InferProbe@test");
+        EXPECT_EQ(view.inputs.size(), 1u);
+        EXPECT_TRUE(view.outputs.empty());
+        EXPECT_FALSE(view.device.device_name.empty());
+        EXPECT_EQ(view.device.device_name, info.dev_name);
+        EXPECT_EQ(view.device.supports_fp16, info.supports_fp16);
+        EXPECT_EQ(view.device.supports_immad, info.supports_immad);
+    }
+}
+
+ExecutionConfig make_probe_config(engine& engine, const std::shared_ptr<const IGpuKernelProvider>& provider) {
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_extension_registry(ov::intel_gpu::GpuExtensionRegistry::create({std::make_shared<InferProbeExtension>(provider)}));
+    return config;
+}
+
+}  // namespace
+
+// infer_outputs() gets the device capabilities and no output descriptors (static shapes).
+TEST(external_op_infer_outputs, view_has_device_and_no_outputs_static_shape) {
+    auto& engine = get_test_engine();
+    const auto provider = std::make_shared<InferProbeProvider>();
+    topology topology;
+    topology.add(input_layout("x", {ov::PartialShape{1, 16}, data_types::f32, format::bfyx}));
+    topology.add(external_op("ext", {input_info("x")}, "InferProbe@test", {}, 1, {data_types::f32}, {}));
+
+    network network(engine, topology, make_probe_config(engine, provider));
+    auto x = engine.allocate_memory({ov::PartialShape{1, 16}, data_types::f32, format::bfyx});
+    set_values(x, std::vector<float>(16, 1.0f));
+    network.set_input_data("x", x);
+    network.execute();
+
+    expect_infer_views_have_device_and_no_outputs(engine, provider->views());
+}
+
+// The same on the dynamic shape path, where infer_outputs() runs again for every new input shape.
+TEST(external_op_infer_outputs, view_has_device_and_no_outputs_dynamic_shape) {
+    auto& engine = get_test_engine();
+    const auto provider = std::make_shared<InferProbeProvider>();
+    topology topology;
+    topology.add(input_layout("x", {ov::PartialShape{1, -1}, data_types::f32, format::bfyx}));
+    topology.add(external_op("ext", {input_info("x")}, "InferProbe@test", {}, 1, {data_types::f32}, {}));
+
+    network network(engine, topology, make_probe_config(engine, provider));
+    for (const int64_t n : {16, 24}) {
+        auto x = engine.allocate_memory({ov::PartialShape{1, n}, data_types::f32, format::bfyx});
+        set_values(x, std::vector<float>(static_cast<size_t>(n), 2.0f));
+        network.set_input_data("x", x);
+        auto outputs = network.execute();
+        EXPECT_EQ(outputs.at("ext").get_memory()->get_layout().count(), static_cast<size_t>(n));
+    }
+
+    const auto views = provider->views();
+    expect_infer_views_have_device_and_no_outputs(engine, views);
+    // Both shapes reached infer_outputs(): the last input dimension is seen as 16 and as 24
+    bool saw16 = false;
+    bool saw24 = false;
+    for (const auto& view : views) {
+        saw16 |= view.inputs.at(0).dims == std::vector<int64_t>{1, 16};
+        saw24 |= view.inputs.at(0).dims == std::vector<int64_t>{1, 24};
+    }
+    EXPECT_TRUE(saw16);
+    EXPECT_TRUE(saw24);
 }

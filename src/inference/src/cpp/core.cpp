@@ -72,8 +72,6 @@ Core::Core(const std::filesystem::path& xml_config_file) : _impl(std::make_share
     }
     // Load plugins from the pre-compiled list
     OV_CORE_CALL_STATEMENT(_impl->register_compile_time_plugins();)
-    // Load runtime extensions installed next to OpenVINO (or in OV_RUNTIME_EXTENSIONS_DIR)
-    OV_CORE_CALL_STATEMENT(_impl->discover_runtime_extensions();)
 }
 
 std::map<std::string, Version> Core::get_versions(const std::string& device_name) const {

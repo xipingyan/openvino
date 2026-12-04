@@ -5,7 +5,6 @@
 #include "core_impl.hpp"
 
 #include <filesystem>
-#include <iostream>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -33,6 +32,7 @@
 #include "openvino/runtime/compilation_context.hpp"
 #include "openvino/runtime/device_id_parser.hpp"
 #include "openvino/runtime/extension/kernel_provider_extension.hpp"
+#include "openvino/runtime/extension/op_attributes.hpp"
 #include "openvino/runtime/hsm_format.hpp"
 #include "openvino/runtime/icompiled_model.hpp"
 #include "openvino/runtime/internal_properties.hpp"
@@ -50,7 +50,6 @@
 #include "openvino/util/variant_visitor.hpp"
 #include "openvino/util/xml_parse_utils.hpp"
 #include "ov_plugins.hpp"
-#include "runtime_extension_discovery.hpp"
 #include "shared_context_manager.hpp"
 #ifdef PROXY_PLUGIN_ENABLED
 #    include "openvino/proxy/plugin.hpp"
@@ -58,6 +57,8 @@
 #endif
 
 ov::ICore::~ICore() = default;
+
+ov::KernelProviderExtension::~KernelProviderExtension() = default;
 
 std::vector<ov::Extension::Ptr> ov::ICore::get_extensions_for_device(const std::string&) const {
     return {};
@@ -1889,8 +1890,8 @@ void ov::CoreImpl::set_property_for_device(const ov::AnyMap& config, const std::
     }
 }
 void ov::CoreImpl::add_extensions_unsafe(const std::vector<ov::Extension::Ptr>& exts) const {
-    // Runtime extension libraries are registered once per core: loading the same library again (e.g. automatic
-    // discovery followed by an explicit add_extension) is idempotent.
+    // Runtime extension libraries are registered once per core: loading the same library again through
+    // add_extension is idempotent.
     std::unordered_set<const void*> new_runtime_handles;
     bool added = false;
     for (const auto& ext : exts) {
@@ -1919,35 +1920,6 @@ void ov::CoreImpl::add_extensions_unsafe(const std::vector<ov::Extension::Ptr>& 
     }
 }
 
-void ov::CoreImpl::discover_runtime_extensions() {
-    const auto discovered = ov::runtime_extension_discovery::find_runtime_extension_libraries();
-    // Release builds compile OPENVINO_WARN out; a skipped extension must stay visible to the user.
-    const auto warn = [](const std::string& message) {
-        std::cerr << "[ WARNING ] OpenVINO runtime extension: " << message << std::endl;
-    };
-    for (const auto& message : discovered.warnings) {
-        warn(message);
-    }
-    for (const auto& lib : discovered.libraries) {
-        try {
-            auto so = ov::util::load_shared_object(lib);
-            // Discovery never falls back to the legacy create_extensions entry point.
-            add_extension(ov::detail::load_runtime_extensions(so));
-        } catch (const std::exception& e) {
-            if (discovered.strict) {
-                OPENVINO_THROW("Failed to load runtime extension ",
-                               ov::util::path_to_string(lib),
-                               ": ",
-                               e.what(),
-                               ". Set ",
-                               ov::runtime_extension_discovery::kDisableEnv,
-                               "=1 to disable automatic runtime extension loading.");
-            }
-            warn("skipped " + ov::util::path_to_string(lib) + ": " + e.what());
-        }
-    }
-}
-
 std::vector<ov::Extension::Ptr> ov::CoreImpl::get_extensions_for_device(const std::string& device_name) const {
     const auto base_device = device_name.substr(0, device_name.find('.'));
     std::vector<ov::Extension::Ptr> result;
@@ -1969,103 +1941,6 @@ std::vector<ov::Extension::Ptr> ov::CoreImpl::get_extensions_for_device(const st
 uint64_t ov::CoreImpl::get_extensions_epoch() const {
     return m_extensions_epoch.load();
 }
-
-namespace {
-
-// Sets operation attributes from an AnyMap. Attributes absent from the map keep their default value; the names that
-// were set are recorded so that attributes the operation does not visit can be reported.
-// Integers are passed as int64_t. They are checked against the range of the attribute type instead of wrapping around.
-class AnyMapAttributeReader : public ov::AttributeVisitor {
-public:
-    explicit AnyMapAttributeReader(const ov::AnyMap& attributes) : m_attributes(attributes) {}
-
-    void on_adapter(const std::string& name, ov::ValueAccessor<void>& adapter) override {
-        const auto it = m_attributes.find(name);
-        if (it == m_attributes.end()) {
-            return;
-        }
-        try {
-            set_attribute(adapter, it->second);
-        } catch (const std::exception& e) {
-            OPENVINO_THROW("Cannot set attribute '", name, "': ", e.what());
-        }
-        m_visited.insert(name);
-    }
-
-    std::vector<std::string> unused() const {
-        std::vector<std::string> names;
-        for (const auto& [name, value] : m_attributes) {
-            if (!m_visited.count(name)) {
-                names.push_back(name);
-            }
-        }
-        return names;
-    }
-
-private:
-    template <typename AT>
-    static bool is_adapter_of(const ov::ValueAccessor<void>& adapter) {
-        return adapter.get_type_info() == ov::AttributeAdapter<AT>::get_type_info_static();
-    }
-
-    template <typename AT>
-    static void check_integer(const ov::ValueAccessor<void>& adapter, int64_t value) {
-        OPENVINO_ASSERT(!is_adapter_of<AT>(adapter) || std::in_range<AT>(value),
-                        "value ",
-                        value,
-                        " is out of range [",
-                        static_cast<long long>(std::numeric_limits<AT>::min()),
-                        ", ",
-                        static_cast<unsigned long long>(std::numeric_limits<AT>::max()),
-                        "]");
-    }
-
-    static void check_non_negative(const ov::ValueAccessor<void>& adapter, const std::vector<int64_t>& values) {
-        // Containers of unsigned values are accessed as std::vector<int64_t>
-        const bool unsigned_container = is_adapter_of<ov::Shape>(adapter) || is_adapter_of<ov::Strides>(adapter) ||
-                                        is_adapter_of<ov::Coordinate>(adapter) ||
-                                        is_adapter_of<ov::AxisVector>(adapter);
-        if (unsigned_container) {
-            OPENVINO_ASSERT(std::none_of(values.begin(),
-                                         values.end(),
-                                         [](int64_t v) {
-                                             return v < 0;
-                                         }),
-                            "negative values are not allowed");
-        }
-    }
-
-    static void set_attribute(ov::ValueAccessor<void>& adapter, const ov::Any& value) {
-        if (is_adapter_of<ov::element::Type>(adapter)) {
-            // The adapter accepts a string only: also accept ov::element::Type
-            if (value.is<ov::element::Type>()) {
-                static_cast<ov::ValueAccessor<std::string>&>(adapter).set(
-                    value.as<ov::element::Type>().get_type_name());
-                return;
-            }
-        } else if (value.is<int64_t>()) {
-            const auto v = value.as<int64_t>();
-            check_integer<int8_t>(adapter, v);
-            check_integer<int16_t>(adapter, v);
-            check_integer<int32_t>(adapter, v);
-            check_integer<uint8_t>(adapter, v);
-            check_integer<uint16_t>(adapter, v);
-            check_integer<uint32_t>(adapter, v);
-            check_integer<uint64_t>(adapter, v);
-#if defined(__APPLE__) || defined(__EMSCRIPTEN__)
-            check_integer<size_t>(adapter, v);
-#endif
-        } else if (value.is<std::vector<int64_t>>()) {
-            check_non_negative(adapter, value.as<std::vector<int64_t>>());
-        }
-        adapter.set_as_any(value);
-    }
-
-    const ov::AnyMap& m_attributes;
-    std::unordered_set<std::string> m_visited;
-};
-
-}  // namespace
 
 ov::OutputVector ov::CoreImpl::create_op(const std::string& type,
                                          const std::string& version,
@@ -2091,10 +1966,9 @@ ov::OutputVector ov::CoreImpl::create_op(const std::string& type,
                     " (version ",
                     version,
                     ") is not provided by any extension registered in this ov::Core. If it is implemented by a runtime "
-                    "extension, place the extension library in <OpenVINO library dir>/openvino_extensions or load it "
-                    "with ov::Core::add_extension().");
+                    "extension, load its library with ov::Core::add_extension().");
 
-    AnyMapAttributeReader reader(attributes);
+    ov::AnyMapAttributeReader reader(attributes);
     auto outputs = op_extension->create(inputs, reader);
     const auto unused = reader.unused();
     OPENVINO_ASSERT(unused.empty(),

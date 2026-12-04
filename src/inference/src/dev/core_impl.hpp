@@ -387,12 +387,6 @@ public:
 
     void add_extension(const std::vector<ov::Extension::Ptr>& extensions);
 
-    /**
-     * @brief Loads runtime extension libraries found by automatic discovery
-     * (OV_RUNTIME_EXTENSIONS_DIR or <ov lib dir>/openvino_extensions). Any failure throws.
-     */
-    void discover_runtime_extensions();
-
     std::vector<ov::Extension::Ptr> get_extensions_for_device(const std::string& device_name) const override;
 
     uint64_t get_extensions_epoch() const override;

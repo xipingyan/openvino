@@ -228,17 +228,33 @@ void ProgramBuilder::CreateSingleLayerPrimitive(const std::shared_ptr<ov::Node>&
     GPU_DEBUG_LOG << "Process " << "op::" << op->get_type_info().version_id << "::" << op->get_type_name() << " operation "
                   << "(friendly_name=" << op->get_friendly_name() << ")" << std::endl;
 
+    const auto customLayer = m_custom_layers.find(op->get_type_name());
+    if (customLayer != m_custom_layers.end()) {
+        CreateCustomOp(*this, op, customLayer->second);
+        return;
+    }
+
+    const auto& ext_registry = m_config.get_extension_registry();
     bool is_created = false;
     const ov::NodeTypeInfo* op_type_info = &op->get_type_info();
     while (op_type_info != nullptr) {
-        auto customLayer = m_custom_layers.find(op->get_type_name());
-        if (customLayer != m_custom_layers.end()) {
-            CreateCustomOp(*this, op, customLayer->second);
-            return;
-        }
-
         auto factory_it = factories_map.find(*op_type_info);
         if (factory_it != factories_map.end()) {
+            // The factory was found only through the parent chain: the operation derives from a built-in operation. If a
+            // runtime extension provides a kernel for the exact type, running the inherited built-in implementation would
+            // silently give the extension operation the semantics of its ancestor.
+            if (op_type_info != &op->get_type_info() && ext_registry && ext_registry->find_provider(op->get_type_info())) {
+                OPENVINO_THROW("Operation: ",
+                               op->get_friendly_name(),
+                               " of type ",
+                               op->get_type_name(),
+                               "(",
+                               op->get_type_info().version_id,
+                               ") derives from built-in operation ",
+                               op_type_info->name,
+                               " and has a runtime extension kernel provider. Extension operations must derive directly from "
+                               "ov::op::Op, otherwise the built-in implementation would be used instead of the provider");
+            }
             factory_it->second(*this, op);
             is_created = true;
             break;
@@ -250,7 +266,6 @@ void ProgramBuilder::CreateSingleLayerPrimitive(const std::shared_ptr<ov::Node>&
         // Built-in factories take precedence: a runtime extension kernel provider is only used for operations that have no
         // built-in factory (extension-defined operations). A provider registered for an OpenVINO operation type is never
         // reached; such an operation has to be rewritten into an extension operation by a plugin pass instead.
-        const auto& ext_registry = m_config.get_extension_registry();
         if (ext_registry) {
             if (auto provider = ext_registry->find_provider(op->get_type_info())) {
                 CreateExternalOp(*this, op, provider);

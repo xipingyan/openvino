@@ -8,6 +8,7 @@
 #include "intel_gpu/plugin/program_builder.hpp"
 #include "intel_gpu/runtime/extension_registry.hpp"
 #include "openvino/runtime/extension/gpu_extension_api.hpp"
+#include "openvino/runtime/extension/op_attributes.hpp"
 #include "transformations/rt_info/fused_names_attribute.hpp"
 
 namespace cldnn {
@@ -38,7 +39,7 @@ void CreateExternalOp(ProgramBuilder& p, const std::shared_ptr<ov::Node>& op, co
 
     ext::NodeView view;
     view.provider_id = provider->provider_id();
-    view.attrs = provider->capture_attrs(*op);
+    view.attrs = ov::read_attributes(*op);
     for (size_t i = 0; i < op->get_input_size(); i++) {
         view.inputs.push_back(to_tensor_desc(op->get_input_element_type(i), op->get_input_partial_shape(i)));
     }

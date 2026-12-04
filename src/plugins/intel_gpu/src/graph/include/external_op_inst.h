@@ -56,7 +56,12 @@ public:
     /// @brief Device capabilities exposed to providers.
     static ov::intel_gpu::ext::DeviceCaps get_device_caps(const kernel_impl_params& params);
 
-    /// @brief Compile time view; dynamic dimensions are reported as -1.
+    /// @brief View with provider id, attributes, input descriptors and device capabilities; `outputs` is left empty.
+    /// Used for shape inference, where the output layouts of `params` are not valid yet.
+    static ov::intel_gpu::ext::NodeView make_input_view(const kernel_impl_params& params);
+
+    /// @brief Compile time view: make_input_view() plus the output descriptors of `params`.
+    /// Dynamic dimensions are reported as -1.
     static ov::intel_gpu::ext::NodeView make_node_view(const kernel_impl_params& params);
 };
 
