@@ -59,12 +59,19 @@ TEST(FlashVsrModelSmoke, DitReadCompileAndCache) {
                   << " ms, loaded_from_cache=" << from_cache << std::endl;
         EXPECT_EQ(from_cache, pass == 1);
 
-        size_t external = 0;
+        // The execution graph reports an extension operation with its own type.
+        size_t compiled_bsa = 0, compiled_dbm = 0;
         for (const auto& op : compiled.get_runtime_model()->get_ordered_ops()) {
             const auto& rt = op->get_rt_info();
             auto it = rt.find("layerType");
-            external += it != rt.end() && it->second.as<std::string>() == "external_op";
+            if (it == rt.end()) {
+                continue;
+            }
+            const auto type = it->second.as<std::string>();
+            compiled_bsa += type == "BlockSparseAttention";
+            compiled_dbm += type == "DraftBlockMask";
         }
-        EXPECT_EQ(external, 60u);
+        EXPECT_EQ(compiled_bsa, 30u);
+        EXPECT_EQ(compiled_dbm, 30u);
     }
 }
