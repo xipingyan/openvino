@@ -1,0 +1,188 @@
+// Copyright (C) 2018-2026 Intel Corporation
+// SPDX-License-Identifier: Apache-2.0
+//
+
+// Stage 1 of DraftBlockMask (FlashVSR's generate_draft_block_mask, wan_video_dit.py:116-153):
+// mean-pool a windowed [N, WINDOW_TOKENS, NUM_HEADS*HEAD_DIM] half (or, with K_CACHE_COMPRESSION,
+// int8-packed) tensor over the WINDOW_TOKENS dim, per head -> pooled [N(+out_row_offset),
+// NUM_HEADS, HEAD_DIM] half. Bandwidth-bound: reads the full windowed Q/K, same order of bytes as
+// the main attention op itself. The same kernel entry point is used for Q, K (single-source), and
+// K-cache/K-cur (dual-source), bound to different input/output buffers and dispatch sizes by the
+// host (see DraftBlockMaskPoolGenerator in draft_block_mask.cpp).
+//
+// JIT constants: NUM_HEADS, HEAD_DIM, WINDOW_TOKENS, K_CACHE_COMPRESSION (default 0),
+// HAS_OUT_ROW_OFFSET (default 0)
+// GWS: [N, NUM_HEADS, 1], LWS: [1,1,1].
+//
+// HAS_OUT_ROW_OFFSET: when set, an extra runtime `out_row_offset` arg shifts every write's row
+// index by a constant -- lets a dual-source caller (K-cache then K-cur) pool both sources straight
+// into two slices of ONE shared device `pooled` buffer (cache dispatch at offset 0, cur dispatch at
+// offset num_cache_windows) instead of pooling into two separate buffers and stitching them
+// together on the host. Purely an output-addressing change -- independent of K_CACHE_COMPRESSION
+// (which only affects how `windowed` is read).
+//
+// K_CACHE_COMPRESSION (0=NONE, 1=BY_TOKEN, 2=BY_CHANNEL -- group size GROUP_SIZE, default 16,
+// matching BlockSparseAttentionCacheWriteGenerator's identical convention): this op's persistent
+// K-cache source may be stored int8-packed (1 byte/element, affine uint8 quantization -- see
+// cm_int8_kv_decode.hpp) to save device memory; Q and K-cur are never quantized (only the
+// persistent K-cache ever is, mirroring BlockSparseAttention's identical cache-only-quantization
+// convention), so this flag only ever applies to the KeyCache-source dispatch -- the host picks
+// which compiled kernel variant (K_CACHE_COMPRESSION=0/1/2) to bind to which buffer, same mechanism
+// that already lets this one kernel source serve Q-, K-, and K-cur-pooling.
+//
+// When set, `windowed` is the RAW (unwindowed) `[1, Lk_cache, Hkv, HEAD_DIM+4]` int8-packed cache
+// tensor rather than an externally pre-windowed `[Nk, WINDOW_TOKENS, D_full]` view (see
+// ov::op::internal::DraftBlockMask's class doc comment on why int8-cache K no longer goes through
+// an external reshape). `windowed` is split into two contiguous regions instead of interleaving a
+// widened per-token entry: region A (`[Lk_cache, Hkv, HEAD_DIM]`, token-major/heads-interleaved --
+// byte-identical addressing to the uncompressed case's own `row_base_elems = w*WINDOW_TOKENS*D_full
+// + h*HEAD_DIM`, the SAME for both compressed modes) holds every token's quantized data; region B
+// holds every token's packed (scale, zero-point) half-pair, immediately after region A -- BY_TOKEN's
+// region B is `[Hkv, Lk_cache]`, head-major and TOKEN-CONTIGUOUS within a head; BY_CHANNEL's region
+// B is `[Hkv, Lk_cache/GROUP_SIZE, HEAD_DIM]`, head-major then GROUP-major then CHANNEL-CONTIGUOUS
+// within a group -- same convention as BlockSparseAttentionCacheWriteGenerator's cache writes,
+// which produce this exact buffer (see block_sparse_attention_cache_write.cm and
+// block_sparse_attention_prefill_multisource.cm's identical region-split doc comments). There is no
+// separate k_scale/k_zp parameter; `windowed` carries everything -- only the byte layout within it
+// changed. `lk_cache_raw` (the cache's total physical token-row count, Nk_cache*WINDOW_TOKENS) is a
+// new RUNTIME scalar arg (K_CACHE_COMPRESSION!=0 only) needed only to locate region B's base offset
+// and per-head stride -- a runtime scalar rather than a JIT constant since `windowed`'s own Lk_cache
+// dimension can be declared dynamic on the graph (see block_sparse_attention_cache_write.cm's
+// identical lk_cache rationale). `pooled` (the output) stays half unconditionally either way --
+// only the input side changes. No SLM/barrier work is needed here (GWS=[N,NUM_HEADS,1],
+// LWS=[1,1,1] -- no sibling lanes to cooperate with), just a flat per-row affine decode -- BY_CHANNEL
+// re-reads its per-channel scale/zp vector only once every GROUP_SIZE tokens (WINDOW_TOKENS is
+// always a multiple of GROUP_SIZE -- FlashVSR's own block_s==128 chunking guarantees this) instead
+// of once per token.
+//
+#include <cm/cm.h>
+#include <cm/cmtl.h>
+
+#ifndef ATTR
+#define ATTR [[type("svmptr_t")]]
+#endif
+
+#ifndef K_CACHE_COMPRESSION
+#define K_CACHE_COMPRESSION 0
+#endif
+static_assert(K_CACHE_COMPRESSION == 0 || K_CACHE_COMPRESSION == 1 || K_CACHE_COMPRESSION == 2,
+              "draft_block_mask_pool.cm implements K_CACHE_COMPRESSION 0 (NONE), 1 (BY_TOKEN), or 2 "
+              "(BY_CHANNEL, group size 16, matching BlockSparseAttentionCacheWriteGenerator's "
+              "identical convention).");
+#ifndef GROUP_SIZE
+#define GROUP_SIZE 16
+#endif
+
+#ifndef HAS_OUT_ROW_OFFSET
+#define HAS_OUT_ROW_OFFSET 0
+#endif
+
+// This kernel source is compiled multiple times (Q, K, K-cur -- see DraftBlockMaskPoolGenerator)
+// with a different KERNEL_NAME each time, and the resulting entry points are routinely batched
+// into ONE clBuildProgram call by this plugin's kernel-build infrastructure.
+namespace KERNEL_NAME {
+
+extern "C" _GENX_MAIN_ void KERNEL_NAME(
+#if K_CACHE_COMPRESSION
+    uchar* windowed ATTR,
+#else
+    half* windowed ATTR,
+#endif
+    half* pooled ATTR
+#if HAS_OUT_ROW_OFFSET
+    , uint out_row_offset
+#endif
+#if K_CACHE_COMPRESSION
+    // The cache's total physical token-row count (Nk_cache*block_s), needed to locate region B's
+    // base offset/per-head stride -- see this file's header comment. A RUNTIME scalar (not a JIT
+    // constant): `windowed`'s own Lk_cache dimension can be declared dynamic on the graph, so this
+    // is read fresh every dispatch, same as block_sparse_attention_cache_write.cm's lk_cache.
+    , uint lk_cache_raw
+#endif
+    ) {
+    constexpr uint D_full = NUM_HEADS * HEAD_DIM;
+    uint w = cm_group_id(0);
+    uint h = cm_group_id(1);
+
+    vector<float, HEAD_DIM> acc = 0;
+#if K_CACHE_COMPRESSION == 1
+    // Region A (quantized data): byte-identical addressing to the uncompressed branch below (the
+    // logical D_full/HEAD_DIM pitch) -- see this file's header comment.
+    uint raw_tok_base = w * (uint)WINDOW_TOKENS;
+    uint row_base_elems = raw_tok_base * D_full + h * (uint)HEAD_DIM;
+    // Region B (scale/zp): head-major, TOKEN-CONTIGUOUS within a head -- immediately after region
+    // A's lk_cache_raw*NUM_HEADS*HEAD_DIM bytes, this head's own sub-range starts
+    // lk_cache_raw*4*h bytes in, then +4 bytes per raw cache token.
+    uint region_b_base = lk_cache_raw * D_full;
+    uint region_b_head_stride = lk_cache_raw * 4;
+    uint region_b_off = region_b_base + h * region_b_head_stride + raw_tok_base * 4;
+    for (uint t = 0; t < WINDOW_TOKENS; t++) {
+        uint tok_off = row_base_elems + t * D_full;
+        vector<uchar, HEAD_DIM> raw_row;
+        raw_row.format<int>() = cm_ptr_load<int, HEAD_DIM / 4>((int*)windowed, tok_off * (uint)sizeof(uchar));
+        // Packed scale/zero-point for this raw cache token -- written by
+        // BlockSparseAttentionCacheWriteGenerator's cache-write kernel at the identical region-B
+        // offset (see block_sparse_attention_cache_write.cm).
+        half* meta_ptr = (half*)((uchar*)windowed + region_b_off + t * 4);
+        half scale = meta_ptr[0];
+        half zp = meta_ptr[1];
+        vector<half, HEAD_DIM> row = raw_row - zp;
+        row = cm_mul<half>(row, scale);
+        acc += row;
+    }
+#elif K_CACHE_COMPRESSION == 2
+    // Region A (quantized data): byte-identical addressing to the uncompressed branch below (the
+    // logical D_full/HEAD_DIM pitch) -- see this file's header comment.
+    uint raw_tok_base = w * (uint)WINDOW_TOKENS;
+    uint row_base_elems = raw_tok_base * D_full + h * (uint)HEAD_DIM;
+    // Region B (scale/zp): head-major, then GROUP-major, then CHANNEL-CONTIGUOUS within a group --
+    // immediately after region A's lk_cache_raw*NUM_HEADS*HEAD_DIM bytes, this head's own sub-range
+    // starts (lk_cache_raw/GROUP_SIZE)*HEAD_DIM*4*h bytes in, then +HEAD_DIM*4 bytes per GROUP_SIZE
+    // raw cache tokens.
+    uint region_b_base = lk_cache_raw * D_full;
+    uint region_b_head_stride = (lk_cache_raw / (uint)GROUP_SIZE) * (uint)HEAD_DIM * 4;
+    uint region_b_head_base = region_b_base + h * region_b_head_stride;
+    vector<half, HEAD_DIM> scale_vec, zp_vec;
+    for (uint t = 0; t < WINDOW_TOKENS; t++) {
+        uint tok_off = row_base_elems + t * D_full;
+        vector<uchar, HEAD_DIM> raw_row;
+        raw_row.format<int>() = cm_ptr_load<int, HEAD_DIM / 4>((int*)windowed, tok_off * (uint)sizeof(uchar));
+        // Packed per-channel scale/zero-point, shared across this whole GROUP_SIZE-token group --
+        // written by BlockSparseAttentionCacheWriteGenerator's cache-write kernel at the identical
+        // region-B offset (see block_sparse_attention_cache_write.cm's CACHE_COMPRESSION==2 branch).
+        // Re-read only when crossing into a new group (every GROUP_SIZE tokens, WINDOW_TOKENS is
+        // always a multiple of GROUP_SIZE -- FlashVSR's own block_s==128 chunking guarantees this),
+        // not every token -- the opposite re-read cadence from CACHE_COMPRESSION==1's per-token read.
+        uint raw_tok = raw_tok_base + t;
+        if (t % (uint)GROUP_SIZE == 0) {
+            uint group = raw_tok / (uint)GROUP_SIZE;
+            uint meta_off = region_b_head_base + group * (uint)HEAD_DIM * 4;
+            vector<half, HEAD_DIM * 2> meta_packed;
+            cm_svm_block_read(reinterpret_cast<svmptr_t>((uchar*)windowed + meta_off), meta_packed);
+            scale_vec = meta_packed.select<HEAD_DIM, 2>(0);
+            zp_vec = meta_packed.select<HEAD_DIM, 2>(1);
+        }
+        vector<half, HEAD_DIM> row = raw_row - zp_vec;
+        row = row * scale_vec;
+        acc += row;
+    }
+#else
+    uint row_base_elems = w * (uint)WINDOW_TOKENS * D_full + h * (uint)HEAD_DIM;
+    for (uint t = 0; t < WINDOW_TOKENS; t++) {
+        vector<half, HEAD_DIM> row;
+        row.format<int>() = cm_ptr_load<int, HEAD_DIM / 2>((int*)windowed, (row_base_elems + t * D_full) * (uint)sizeof(half));
+        acc += row;
+    }
+#endif
+    vector<half, HEAD_DIM> out = acc * (1.0f / (float)WINDOW_TOKENS);
+
+#if HAS_OUT_ROW_OFFSET
+    uint out_row = w + out_row_offset;
+#else
+    uint out_row = w;
+#endif
+    uint out_off_elems = (out_row * (uint)NUM_HEADS + h) * (uint)HEAD_DIM;
+    cm_ptr_store<int, HEAD_DIM / 2>((int*)pooled, out_off_elems * (uint)sizeof(half), out.format<int>());
+}
+
+}  // namespace KERNEL_NAME

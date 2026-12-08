@@ -564,6 +564,11 @@ private:
     void do_runtime_skip_scatter_update();
     void do_runtime_skip_lora();
     void do_runtime_skip_resample();
+    // Assign writes into the state variable. reset()/set_state() or a new infer request may update the state
+    // directly without Assign, so the cached Assign output layout may no longer match the variable layout.
+    // An unchanged Assign layout skips the state layout update, therefore this sync is needed.
+    // The cached output layout lives in this primitive_inst and is shared by all infer requests; states are not.
+    void sync_assign_variable_layout();
 };
 
 /*

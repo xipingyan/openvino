@@ -9,6 +9,13 @@ is an independent, extension-agnostic upstream candidate.
 |---|---|---|---|---|
 | B1 | GPU program import: `If` / `Loop` body programs are created with the configuration of the outermost imported program instead of a default `ExecutionConfig` | `intel_gpu/graph/serialization/binary_buffer.hpp`, `primitives/{condition,loop}.hpp`, `src/graph/program.cpp` (`program::load`) | `PairExtensionGpu.{If,Loop}BodyModelCacheRoundTrip` | open, no upstream PR yet |
 | B2 | `program::apply_needed_padding`: for `input_layout` / `mutable_data` producers the reorder reads the output port the consumer is connected to and its layout (wrong result for output port >= 1) | `src/graph/program.cpp` | `PairExtensionGpu.SecondOutputFeedsPaddedConvolution` | open, no upstream PR yet |
+| B3 | `RoPE::visit_attributes` misses `cos_sin_ndims` (silently lost on IR round trip) | `src/common/transformations/src/ov_ops/rotary_positional_embeddings.cpp` | `src/common/transformations/tests/ov_ops/rope_attributes_test.cpp` | local |
+| B4 | GPU: `Assign` state layout not synchronized after shape update | `src/plugins/intel_gpu/src/graph/primitive_inst.cpp`, `include/primitive_inst.h` | `src/plugins/intel_gpu/tests/functional/behavior/infer_request.cpp` | local |
+
+FlashVSR IRs contain `RoPE` serialized with `cos_sin_ndims` and therefore depend on B3: on a released
+OpenVINO without B3 the extension loads but such IRs lose that attribute on read. B4 is a GPU state fix
+carried by this branch for streaming models. Both must be upstreamed and released before FlashVSR can run
+on an unmodified OpenVINO release.
 
 ## O — infrastructure (extension SPI)
 
