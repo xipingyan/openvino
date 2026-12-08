@@ -75,7 +75,7 @@ public:
     ///        history) and cur (this step's own newly-computed K/V) are never physically
     ///        concatenated; the online-softmax accumulation simply visits cache's key/value blocks
     ///        then cur's, sharing one running max/sum/output accumulator (see
-    ///        `src/gpu/kernels/cm/block_sparse_attention_prefill_multisource.cm`).
+    ///        `src/gpu/ve1/kernels/cm/block_sparse_attention_prefill_multisource.cm`).
     ///
     /// \param key_cache/value_cache  [B, Lk_cache, Hkv, E]/[B, Lk_cache, Hkv, Ev] -- cache/history
     ///                                source.

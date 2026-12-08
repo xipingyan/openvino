@@ -73,6 +73,32 @@ class SourcesHashTest(unittest.TestCase):
         (src / "dir/old_name.hpp").rename(src / "dir/new_name.hpp")
         self.assertNotEqual(before, self.sources_hash(src))
 
+    def embed(self, kernel, *include_dirs):
+        out = self.tmp / "out" / "embedded_kernels.hpp"
+        cmd = [sys.executable, str(EMBED_KERNELS), "--out", str(out), "--namespace", "test"]
+        for directory in include_dirs:
+            cmd += ["--include-dir", str(directory)]
+        cmd.append(str(kernel))
+        return subprocess.run(cmd, capture_output=True, text=True), out
+
+    def test_private_kernel_header_is_inlined_once(self):
+        include = self.tmp / "include"
+        self.write_tree(include, [("common.hpp", "#define COMMON 1\n"), ("layout.hpp", '#include "common.hpp"\n#define LAYOUT 1\n')])
+        kernel = self.tmp / "k.cm"
+        kernel.write_text('#include "layout.hpp"\n#include "common.hpp"\n__kernel void KERNEL_NAME() {}\n', encoding="utf-8")
+        result, out = self.embed(kernel, include)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        text = out.read_text(encoding="utf-8")
+        self.assertIn(",".join(str(b) for b in b"#define COMMON 1\n"), text)
+        self.assertNotIn(",".join(str(b) for b in b'#include "'), text)
+
+    def test_unresolved_quoted_include_is_an_error(self):
+        kernel = self.tmp / "k.cm"
+        kernel.write_text('#include "missing.hpp"\n__kernel void KERNEL_NAME() {}\n', encoding="utf-8")
+        result, _ = self.embed(kernel)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("missing.hpp", result.stderr)
+
     def test_extension_tree_hash_is_location_independent_and_complete(self):
         copy = self.tmp / "copy"
         for sub in ("src", "include"):

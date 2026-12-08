@@ -39,7 +39,7 @@ EXT_INCLUDE_ROOTS = [
     EXT_DIR / "include",
     EXT_DIR / "src",
     EXT_DIR / "src" / "gpu",
-    EXT_DIR / "src" / "gpu" / "kernels" / "cm" / "include",
+    EXT_DIR / "src" / "gpu" / "ve1" / "kernels" / "cm" / "include",
 ]
 # Developer API headers of openvino::core::dev (OpenVINO internal operations / transformations).
 DEV_API_INCLUDE_PREFIXES = ("openvino/", "ov_ops/", "transformations/")
