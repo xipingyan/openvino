@@ -23,7 +23,6 @@ public:
     bool validate(const ov::intel_gpu::ext::NodeView& view) const override;
     std::vector<ov::intel_gpu::ext::TensorDesc> infer_outputs(const ov::intel_gpu::ext::NodeView& view) const override;
     std::vector<uint32_t> host_read_inputs(const ov::intel_gpu::ext::NodeView& view) const override;
-    std::vector<uint32_t> mutated_inputs(const ov::intel_gpu::ext::NodeView& view) const override;
     std::vector<ov::intel_gpu::ext::StageSpec> make_stages(const ov::intel_gpu::ext::NodeView& view) const override;
     std::vector<ov::intel_gpu::ext::BufferSpec> internal_buffers(
         const ov::intel_gpu::ext::RuntimeView& view) const override;

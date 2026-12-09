@@ -223,8 +223,7 @@ Kernel rules:
   with the classic locale and enough precision (`format_float`). A different
   define set = a different kernel compile.
 - `gws` must be a multiple of `lws`; guard with `if (i < n)`.
-- Never write to inputs, except the ones returned by `mutated_inputs()` (they must be connected to `Parameter`s and
-  documented in the op spec).
+- Never write to inputs (no in-place mutation in GPU SPI v1).
 - Different dtype needs `half` pragma (`cl_khr_fp16`) and `validate()` must check
   `device.supports_fp16`.
 - Only OpenCL C kernels are built and tested in this tree. The SPI has

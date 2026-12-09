@@ -400,13 +400,6 @@ std::vector<uint32_t> BlockSparseAttentionProvider::host_read_inputs(const NodeV
     return {};
 }
 
-std::vector<uint32_t> BlockSparseAttentionProvider::mutated_inputs(const NodeView& view) const {
-    if (get_config(view).write_to_cache) {
-        return {1, 2};
-    }
-    return {};
-}
-
 std::vector<StageSpec> BlockSparseAttentionProvider::make_stages(const NodeView& view) const {
     const auto c = get_config(view);
     const auto g = get_geometry(view, c);

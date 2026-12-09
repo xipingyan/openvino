@@ -277,13 +277,6 @@ public:
         return {};
     }
 
-    /// @brief Inputs that are written in place by the kernels (e.g. a KV cache updated by the operation). Such inputs
-    /// must be connected directly to Parameters (checked when the node is converted); the caller owns the tensors, so
-    /// the written data is visible to it after the execution. Default: none.
-    virtual std::vector<uint32_t> mutated_inputs(const NodeView& /*view*/) const {
-        return {};
-    }
-
     /// @brief Kernels of the implementation for this node instance.
     virtual std::vector<StageSpec> make_stages(const NodeView& view) const = 0;
 

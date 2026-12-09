@@ -53,8 +53,7 @@ plugin-side passes registered through `IGpuPassRegistry`; they run only for a co
 - Passes run only for a compilation with `ov::internal::enable_runtime_extension`: match only what you fully recognize.
 - `internal_buffers()` depends on shapes / attributes only (no host values).
 - Global work size must be a multiple of the local work size.
-- Kernels must not write their inputs, except the ones a provider declares in `mutated_inputs()`: such inputs must be
-  connected directly to `Parameter`s (checked by the GPU plugin) and the operation spec must document the write.
+- Kernels must not write their inputs: in-place input mutation is not part of the GPU SPI v1.
 
 ## Validation
 
