@@ -33,7 +33,6 @@ on an unmodified OpenVINO release.
 | O11 | Registry binding failures are recorded, not thrown: a broken extension does not affect compilations that do not use extensions | `intel_gpu/runtime/extension_registry.*`, `program_builder.cpp`, `transformations_pipeline.cpp`, `graph/external_op.cpp` |
 | O12 | Dev API `ov::read_attributes(const ov::Node&)`: the one canonical attribute type set (`bool`, `int64_t`, `double`, `std::string`, `std::vector` of `int64_t` / `double` / `std::string`); the GPU `external_op` (attribute blob, model cache) uses it, `IGpuKernelProvider::capture_attrs` is removed | `src/inference/dev_api/openvino/runtime/extension/op_attributes.hpp`, `src/inference/src/dev/op_attributes.cpp`, `src/inference/sources.cmake`, `core_impl.cpp`, `intel_gpu/src/plugin/ops/external_op.cpp`, `intel_gpu/src/graph/external_op.cpp` |
 | O13 | `OV_GPU_EXTENSION_SPI_VERSION`: version of the GPU extension SPI, incremented with every SPI change; lets an extension adapt to the SPI of the previous release | `src/inference/dev_api/openvino/runtime/extension/gpu_extension_api.hpp` |
-| O15 | GPU SPI `IGpuKernelProvider::mutated_inputs()`: inputs written in place by a provider (e.g. a KV cache); the plugin checks they are connected to `Parameter`s and stores them in the `external_op` primitive (hash, compare, serialization) | `gpu_extension_api.hpp`, `intel_gpu/primitives/external_op.hpp`, `src/plugin/ops/external_op.cpp` |
 
 ## Released extensions
 
