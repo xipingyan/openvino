@@ -238,14 +238,21 @@ add_test(NAME ov_ext_version_script
          COMMAND ${Python3_EXECUTABLE} ${OV_EXT_ROOT}/tools/test_version_script.py --cxx ${CMAKE_CXX_COMPILER})
 add_test(NAME ov_ext_exports
          COMMAND ${Python3_EXECUTABLE} ${OV_EXT_ROOT}/tools/check_exports.py --lib $<TARGET_FILE:${TARGET_NAME}>)
+add_test(NAME ov_ext_spi_snapshot
+         COMMAND ${Python3_EXECUTABLE} ${OV_EXT_ROOT}/tools/check_spi_snapshot.py)
 add_test(NAME ov_ext_embed_kernels_hash
          COMMAND ${Python3_EXECUTABLE} ${OV_EXT_ROOT}/tools/test_embed_kernels.py)
 set_tests_properties(ov_ext_op_completeness ov_ext_purity_ext_includes ov_ext_purity_dev_api ov_ext_purity_ov_tree ov_ext_purity_public_api
-                     ov_ext_embed_kernels_hash ov_ext_version_script ov_ext_exports
+                     ov_ext_embed_kernels_hash ov_ext_version_script ov_ext_exports ov_ext_spi_snapshot
                      PROPERTIES LABELS OV_EXT)
-set_tests_properties(ov_ext_version_script ov_ext_exports PROPERTIES SKIP_RETURN_CODE 77)
+set_tests_properties(ov_ext_version_script ov_ext_exports ov_ext_spi_snapshot PROPERTIES SKIP_RETURN_CODE 77)
 set_tests_properties(ov_ext_purity_public_api PROPERTIES SKIP_RETURN_CODE 77)
 
 if(ENABLE_TESTS OR OV_EXT_STANDALONE)
     add_subdirectory(tests)
+endif()
+
+if(TARGET ov_runtime_extension_prev_spi_tests)
+    add_test(NAME ov_ext_prev_spi_tests COMMAND ov_runtime_extension_prev_spi_tests)
+    set_tests_properties(ov_ext_prev_spi_tests PROPERTIES LABELS OV_EXT)
 endif()

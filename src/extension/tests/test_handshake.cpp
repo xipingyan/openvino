@@ -148,7 +148,8 @@ TEST(RuntimeExtensionHandshake, MockOkLoadsAndDestroysPayloadOnce) {
 }
 
 TEST(RuntimeExtensionHandshake, MockFailuresAreReportedAndPayloadIsReleased) {
-    for (const auto* kind : {"ov_next_minor", "ov_prev_major", "abi_major", "abi_minor", "toolchain"}) {
+    for (const auto* kind :
+         {"ov_next_minor", "ov_prev_major", "ov_prev_release", "abi_major", "abi_minor", "toolchain"}) {
         SCOPED_TRACE(kind);
         auto so = ov::util::load_shared_object(mock_library(kind));
         const int before = destroy_count(so);
@@ -167,6 +168,56 @@ TEST(RuntimeExtensionHandshake, MockSmallStructAndEntryErrorNeverTouchPayload) {
         EXPECT_THROW(ov::detail::load_runtime_extensions(so), ov::Exception);
         EXPECT_EQ(destroy_count(so), before);
     }
+}
+
+// N1-d: the library built for the previous release (N-1) and the one built for this release are never mixed: the
+// version window is closed by default, whichever release is the host.
+namespace {
+
+/// A manifest read from a mock library; the library stays loaded until the destructor releases the payload.
+struct LoadedManifest {
+    explicit LoadedManifest(const char* mock_kind) : so(ov::util::load_shared_object(mock_library(mock_kind))) {
+        auto entry = reinterpret_cast<ov_create_runtime_extensions_fn>(
+            ov::util::get_symbol(so, OV_RUNTIME_EXTENSION_ENTRY_NAME));
+        manifest.struct_size = sizeof(manifest);
+        EXPECT_EQ(entry(&manifest), OV_EXT_STATUS_OK);
+    }
+    ~LoadedManifest() {
+        if (manifest.destroy_payload) {
+            manifest.destroy_payload(manifest.extension_payload);
+        }
+    }
+    std::shared_ptr<void> so;
+    OvRuntimeExtensionManifest manifest{};
+};
+
+void validate_as_host(const OvRuntimeExtensionManifest& m, uint32_t host_major, uint32_t host_minor) {
+    ov::detail::validate_runtime_extension_manifest(m,
+                                                    OV_RUNTIME_EXTENSION_ABI_MAJOR,
+                                                    OV_RUNTIME_EXTENSION_ABI_MINOR,
+                                                    host_major,
+                                                    host_minor,
+                                                    0,
+                                                    0,
+                                                    ov_runtime_extension_current_toolchain_flags());
+}
+
+}  // namespace
+
+TEST(RuntimeExtensionHandshake, PrevReleaseManifestMatchesOnlyAPrevReleaseHost) {
+    LoadedManifest prev_library("ov_prev_release");
+    LoadedManifest current_library("ok");
+    const auto& prev = prev_library.manifest;
+    const auto& current = current_library.manifest;
+    EXPECT_EQ(prev.ov_version_major, static_cast<uint32_t>(OV_EXT_PREV_RELEASE_MAJOR));
+    EXPECT_EQ(prev.ov_version_minor, static_cast<uint32_t>(OV_EXT_PREV_RELEASE_MINOR));
+
+    // host = this release
+    EXPECT_THROW(validate_as_host(prev, OPENVINO_VERSION_MAJOR, OPENVINO_VERSION_MINOR), ov::Exception);
+    EXPECT_NO_THROW(validate_as_host(current, OPENVINO_VERSION_MAJOR, OPENVINO_VERSION_MINOR));
+    // host = N-1
+    EXPECT_NO_THROW(validate_as_host(prev, OV_EXT_PREV_RELEASE_MAJOR, OV_EXT_PREV_RELEASE_MINOR));
+    EXPECT_THROW(validate_as_host(current, OV_EXT_PREV_RELEASE_MAJOR, OV_EXT_PREV_RELEASE_MINOR), ov::Exception);
 }
 
 TEST(RuntimeExtensionHandshake, LegacyEntryFallback) {

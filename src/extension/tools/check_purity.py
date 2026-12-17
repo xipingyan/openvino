@@ -9,7 +9,8 @@
                 R14: it does not include GenAI headers (openvino/genai/**).
 --dev-api       R12: the developer API headers (include/openvino/extension/dev) include only OpenVINO public headers and
                 developer API headers of the extension.
---no-version-ifs R9: no OpenVINO version conditionals in the extension sources.
+--no-version-ifs R9: no OpenVINO version conditionals in the extension sources; OV_GPU_EXTENSION_SPI_VERSION (adaptation to
+                the SPI of the previous release) only in src/gpu/binder/.
 --public-api BASE R11: no diff against BASE (a git revision, or 'auto' for the merge-base with master) in the OpenVINO
                 public API paths. Exits with 77 (ctest skip) if BASE cannot be resolved.
 --all           --ov-tree, --ext-includes, --dev-api and --no-version-ifs.
@@ -65,6 +66,8 @@ OV_DEV_API_INCLUDE_PREFIXES = (
     "ov_ops/",
     "transformations/",
 )
+SPI_VERSION_RE = re.compile(r"OV_GPU_EXTENSION_SPI_VERSION")
+SPI_VERSION_ALLOWED_DIR = EXT_DIR / "src" / "gpu" / "binder"
 VERSION_IF_RE = re.compile(r"^\s*#\s*(if|elif|ifdef|ifndef)\b.*OPENVINO_VERSION", re.MULTILINE)
 # R11: OpenVINO public API; new interfaces for the extension go to dev_api, openvino::util or plugin internals.
 PUBLIC_API_PATHS = (
@@ -172,6 +175,11 @@ def check_no_version_ifs() -> list:
         for match in VERSION_IF_RE.finditer(text):
             line = text.count("\n", 0, match.start()) + 1
             errors.append(f"R9 {path.relative_to(OV_ROOT).as_posix()}:{line}: OpenVINO version conditional")
+        if SPI_VERSION_ALLOWED_DIR not in path.parents:
+            for match in SPI_VERSION_RE.finditer(text):
+                line = text.count("\n", 0, match.start()) + 1
+                errors.append(f"R9 {path.relative_to(OV_ROOT).as_posix()}:{line}: OV_GPU_EXTENSION_SPI_VERSION is allowed "
+                              "only in src/gpu/binder/ (adapter layer)")
     return errors
 
 

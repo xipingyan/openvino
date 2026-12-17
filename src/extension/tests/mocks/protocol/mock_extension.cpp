@@ -66,6 +66,11 @@ OPENVINO_EXTENSION_C_API int32_t ov_create_runtime_extensions(OvRuntimeExtension
     m->ov_version_minor += 1;
 #        elif defined(MOCK_KIND_OV_PREV_MAJOR)
     m->ov_version_major -= 1;
+#        elif defined(MOCK_KIND_OV_PREV_RELEASE)
+    // A library built for the previous release N-1 (see mocks/sdk_prev/README.md).
+    m->ov_version_major = OV_EXT_PREV_RELEASE_MAJOR;
+    m->ov_version_minor = OV_EXT_PREV_RELEASE_MINOR;
+    m->ov_version_patch = OV_EXT_PREV_RELEASE_PATCH;
 #        elif defined(MOCK_KIND_ABI_MAJOR)
     m->abi_major += 1;
 #        elif defined(MOCK_KIND_ABI_MINOR)
