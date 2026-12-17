@@ -16,6 +16,7 @@
 #include "openvino/runtime/core.hpp"
 #include "openvino/runtime/extension/op_attributes.hpp"
 #include "openvino/runtime/extension/op_factory.hpp"
+#include "openvino/runtime/internal_properties.hpp"
 
 namespace {
 
@@ -219,6 +220,19 @@ TEST_F(CreateOpTest, UnregisteredOperationThrows) {
 TEST_F(CreateOpTest, OperationsOfAnotherCoreAreNotVisible) {
     ov::Core other;
     OV_EXPECT_THROW(ov::create_op(other, "CreateOpTestOp", "create_op_test", {m_input}), ov::Exception, ::testing::_);
+}
+
+TEST_F(CreateOpTest, RegisteredExtensionsProperty) {
+    const auto extensions = m_core.get_property("", ov::internal::registered_extensions);
+    EXPECT_EQ(extensions.size(), 2u);
+    const auto extension = std::make_shared<ov::OpExtension<CreateOpTestOp>>();
+    ov::Core other;
+    EXPECT_TRUE(other.get_property("", ov::internal::registered_extensions).empty());
+    other.add_extension(extension);
+    const auto other_extensions = other.get_property("", ov::internal::registered_extensions);
+    ASSERT_EQ(other_extensions.size(), 1u);
+    EXPECT_EQ(other_extensions.front(), extension);
+    EXPECT_EQ(m_core.get_property("", ov::internal::registered_extensions).size(), 2u);
 }
 
 TEST_F(CreateOpTest, BuiltinOperationsAreNotServed) {

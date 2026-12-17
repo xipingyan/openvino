@@ -5,7 +5,6 @@
 #include "core_impl.hpp"
 
 #include <filesystem>
-#include <limits>
 #include <memory>
 #include <optional>
 #include <system_error>
@@ -16,23 +15,17 @@
 #include "itt.hpp"
 #include "model_reader.hpp"
 #include "openvino/core/any.hpp"
-#include "openvino/core/attribute_adapter.hpp"
-#include "openvino/core/axis_vector.hpp"
-#include "openvino/core/coordinate.hpp"
 #include "openvino/core/except.hpp"
 #include "openvino/core/model_util.hpp"
 #include "openvino/core/op_extension.hpp"
 #include "openvino/core/preprocess/pre_post_process.hpp"
-#include "openvino/core/shape.hpp"
 #include "openvino/core/so_extension.hpp"
-#include "openvino/core/strides.hpp"
 #include "openvino/core/version.hpp"
 #include "openvino/opsets/opset.hpp"
 #include "openvino/pass/manager.hpp"
 #include "openvino/runtime/compilation_context.hpp"
 #include "openvino/runtime/device_id_parser.hpp"
 #include "openvino/runtime/extension/kernel_provider_extension.hpp"
-#include "openvino/runtime/extension/op_attributes.hpp"
 #include "openvino/runtime/hsm_format.hpp"
 #include "openvino/runtime/icompiled_model.hpp"
 #include "openvino/runtime/internal_properties.hpp"
@@ -1645,6 +1638,8 @@ ov::Any ov::CoreImpl::get_property_for_core(const std::string& name) const {
     } else if (name == ov::enable_mmap.name()) {
         const auto flag = m_core_config.get_enable_mmap();
         return decltype(ov::enable_mmap)::value_type(flag);
+    } else if (name == ov::internal::registered_extensions.name()) {
+        return decltype(ov::internal::registered_extensions)::value_type(get_extensions_copy());
     }
 
     OPENVINO_THROW("Exception is thrown while trying to call get_property with unsupported property: '", name, "'");
@@ -1940,46 +1935,6 @@ std::vector<ov::Extension::Ptr> ov::CoreImpl::get_extensions_for_device(const st
 
 uint64_t ov::CoreImpl::get_extensions_epoch() const {
     return m_extensions_epoch.load();
-}
-
-ov::OutputVector ov::CoreImpl::create_op(const std::string& type,
-                                         const std::string& version,
-                                         const ov::OutputVector& inputs,
-                                         const ov::AnyMap& attributes) const {
-    std::shared_ptr<ov::BaseOpExtension> op_extension;
-    for (const auto& ext : get_extensions_copy()) {
-        auto ext_obj = ext;
-        if (auto so_ext = std::dynamic_pointer_cast<ov::detail::SOExtension>(ext_obj)) {
-            ext_obj = so_ext->extension();
-        }
-        if (auto candidate = std::dynamic_pointer_cast<ov::BaseOpExtension>(ext_obj)) {
-            const auto& type_info = candidate->get_type_info();
-            if (type == type_info.name && version == type_info.version_id) {
-                op_extension = std::move(candidate);
-                break;
-            }
-        }
-    }
-    OPENVINO_ASSERT(op_extension,
-                    "Operation ",
-                    type,
-                    " (version ",
-                    version,
-                    ") is not provided by any extension registered in this ov::Core. If it is implemented by a runtime "
-                    "extension, load its library with ov::Core::add_extension().");
-
-    ov::AnyMapAttributeReader reader(attributes);
-    auto outputs = op_extension->create(inputs, reader);
-    const auto unused = reader.unused();
-    OPENVINO_ASSERT(unused.empty(),
-                    "Operation ",
-                    type,
-                    " (version ",
-                    version,
-                    ") has no attribute '",
-                    unused.front(),
-                    "'");
-    return outputs;
 }
 
 std::vector<ov::Extension::Ptr> ov::CoreImpl::get_extensions_copy() const {
