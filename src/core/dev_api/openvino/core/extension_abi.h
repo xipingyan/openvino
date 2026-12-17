@@ -16,6 +16,11 @@
  * must not rely on being unloaded (e.g. on static destructors running at unload time). Objects it
  * creates (operations, models, compiled models) may therefore outlive every ov::Core. The payload
  * itself is still released through destroy_payload when the last extension object is released.
+ *
+ * Stability: this header is OpenVINO developer API (no cross-release compatibility promise), except that the
+ * first six manifest fields (struct_size, abi_major, abi_minor, ov_version_major, ov_version_minor,
+ * ov_version_patch) and the signature of the entry point are frozen forever, so that the host can always read the
+ * version of any library and report a version mismatch. so_extension.cpp enforces this with static_assert.
  */
 
 #pragma once

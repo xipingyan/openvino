@@ -4,10 +4,32 @@
 
 #include "openvino/core/so_extension.hpp"
 
+#include <cstddef>
 #include <sstream>
+#include <type_traits>
 
 #include "openvino/core/except.hpp"
 #include "openvino/core/version.hpp"
+
+// The manifest prefix and the ABI 1.0 size are frozen (see extension_abi.h): the host must be able to read the
+// version fields of a library built against any OpenVINO release.
+static_assert(std::is_standard_layout<OvRuntimeExtensionManifest>::value, "Manifest must be standard layout");
+static_assert(offsetof(OvRuntimeExtensionManifest, struct_size) == 0 &&
+                  offsetof(OvRuntimeExtensionManifest, abi_major) == 4 &&
+                  offsetof(OvRuntimeExtensionManifest, abi_minor) == 8 &&
+                  offsetof(OvRuntimeExtensionManifest, ov_version_major) == 12 &&
+                  offsetof(OvRuntimeExtensionManifest, ov_version_minor) == 16 &&
+                  offsetof(OvRuntimeExtensionManifest, ov_version_patch) == 20,
+              "The first six manifest fields are frozen");
+static_assert(sizeof(decltype(OvRuntimeExtensionManifest::struct_size)) == 4 &&
+                  sizeof(decltype(OvRuntimeExtensionManifest::abi_major)) == 4 &&
+                  sizeof(decltype(OvRuntimeExtensionManifest::abi_minor)) == 4 &&
+                  sizeof(decltype(OvRuntimeExtensionManifest::ov_version_major)) == 4 &&
+                  sizeof(decltype(OvRuntimeExtensionManifest::ov_version_minor)) == 4 &&
+                  sizeof(decltype(OvRuntimeExtensionManifest::ov_version_patch)) == 4,
+              "The first six manifest fields are 32-bit");
+static_assert(sizeof(void*) != 8 || OV_RUNTIME_EXTENSION_MANIFEST_V1_0_SIZE == 80,
+              "The ABI 1.0 manifest size is frozen");
 
 ov::detail::SOExtension::~SOExtension() {
     m_ext.reset();

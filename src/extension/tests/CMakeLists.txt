@@ -17,7 +17,7 @@ foreach(kind IN LISTS OV_EXT_MOCK_KINDS)
     set(mock_target ov_runtime_ext_mock_${kind_lower})
     add_library(${mock_target} MODULE ${CMAKE_CURRENT_SOURCE_DIR}/mocks/protocol/mock_extension.cpp)
     target_compile_definitions(${mock_target} PRIVATE MOCK_KIND_${kind})
-    target_link_libraries(${mock_target} PRIVATE openvino::runtime)
+    target_link_libraries(${mock_target} PRIVATE openvino::runtime openvino::core::dev)
     set_target_properties(${mock_target} PROPERTIES
         LIBRARY_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/mocks
         RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/mocks)
