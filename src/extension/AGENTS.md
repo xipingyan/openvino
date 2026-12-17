@@ -17,6 +17,7 @@ Scope: everything under `src/extension/`. Read [README.md](README.md) and
 | R8 | Kernel sources handed to the plugin are self-contained (a quoted `#include` fails the build) and name the kernel `KERNEL_NAME`. | `cmake/embed_kernels.py` fails the build |
 | R9 | No OpenVINO version conditionals on master (`#if OPENVINO_VERSION...`). Release adaptation happens only on release branches, see skill `ov-runtime-extension-release`. | grep |
 | R10 | Providers and passes hold no global mutable state (several `ov::Core` objects may coexist). | review + lifecycle tests |
+| R11 | OpenVINO public API is unchanged: no diff in `src/core/include`, `src/inference/include`, `src/bindings/c/include`, `src/bindings/python/src/openvino` relative to the merge-base. New interfaces go to `src/core/dev_api`, `src/inference/dev_api`, `openvino::util` or plugin internals (the C ABI handshake headers are core dev API). | `check_purity.py --public-api <base>` |
 
 ## Changes outside `src/extension/`
 

@@ -27,7 +27,7 @@ flowchart LR
    library is registered in that `ov::Core` object only. A failure is reported
    as an `ov::Exception` from `add_extension`.
 2. `ov_create_runtime_extensions` returns a manifest
-   (`openvino/core/extension_abi.h`). The loader validates struct size, C ABI
+   (`openvino/core/extension_abi.h`, core dev API). The loader validates struct size, C ABI
    version, toolchain flags, OpenVINO version window and payload, then pins the
    library (`RTLD_NODELETE`) so objects created by it stay valid for the process
    lifetime.

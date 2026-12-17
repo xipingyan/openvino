@@ -129,16 +129,21 @@ install(TARGETS ${TARGET_NAME}
 if(OV_EXT_STANDALONE)
     enable_testing()
 endif()
+set(OV_EXT_PUBLIC_API_BASE "auto" CACHE STRING "Git revision the R11 public API check compares with ('auto': merge-base with master)")
 add_test(NAME ov_ext_op_completeness
          COMMAND ${Python3_EXECUTABLE} ${OV_EXT_ROOT}/tools/check_op_completeness.py)
 add_test(NAME ov_ext_purity_ext_includes
          COMMAND ${Python3_EXECUTABLE} ${OV_EXT_ROOT}/tools/check_purity.py --ext-includes --no-version-ifs)
 add_test(NAME ov_ext_purity_ov_tree
          COMMAND ${Python3_EXECUTABLE} ${OV_EXT_ROOT}/tools/check_purity.py --ov-tree)
+add_test(NAME ov_ext_purity_public_api
+         COMMAND ${Python3_EXECUTABLE} ${OV_EXT_ROOT}/tools/check_purity.py --public-api ${OV_EXT_PUBLIC_API_BASE})
 add_test(NAME ov_ext_embed_kernels_hash
          COMMAND ${Python3_EXECUTABLE} ${OV_EXT_ROOT}/tools/test_embed_kernels.py)
-set_tests_properties(ov_ext_op_completeness ov_ext_purity_ext_includes ov_ext_purity_ov_tree ov_ext_embed_kernels_hash
+set_tests_properties(ov_ext_op_completeness ov_ext_purity_ext_includes ov_ext_purity_ov_tree ov_ext_purity_public_api
+                     ov_ext_embed_kernels_hash
                      PROPERTIES LABELS OV_EXT)
+set_tests_properties(ov_ext_purity_public_api PROPERTIES SKIP_RETURN_CODE 77)
 
 if(ENABLE_TESTS OR OV_EXT_STANDALONE)
     add_subdirectory(tests)

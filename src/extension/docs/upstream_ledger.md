@@ -15,13 +15,13 @@ is an independent, extension-agnostic upstream candidate.
 | Id | Change | Files |
 |---|---|---|
 | O1 | Pin a shared object for the process lifetime | `src/common/util/include/openvino/util/shared_object.hpp`, `src/common/util/src/os/{lin,win}/*shared_object_loader.cpp` |
-| O2 | Runtime extension C ABI + export macro | `src/core/include/openvino/core/extension_abi.h`, `runtime_extension.hpp`, `public_headers.cmake` |
+| O2 | Runtime extension C ABI + export macro (core dev API; the first six manifest fields are frozen, enforced by `static_assert` in `so_extension.cpp`) | `src/core/dev_api/openvino/core/extension_abi.h`, `runtime_extension.hpp`, `dev_headers.cmake` |
 | O3 | Handshake, validation, legacy fallback | `src/core/dev_api/openvino/core/so_extension.hpp`, `src/core/src/so_extension.cpp` |
 | O4 | Device extensions in Core; extensions are loaded only through `Core::add_extension` (no implicit loading) | `core_impl.*`, `src/inference/src/cpp/core.cpp`, `icore.hpp` |
 | O5 | Device extension dev API | `src/inference/dev_api/openvino/runtime/extension/{kernel_provider_extension,gpu_extension_api}.hpp` |
 | O6 | GPU: registry, `external_op` primitive + ocl_v2 impl, ProgramBuilder fallback, PRE/POST passes | `src/plugins/intel_gpu/**` (`extension_registry.*`, `external_op*`, `plugin.cpp`, `program_builder.*`, `transformations_pipeline.cpp`, `execution_config.*`); execution graph reports the extension op type, provider, attributes and fused names (`graph.cpp`, `external_op.hpp` `fused_names`) |
 | O7 | Build option | `cmake/features.cmake` (`ENABLE_OV_RUNTIME_EXTENSION`), `src/CMakeLists.txt` |
-| O8 | Dev API `ov::create_op` | `src/inference/dev_api/openvino/runtime/extension/op_factory.hpp`, `core.cpp`, `core_impl.*`, one `friend` line in `core.hpp` |
+| O8 | Dev API `ov::create_op`, reading the core property `ov::internal::registered_extensions` | `src/inference/dev_api/openvino/runtime/extension/op_factory.hpp`, `src/inference/src/dev/op_factory.cpp`, `internal_properties.hpp`, `core_impl.cpp` (`get_property_for_core`) |
 | O9 | Opt-in property for extension passes `ov::internal::enable_runtime_extension` (`ENABLE_RUNTIME_EXTENSION`), GPU option and caching property | `internal_properties.hpp`, `intel_gpu/runtime/options.inl`, `plugin.cpp` (`get_caching_properties`), `transformations_pipeline.cpp` |
 | O10 | `program_node::requires_dense_io()` trait (replaces `is_type<external_op>` checks) | `src/graph/include/program_node.h`, `add_required_reorders.cpp`, `prepare_buffer_fusing.cpp`, `remove_redundant_reorders.cpp`, `program.cpp` |
 | O11 | Registry binding failures are recorded, not thrown: a broken extension does not affect compilations that do not use extensions | `intel_gpu/runtime/extension_registry.*`, `program_builder.cpp`, `transformations_pipeline.cpp`, `graph/external_op.cpp` |

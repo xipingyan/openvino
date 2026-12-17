@@ -7,7 +7,9 @@
 --ov-tree       R1: OpenVINO sources outside src/extension do not reference the extension.
 --ext-includes  R3/R5: the extension includes only public / dev API OpenVINO headers and its own headers.
 --no-version-ifs R9: no OpenVINO version conditionals in the extension sources.
---all           everything above.
+--public-api BASE R11: no diff against BASE (a git revision, or 'auto' for the merge-base with master) in the OpenVINO
+                public API paths. Exits with 77 (ctest skip) if BASE cannot be resolved.
+--all           --ov-tree, --ext-includes and --no-version-ifs.
 """
 
 import argparse
@@ -45,6 +47,15 @@ EXT_INCLUDE_ROOTS = [
 DEV_API_INCLUDE_PREFIXES = ("openvino/", "ov_ops/", "transformations/")
 GENERATED_HEADERS = {"embedded_kernels.hpp"}
 VERSION_IF_RE = re.compile(r"^\s*#\s*(if|elif|ifdef|ifndef)\b.*OPENVINO_VERSION", re.MULTILINE)
+# R11: OpenVINO public API; new interfaces for the extension go to dev_api, openvino::util or plugin internals.
+PUBLIC_API_PATHS = (
+    "src/core/include",
+    "src/inference/include",
+    "src/bindings/c/include",
+    "src/bindings/python/src/openvino",
+)
+SKIP_RETURN_CODE = 77
+AUTO_BASE_REFS = ("upstream/master", "origin/master", "master")
 
 
 def list_files(root: Path):
@@ -124,17 +135,44 @@ def check_no_version_ifs() -> list:
     return errors
 
 
+def git_output(*args: str):
+    try:
+        return subprocess.run(["git", *args], cwd=OV_ROOT, check=True, capture_output=True, text=True).stdout.strip()
+    except (OSError, subprocess.CalledProcessError):
+        return None
+
+
+def check_public_api(base: str):
+    """Returns the list of errors, or None if the base revision cannot be resolved."""
+    if base == "auto":
+        # A local master is often stale; prefer the remote-tracking refs.
+        base = next(filter(None, (git_output("merge-base", "HEAD", ref) for ref in AUTO_BASE_REFS)), None)
+    if not base or git_output("rev-parse", "--verify", "--quiet", base + "^{commit}") is None:
+        return None
+    changed = git_output("diff", "--name-only", base, "--", *PUBLIC_API_PATHS)
+    if changed is None:
+        return None
+    return [f"R11 {name}: OpenVINO public API changed relative to {base[:10]}" for name in changed.splitlines()]
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--ov-tree", action="store_true")
     parser.add_argument("--ext-includes", action="store_true")
     parser.add_argument("--no-version-ifs", action="store_true")
+    parser.add_argument("--public-api", metavar="BASE")
     parser.add_argument("--all", action="store_true")
     args = parser.parse_args()
-    if not (args.ov_tree or args.ext_includes or args.no_version_ifs or args.all):
+    if not (args.ov_tree or args.ext_includes or args.no_version_ifs or args.public_api or args.all):
         args.all = True
 
     errors = []
+    if args.public_api:
+        public_api_errors = check_public_api(args.public_api)
+        if public_api_errors is None:
+            print(f"check_purity: SKIPPED (cannot resolve base '{args.public_api}')")
+            return SKIP_RETURN_CODE
+        errors += public_api_errors
     if args.all or args.ov_tree:
         errors += check_ov_tree()
     if args.all or args.ext_includes:
