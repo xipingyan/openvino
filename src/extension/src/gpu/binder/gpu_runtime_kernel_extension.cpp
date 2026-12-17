@@ -25,7 +25,7 @@ bool GpuExtensionBinder::bind_passes(IGpuPassRegistry& registry) const {
     return ok;
 }
 
-#if OV_GPU_EXTENSION_SPI_VERSION >= 2  // N-1 = 2026.1.0 (SPI 1, placeholder); delete when N-1 leaves the window
+#if OV_GPU_EXTENSION_SPI_VERSION >= 2  // N-1 = 2026.3.0 (SPI 1, placeholder); delete when N-1 leaves the window
 std::string GpuExtensionBinder::content_id() const {
     // kernels::sources_hash covers every file under src/ and include/ (providers and passes included): generated at
     // build time, never written by hand.

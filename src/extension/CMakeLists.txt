@@ -163,25 +163,19 @@ endif()
 # Install: component runtime_extension = the library (next to libopenvino), the developer API headers and the CMake package
 # (find_package(OpenVINORuntimeExtension), target openvino::runtime::extension; the OpenVINO version must match exactly)
 #
-if(OV_EXT_STANDALONE)
+# Same layout as the OpenVINO archive (runtime/lib/<arch>, runtime/include, runtime/cmake): the package of the extension,
+# built standalone against a released developer package, is unpacked over the OpenVINO package and the library lands next to
+# libopenvino. The developer package defines the OV_CPACK_* variables; the fallback is for packages that do not.
+if(DEFINED OV_CPACK_LIBRARYDIR AND NOT OV_CPACK_LIBRARYDIR STREQUAL "")
+    set(OV_EXT_INSTALL_LIBDIR ${OV_CPACK_LIBRARYDIR})
+    set(OV_EXT_INSTALL_BINDIR ${OV_CPACK_RUNTIMEDIR})
+    set(OV_EXT_INSTALL_INCLUDEDIR ${OV_CPACK_INCLUDEDIR})
+    set(OV_EXT_INSTALL_CMAKEDIR ${OV_CPACK_OPENVINO_CMAKEDIR})
+else()
     set(OV_EXT_INSTALL_LIBDIR lib)
     set(OV_EXT_INSTALL_BINDIR bin)
     set(OV_EXT_INSTALL_INCLUDEDIR include)
     set(OV_EXT_INSTALL_CMAKEDIR lib/cmake/OpenVINORuntimeExtension)
-else()
-    set(OV_EXT_INSTALL_LIBDIR ${OV_CPACK_LIBRARYDIR})
-    set(OV_EXT_INSTALL_BINDIR ${OV_CPACK_RUNTIMEDIR})
-    set(OV_EXT_INSTALL_INCLUDEDIR ${OV_CPACK_INCLUDEDIR})
-    if(DEFINED OV_CPACK_OPENVINO_CMAKEDIR)
-        set(OV_EXT_INSTALL_CMAKEDIR ${OV_CPACK_OPENVINO_CMAKEDIR})
-    else()
-        set(OV_EXT_INSTALL_CMAKEDIR runtime/cmake)
-    endif()
-    if(NOT OV_EXT_INSTALL_LIBDIR)
-        set(OV_EXT_INSTALL_LIBDIR runtime/lib/intel64)
-        set(OV_EXT_INSTALL_BINDIR runtime/lib/intel64)
-        set(OV_EXT_INSTALL_INCLUDEDIR runtime/include)
-    endif()
 endif()
 
 install(TARGETS ${TARGET_NAME} EXPORT OpenVINORuntimeExtensionTargets

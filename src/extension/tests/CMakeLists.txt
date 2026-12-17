@@ -14,7 +14,7 @@ set(OV_EXT_MOCK_KINDS OK OV_NEXT_MINOR OV_PREV_MAJOR OV_PREV_RELEASE ABI_MAJOR A
 set(OV_EXT_MOCK_TARGETS)
 
 # The previous release N-1 that mocks/sdk_prev stands for (see mocks/sdk_prev/README.md; placeholder until the real tag exists).
-set(OV_EXT_PREV_RELEASE_VERSION_DEFINITIONS OV_EXT_PREV_RELEASE_MAJOR=2026 OV_EXT_PREV_RELEASE_MINOR=1 OV_EXT_PREV_RELEASE_PATCH=0)
+set(OV_EXT_PREV_RELEASE_VERSION_DEFINITIONS OV_EXT_PREV_RELEASE_MAJOR=2026 OV_EXT_PREV_RELEASE_MINOR=3 OV_EXT_PREV_RELEASE_PATCH=0)
 foreach(kind IN LISTS OV_EXT_MOCK_KINDS)
     string(TOLOWER ${kind} kind_lower)
     set(mock_target ov_runtime_ext_mock_${kind_lower})

@@ -30,12 +30,20 @@ cmake -S . -B build -DENABLE_OV_RUNTIME_EXTENSION=ON
 cmake --build build --target openvino_runtime_extension ov_runtime_extension_tests -j
 ```
 
-Standalone against an OpenVINO developer package of the **same** version:
+Standalone against an OpenVINO developer package of the **same** version (this is how the extension package is built for
+a released OpenVINO; the release must already contain the OpenVINO-side support, see [docs/upstream_ledger.md](docs/upstream_ledger.md)):
 
 ```bash
 cmake -S src/extension -B build_ext -DOpenVINODeveloperPackage_DIR=<ov>/developer_package/cmake
 cmake --build build_ext -j
+cmake --install build_ext --prefix <extension package dir> --component runtime_extension
 ```
+
+The install uses the layout of the OpenVINO archive (`runtime/lib/<arch>`, `runtime/include`, `runtime/cmake`), so the extension
+package is two packages in use: install the OpenVINO package, then unpack the extension package over it. The library lands next to
+`libopenvino`; `find_package(OpenVINORuntimeExtension)` (exact OpenVINO version) provides `openvino::runtime::extension`.
+Verified on Linux: OpenVINO package + separately built extension package, a consumer that links the library, loads it by path and
+runs `ExtScaleAdd` on GPU.
 
 ## Use
 
