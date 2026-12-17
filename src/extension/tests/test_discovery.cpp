@@ -69,10 +69,10 @@ TEST(RuntimeExtensionLoading, CoresAreIndependent) {
     EXPECT_NO_THROW(with_extension.read_model(ir.xml, ir.weights()));
 }
 
-// The directory next to libopenvino is not scanned: neither a usable nor a broken library placed there is loaded, and
-// nothing is reported.
+// The directory of libopenvino (where the extension library is installed) is not scanned: neither a usable nor a broken
+// library placed there is loaded, and nothing is reported.
 TEST(RuntimeExtensionLoading, DefaultDirectoryIsNotScanned) {
-    const auto default_dir = ov::util::get_ov_lib_path() / "openvino_extensions";
+    const auto default_dir = ov::util::get_ov_lib_path();
     const auto ir = serialize(make_scale_add_model());
 
     std::vector<fs::path> placed;

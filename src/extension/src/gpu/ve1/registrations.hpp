@@ -6,7 +6,7 @@
 
 #include <memory>
 
-#include "openvino/op/extension/ve1/ext_scale_add.hpp"
+#include "openvino/extension/dev/ops/ve1/ext_scale_add.hpp"
 #include "openvino/pass/manager.hpp"
 #include "openvino/runtime/extension/gpu_extension_api.hpp"
 #include "ve1/passes/fuse_scale_add.hpp"

@@ -47,6 +47,7 @@ add_executable(${TEST_TARGET}
     ${CMAKE_CURRENT_SOURCE_DIR}/test_discovery.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test_public_op.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test_lifecycle.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/test_loaders.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test_multi_io.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test_derived_op_gpu.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test_ext_scale_add_gpu.cpp)
@@ -56,6 +57,7 @@ add_dependencies(${TEST_TARGET} ${TARGET_NAME} ${OV_EXT_MOCK_TARGETS})
 
 target_compile_definitions(${TEST_TARGET} PRIVATE
     OV_EXT_LIBRARY_PATH="$<TARGET_FILE:${TARGET_NAME}>"
+    OV_EXT_LIBRARY_SONAME="$<TARGET_SONAME_FILE_NAME:${TARGET_NAME}>"
     OV_EXT_MOCK_DIR="${CMAKE_CURRENT_BINARY_DIR}/mocks"
     OV_EXT_MOCK_PREFIX="${CMAKE_SHARED_MODULE_PREFIX}"
     OV_EXT_MOCK_SUFFIX="${CMAKE_SHARED_MODULE_SUFFIX}")
@@ -63,23 +65,43 @@ target_compile_definitions(${TEST_TARGET} PRIVATE
 install(TARGETS ${TEST_TARGET} RUNTIME DESTINATION tests COMPONENT tests EXCLUDE_FROM_ALL)
 
 #
-# Unit tests: white-box tests of the extension sources (no GPU, no extension library required).
+# Developer API test (UT-DEVAPI): uses the developer API header and links the library like a consumer outside this
+# repository does (openvino::runtime::extension); it compiles no extension source and does not use the dev API of OpenVINO.
+#
+set(DEVAPI_TEST_TARGET ov_runtime_extension_devapi_tests)
+add_executable(${DEVAPI_TEST_TARGET} ${CMAKE_CURRENT_SOURCE_DIR}/test_dev_api.cpp)
+target_link_libraries(${DEVAPI_TEST_TARGET} PRIVATE gtest_main openvino::runtime::extension)
+target_compile_definitions(${DEVAPI_TEST_TARGET} PRIVATE OV_EXT_LIBRARY_PATH="$<TARGET_FILE:${TARGET_NAME}>")
+install(TARGETS ${DEVAPI_TEST_TARGET} RUNTIME DESTINATION tests COMPONENT tests EXCLUDE_FROM_ALL)
+
+#
+# Header tests (UT-HDR): every developer API header compiles on its own, with the OpenVINO public headers and the include
+# directory of the developer API only (no src/, no OpenVINO dev API).
+#
+file(GLOB_RECURSE OV_EXT_DEV_API_HEADERS CONFIGURE_DEPENDS ${OV_EXT_ROOT}/include/openvino/extension/dev/*.hpp)
+set(OV_EXT_HDR_SOURCES)
+foreach(header IN LISTS OV_EXT_DEV_API_HEADERS)
+    file(RELATIVE_PATH header_rel ${OV_EXT_ROOT}/include ${header})
+    string(MAKE_C_IDENTIFIER ${header_rel} header_id)
+    set(header_source ${CMAKE_CURRENT_BINARY_DIR}/header_tests/${header_id}.cpp)
+    file(WRITE ${header_source} "#include \"${header_rel}\"\n")
+    list(APPEND OV_EXT_HDR_SOURCES ${header_source})
+endforeach()
+add_library(${TARGET_NAME}_header_tests OBJECT ${OV_EXT_HDR_SOURCES})
+target_include_directories(${TARGET_NAME}_header_tests PRIVATE ${OV_EXT_ROOT}/include)
+target_link_libraries(${TARGET_NAME}_header_tests PRIVATE openvino::runtime)
+# Consumer view: the library symbols are imported (OPENVINO_RUNTIME_EXTENSION_EXPORTS is not defined).
+
+#
+# Unit tests: white-box tests of the extension implementation (no GPU, no extension library required). They link the
+# OBJECT library with the implementation (the same objects as the shared library) and not the shared library, so that a
+# process contains one copy of the operation, provider and pass code.
 #
 set(UNIT_TEST_TARGET ov_runtime_extension_unit_tests)
 add_executable(${UNIT_TEST_TARGET}
-    ${CMAKE_CURRENT_SOURCE_DIR}/test_provider_logic.cpp
-    ${OV_EXT_ROOT}/src/ops/ve1/ext_scale_add.cpp
-    ${OV_EXT_ROOT}/src/gpu/ve1/providers/ext_scale_add_provider.cpp
-    ${OV_EXT_ROOT}/src/gpu/ve1/passes/fuse_scale_add.cpp
-    ${OV_EXT_ROOT}/src/gpu/ve1/passes/fuse_scale_add_relu.cpp)
+    ${CMAKE_CURRENT_SOURCE_DIR}/test_provider_logic.cpp)
 
-target_include_directories(${UNIT_TEST_TARGET} PRIVATE
-    ${OV_EXT_ROOT}/include
-    ${OV_EXT_ROOT}/src
-    ${OV_EXT_ROOT}/src/gpu
-    ${OV_EXT_GENERATED_DIR})
-
-target_link_libraries(${UNIT_TEST_TARGET} PRIVATE gtest_main openvino::runtime openvino::runtime::dev)
-add_dependencies(${UNIT_TEST_TARGET} ${TARGET_NAME}_kernels)
+target_link_libraries(${UNIT_TEST_TARGET} PRIVATE gtest_main ${OBJS_TARGET})
+add_dependencies(${UNIT_TEST_TARGET} ${TARGET_NAME}_kernels ${TARGET_NAME}_header_tests)
 
 install(TARGETS ${UNIT_TEST_TARGET} RUNTIME DESTINATION tests COMPONENT tests EXCLUDE_FROM_ALL)

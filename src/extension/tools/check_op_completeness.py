@@ -14,7 +14,7 @@ BASE_CLASS = "ov::op::Op"
 
 def class_bases(header: str, name: str):
     """Returns the base classes of `class|struct name` declared in the header, or None if it is not found."""
-    match = re.search(rf"\b(?:class|struct)\s+{re.escape(name)}\b\s*(?:final\s*)?:\s*([^{{;]+)\{{", header)
+    match = re.search(rf"\b(?:class|struct)\s+(?:[A-Z][A-Z0-9_]*\s+)?{re.escape(name)}\b\s*(?:final\s*)?:\s*([^{{;]+)\{{", header)
     if not match:
         return None
     return [re.sub(r"^(?:public|protected|private)\s+", "", base.strip()).lstrip(":") for base in match.group(1).split(",")]

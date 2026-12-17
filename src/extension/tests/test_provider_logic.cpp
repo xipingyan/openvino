@@ -6,9 +6,9 @@
 
 #include <gtest/gtest.h>
 
+#include "openvino/extension/dev/ops/ve1/ext_scale_add.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/constant.hpp"
-#include "openvino/op/extension/ve1/ext_scale_add.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/op.hpp"
 #include "openvino/op/parameter.hpp"

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#include "openvino/op/extension/ve1/ext_scale_add.hpp"
+#include "openvino/extension/dev/ops/ve1/ext_scale_add.hpp"
 
 #include "openvino/core/attribute_visitor.hpp"
 

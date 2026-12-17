@@ -4,7 +4,7 @@
    `min_ov`, `devices`, file paths, tests.
 2. **Spec**: `docs/ops/<op>.md` (inputs, outputs, attributes, shape rules,
    devices).
-3. **Op class**: `include/openvino/op/extension/ve<N>/<op>.hpp` and
+3. **Op class**: `include/openvino/extension/dev/ops/ve<N>/<op>.hpp` and
    `src/ops/ve<N>/<op>.cpp`; `OPENVINO_OP("<Type>", "ve<N>")`, derive
    **directly** from `ov::op::Op` (never from a built-in op such as `Relu` or
    `MatMul`: `check_op_completeness.py` rejects it and the GPU plugin throws

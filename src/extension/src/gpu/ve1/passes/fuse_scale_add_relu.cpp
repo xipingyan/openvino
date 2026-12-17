@@ -7,7 +7,7 @@
 #include "openvino/core/except.hpp"
 #include "openvino/core/graph_util.hpp"
 #include "openvino/core/rt_info.hpp"
-#include "openvino/op/extension/ve1/ext_scale_add.hpp"
+#include "openvino/extension/dev/ops/ve1/ext_scale_add.hpp"
 #include "openvino/op/relu.hpp"
 #include "openvino/pass/pattern/op/wrap_type.hpp"
 

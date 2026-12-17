@@ -11,19 +11,19 @@ src/extension/
 ├── AGENTS.md, README.md, ops.yaml
 ├── cmake/                 embed_kernels.py (kernels -> C++ strings + hash), version_script.map
 ├── docs/                  architecture, add_new_op, release_maintenance, upstream_ledger, ops/
-├── include/openvino/op/extension/ve<N>/   op class headers (internal: not installed, not linkable)
+├── include/openvino/extension/dev/   developer API: visibility.hpp, ops/ve<N>/<op>.hpp (installed, linkable)
 ├── src/
-│   ├── extension_entry.cpp                OPENVINO_CREATE_RUNTIME_EXTENSIONS(...)
+│   ├── extension_entry.cpp                OPENVINO_CREATE_RUNTIME_EXTENSIONS + OPENVINO_CREATE_EXTENSIONS
 │   ├── ops/ve<N>/                         op implementations
 │   └── gpu/                               binder/ (framework), ve<N>/ (providers, passes, kernels, registrations.hpp)
 ├── tests/                 handshake, loading, lifecycle, public op, provider logic, GPU
-├── tools/                 check_purity.py, check_op_completeness.py
+├── tools/                 check_purity.py, check_op_completeness.py, check_exports.py, test_version_script.py
 └── .agents/skills/ov-runtime-extension-release/SKILL.md
 ```
 
 ## Build
 
-In-tree (the library is built into `openvino_extensions/` next to `libopenvino`; it is never loaded implicitly, see [Use](#use)):
+In-tree (the library is built into the directory of `libopenvino`; it is never loaded implicitly, see [Use](#use)):
 
 ```bash
 cmake -S . -B build -DENABLE_OV_RUNTIME_EXTENSION=ON
@@ -49,8 +49,18 @@ Extensions are loaded only through `ov::Core::add_extension()`. Nothing is loade
 Loading performs an ABI handshake (OpenVINO version, C ABI version, toolchain).
 A mismatch is reported as an `ov::Exception` with the reason.
 
-The library exports no C++ symbols: other components never include or link the
-op classes. They obtain extension operations through OpenVINO only:
+The library is a `SHARED` library with a SONAME, installed next to `libopenvino` (component `runtime_extension`, CMake
+package `OpenVINORuntimeExtension`, target `openvino::runtime::extension`, the OpenVINO version must match exactly). It exports
+the two entry points (`ov_create_runtime_extensions`, `create_extensions`) and the developer API classes
+`ov::op::extension::ve<N>::*` (headers in `openvino/extension/dev/ops/ve<N>/`, EXPERIMENTAL: guaranteed for the current
+OpenVINO release and N-1 only). Everything else is hidden. Extension operations can be obtained in these ways:
+
+- C++ graph construction with the class: `#include "openvino/extension/dev/ops/ve1/ext_scale_add.hpp"` and link
+  `openvino::runtime::extension`. The consumer's own RPATH (or `LD_LIBRARY_PATH`) must point to the OpenVINO library
+  directory; the RPATH of this library only locates `libopenvino`;
+- loaders that open the library themselves (for example the GenAI extension loader): `dlopen(path)` + `create_extensions` +
+  `ov::Core::add_extension(vector)`; the loader never `dlclose`s the library. A loader may call `ov_create_runtime_extensions`
+  only to read the manifest (version check) and release the payload with `destroy_payload`;
 
 - IR: `core.read_model(...)` of an IR with `version="ve<N>"` operations;
 - C++ graph construction: the dev API `ov::create_op` from

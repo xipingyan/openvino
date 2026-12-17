@@ -8,7 +8,7 @@ ops:
     legacy_aliases: []
     devices: [GPU]
     status: example
-    header: include/openvino/op/extension/ve1/ext_scale_add.hpp
+    header: include/openvino/extension/dev/ops/ve1/ext_scale_add.hpp
     source: src/ops/ve1/ext_scale_add.cpp
     gpu_provider: src/gpu/ve1/providers/ext_scale_add_provider.cpp
     spec: docs/ops/ext_scale_add.md

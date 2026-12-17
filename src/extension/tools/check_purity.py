@@ -5,11 +5,14 @@
 """Checks the dependency red lines of the OpenVINO runtime extension (src/extension/AGENTS.md).
 
 --ov-tree       R1: OpenVINO sources outside src/extension do not reference the extension.
---ext-includes  R3/R5: the extension includes only public / dev API OpenVINO headers and its own headers.
+--ext-includes  R3/R5: the extension includes only public / dev API OpenVINO headers and its own headers;
+                R14: it does not include GenAI headers (openvino/genai/**).
+--dev-api       R12: the developer API headers (include/openvino/extension/dev) include only OpenVINO public headers and
+                developer API headers of the extension.
 --no-version-ifs R9: no OpenVINO version conditionals in the extension sources.
 --public-api BASE R11: no diff against BASE (a git revision, or 'auto' for the merge-base with master) in the OpenVINO
                 public API paths. Exits with 77 (ctest skip) if BASE cannot be resolved.
---all           --ov-tree, --ext-includes and --no-version-ifs.
+--all           --ov-tree, --ext-includes, --dev-api and --no-version-ifs.
 """
 
 import argparse
@@ -26,6 +29,7 @@ SOURCE_SUFFIXES = {".c", ".cc", ".cpp", ".cxx", ".h", ".hpp", ".hxx", ".inl", ".
 OV_TREE_PATTERNS = [
     re.compile(r"ov::op::extension\b"),
     re.compile(r"openvino/op/extension/"),
+    re.compile(r"openvino/extension/dev/"),
     re.compile(r"(?<!\w)src/extension(/|\b(?![.\w]))"),
     re.compile(r"openvino_runtime_extension"),
     re.compile(r"ENABLE_OV_RUNTIME_EXTENSION"),
@@ -46,6 +50,21 @@ EXT_INCLUDE_ROOTS = [
 # Developer API headers of openvino::core::dev (OpenVINO internal operations / transformations).
 DEV_API_INCLUDE_PREFIXES = ("openvino/", "ov_ops/", "transformations/")
 GENERATED_HEADERS = {"embedded_kernels.hpp"}
+# R14: the extension has no dependency on GenAI.
+GENAI_INCLUDE_PREFIX = "openvino/genai/"
+# R12: OpenVINO developer API headers (not public) must not appear in the developer API of the extension.
+DEV_API_HEADER_DIR = EXT_DIR / "include" / "openvino" / "extension" / "dev"
+OV_DEV_API_INCLUDE_PREFIXES = (
+    "openvino/runtime/extension/",
+    "openvino/runtime/icore.hpp",
+    "openvino/runtime/internal_properties.hpp",
+    "openvino/core/extension_abi.h",
+    "openvino/core/runtime_extension.hpp",
+    "openvino/core/so_extension.hpp",
+    "openvino/util/",
+    "ov_ops/",
+    "transformations/",
+)
 VERSION_IF_RE = re.compile(r"^\s*#\s*(if|elif|ifdef|ifndef)\b.*OPENVINO_VERSION", re.MULTILINE)
 # R11: OpenVINO public API; new interfaces for the extension go to dev_api, openvino::util or plugin internals.
 PUBLIC_API_PATHS = (
@@ -114,6 +133,9 @@ def check_ext_includes() -> list:
         for match in INCLUDE_RE.finditer(text):
             kind, header = match.group(1), match.group(2)
             line = text.count("\n", 0, match.start()) + 1
+            if header.startswith(GENAI_INCLUDE_PREFIX):
+                errors.append(f"R14 {rel}:{line}: GenAI header '{header}'")
+                continue
             if header.startswith(FORBIDDEN_INCLUDE_PREFIXES):
                 errors.append(f"R3 {rel}:{line}: plugin internal header '{header}'")
                 continue
@@ -122,6 +144,24 @@ def check_ext_includes() -> list:
             candidates = [path.parent / header] + [root / header for root in EXT_INCLUDE_ROOTS]
             if not any(c.is_file() for c in candidates):
                 errors.append(f"R3 {rel}:{line}: '{header}' is neither an OpenVINO header nor an extension header")
+    return errors
+
+
+def check_dev_api() -> list:
+    errors = []
+    if not DEV_API_HEADER_DIR.is_dir():
+        return errors
+    for path in sorted(DEV_API_HEADER_DIR.rglob("*.hpp")):
+        rel = path.relative_to(OV_ROOT).as_posix()
+        text = read(path)
+        for match in INCLUDE_RE.finditer(text):
+            header = match.group(2)
+            line = text.count("\n", 0, match.start()) + 1
+            if header.startswith("openvino/extension/dev/"):
+                if not (EXT_DIR / "include" / header).is_file():
+                    errors.append(f"R12 {rel}:{line}: '{header}' does not exist")
+            elif not header.startswith("openvino/") and "/" in header or header.startswith(OV_DEV_API_INCLUDE_PREFIXES):
+                errors.append(f"R12 {rel}:{line}: '{header}' is neither an OpenVINO public header nor a developer API header")
     return errors
 
 
@@ -159,11 +199,12 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--ov-tree", action="store_true")
     parser.add_argument("--ext-includes", action="store_true")
+    parser.add_argument("--dev-api", action="store_true")
     parser.add_argument("--no-version-ifs", action="store_true")
     parser.add_argument("--public-api", metavar="BASE")
     parser.add_argument("--all", action="store_true")
     args = parser.parse_args()
-    if not (args.ov_tree or args.ext_includes or args.no_version_ifs or args.public_api or args.all):
+    if not (args.ov_tree or args.ext_includes or args.dev_api or args.no_version_ifs or args.public_api or args.all):
         args.all = True
 
     errors = []
@@ -177,6 +218,8 @@ def main() -> int:
         errors += check_ov_tree()
     if args.all or args.ext_includes:
         errors += check_ext_includes()
+    if args.all or args.dev_api:
+        errors += check_dev_api()
     if args.all or args.no_version_ifs:
         errors += check_no_version_ifs()
 

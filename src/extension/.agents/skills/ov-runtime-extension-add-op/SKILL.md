@@ -25,7 +25,7 @@ modify an existing file.
 | 0 | Define the contract (inputs, outputs, attributes, dtypes, devices) | none (design) | yes |
 | 1 | Register in `ops.yaml` | EDIT `src/extension/ops.yaml` | yes |
 | 2 | Write the spec | NEW `src/extension/docs/ops/<op>.md` | yes |
-| 3 | Op class (header + source) | NEW `src/extension/include/openvino/op/extension/ve<N>/<op>.hpp`, NEW `src/extension/src/ops/ve<N>/<op>.cpp` | yes |
+| 3 | Op class (header + source) | NEW `src/extension/include/openvino/extension/dev/ops/ve<N>/<op>.hpp`, NEW `src/extension/src/ops/ve<N>/<op>.cpp` | yes |
 | 4 | Build lists | none: sources, kernels and the hash input are globbed (`CONFIGURE_DEPENDS`) | no |
 | 5 | Register `OpExtension<Op>` | EDIT `src/extension/src/extension_entry.cpp` | yes |
 | 6 | GPU provider | NEW `src/extension/src/gpu/ve1/providers/<op>_provider.{hpp,cpp}` | if GPU |
@@ -64,7 +64,7 @@ entry are relative to `src/extension/` (that is how the checker resolves them):
     legacy_aliases: []
     devices: [GPU]
     status: experimental
-    header: include/openvino/op/extension/ve<N>/<op>.hpp
+    header: include/openvino/extension/dev/ops/ve<N>/<op>.hpp
     source: src/ops/ve<N>/<op>.cpp
     gpu_provider: src/gpu/ve1/providers/<op>_provider.cpp
     spec: docs/ops/<op>.md
@@ -88,13 +88,15 @@ callers (who cannot include the op class, V2 in the design) rely on. Model on
 ## Step 3 - Op class
 
 Files:
-- NEW `src/extension/include/openvino/op/extension/ve<N>/<op>.hpp` (internal
-  header: not installed, not linkable from outside)
+- NEW `src/extension/include/openvino/extension/dev/ops/ve<N>/<op>.hpp` (developer
+  API header: installed and exported; the class carries `OV_RUNTIME_EXTENSION_API`, only `openvino/**` types in the
+  signatures, see R12 / R13; the Linux export patterns are in `cmake/version_script.map`)
 - NEW `src/extension/src/ops/ve<N>/<op>.cpp`
+- `ops.yaml`: `dev_api` defaults to true (the op is exported and `tools/check_exports.py` requires its vtable and typeinfo)
 - optional: legacy alias helper `src/extension/src/ops/legacy_alias.hpp`
   (existing, include only; see the last requirement below)
 
-Example: `src/extension/include/openvino/op/extension/ve1/ext_scale_add.hpp`,
+Example: `src/extension/include/openvino/extension/dev/ops/ve1/ext_scale_add.hpp`,
 `src/extension/src/ops/ve1/ext_scale_add.cpp`.
 
 Requirements:
@@ -305,7 +307,7 @@ Also check `git diff --stat`: adding an op should change only `src/extension/**`
 |---|---|
 | Registry | `src/extension/ops.yaml` |
 | Spec | `src/extension/docs/ops/ext_scale_add.md` |
-| Op class | `src/extension/include/openvino/op/extension/ve1/ext_scale_add.hpp`, `src/extension/src/ops/ve1/ext_scale_add.cpp` |
+| Op class | `src/extension/include/openvino/extension/dev/ops/ve1/ext_scale_add.hpp`, `src/extension/src/ops/ve1/ext_scale_add.cpp` |
 | Entry | `src/extension/src/extension_entry.cpp` |
 | Provider | `src/extension/src/gpu/ve1/providers/ext_scale_add_provider.{hpp,cpp}` |
 | Kernel | `src/extension/src/gpu/ve1/kernels/ocl/ext_scale_add.cl` |

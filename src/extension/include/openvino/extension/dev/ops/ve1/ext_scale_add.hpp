@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "openvino/extension/dev/visibility.hpp"
 #include "openvino/op/op.hpp"
 
 namespace ov::op::extension::ve1 {
@@ -16,8 +17,10 @@ namespace ov::op::extension::ve1 {
  * Output 0: y, same type and shape as x.
  * Attributes: alpha (float, default 1), beta (float, default 0), relu (bool, default false): y = max(y, 0).
  * Devices: GPU only (no CPU evaluate, CPU reports the operation as unsupported).
+ *
+ * EXPERIMENTAL developer API: guaranteed for the current OpenVINO release and the previous one (N-1) only.
  */
-class ExtScaleAdd : public ov::op::Op {
+class OV_RUNTIME_EXTENSION_API ExtScaleAdd : public ov::op::Op {
 public:
     OPENVINO_OP("ExtScaleAdd", "ve1");
 
