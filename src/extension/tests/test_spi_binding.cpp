@@ -85,6 +85,26 @@ TEST(SpiBinding, BindsExpectedProvidersAndPasses) {
     EXPECT_EQ(passes.passes.at("ov_ext.FuseScaleAddRelu"), GpuPassStage::POST_GPU_TRANSFORMATIONS);
 }
 
+// Every binder interface version the extension supports gives the binder; versions above the SPI give nothing.
+TEST(SpiBinding, BinderIsReturnedForEverySupportedVersion) {
+    ov::op::extension::gpu::GpuRuntimeKernelExtension ext;
+    for (uint32_t version = 1; version <= kGpuExtensionBinderV1Version; ++version) {
+        EXPECT_NE(ext.query_interface(kGpuExtensionBinderV1Id, version), nullptr) << "version " << version;
+    }
+    EXPECT_EQ(ext.query_interface(kGpuExtensionBinderV1Id, 0), nullptr);
+}
+
+#if OV_GPU_EXTENSION_SPI_VERSION >= 2
+// N-1 (SPI 1) has no content_id(): this part of the adapter layer exists for the SPI of master only.
+TEST(SpiBinding, ContentIdIsStableAndNotEmpty) {
+    ov::op::extension::gpu::GpuRuntimeKernelExtension first;
+    ov::op::extension::gpu::GpuRuntimeKernelExtension second;
+    const auto id = query_binder(first)->content_id();
+    EXPECT_FALSE(id.empty());
+    EXPECT_EQ(id, query_binder(second)->content_id());
+}
+#endif
+
 // Binding the same binder twice into one registry is a duplicate registration for both SPIs.
 TEST(SpiBinding, SecondBindingIntoTheSameRegistryFails) {
     ov::op::extension::gpu::GpuRuntimeKernelExtension ext;

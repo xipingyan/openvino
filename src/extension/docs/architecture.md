@@ -45,6 +45,13 @@ flowchart LR
 - `Plugin::get_config_for_device()` attaches a frozen `GpuExtensionRegistry`
   (providers by op type / id, passes, content hash) to every
   `ExecutionConfig` used for compile / import / query.
+- The registry is idempotent: a binder reports `content_id()` (binder interface
+  version 2; version 1 binders are still bound, without deduplication) and a
+  binder whose id is already bound is skipped. The same library reaching one
+  `ov::Core` through `add_extension(path)` and through a loader that injects the
+  extension objects is therefore bound once. Different content that registers the same
+  provider id or pass name is still an error; two different library files with
+  the same content give a warning.
 - Transformations: PRE passes run before the GPU pipeline, POST passes just
   before `ResolveNameCollisions`. They run only for a compilation that sets
   `ov::internal::enable_runtime_extension` (`ENABLE_RUNTIME_EXTENSION`, default

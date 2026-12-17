@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <string>
+
 #include "openvino/runtime/extension/gpu_extension_api.hpp"
 #include "openvino/runtime/extension/kernel_provider_extension.hpp"
 
@@ -14,6 +16,12 @@ class GpuExtensionBinder final : public ov::intel_gpu::ext::IGpuExtensionBinder_
 public:
     bool bind_kernels(ov::intel_gpu::ext::IGpuKernelRegistry& registry) const override;
     bool bind_passes(ov::intel_gpu::ext::IGpuPassRegistry& registry) const override;
+#if OV_GPU_EXTENSION_SPI_VERSION >= \
+    2  // N-1 = 2026.1.0 (SPI 1, placeholder) has no content_id(); delete when N-1 leaves the window
+    /// Everything this binder registers is derived from the sources of the library: the same library loaded twice
+    /// (e.g. by path and through a loader) has the same id and is bound once.
+    std::string content_id() const override;
+#endif
 };
 
 /// @brief KernelProviderExtension("GPU") exported by the runtime extension library.
