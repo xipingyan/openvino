@@ -76,9 +76,12 @@ TEST(SpiBinding, BindsExpectedProvidersAndPasses) {
     EXPECT_TRUE(binder->bind_kernels(kernels));
     EXPECT_TRUE(binder->bind_passes(passes));
 
-    EXPECT_EQ(kernels.providers.size(), 1u);
-    EXPECT_EQ(kernels.providers.count("ExtScaleAdd"), 1u);
-    EXPECT_EQ(kernels.provider_ids, (std::set<std::string>{"ExtScaleAdd@ve1"}));
+    EXPECT_EQ(kernels.providers.size(), 3u);
+    for (const char* op : {"ExtScaleAdd", "BlockSparseAttention", "DraftBlockMask"}) {
+        EXPECT_EQ(kernels.providers.count(op), 1u) << op;
+    }
+    EXPECT_EQ(kernels.provider_ids,
+              (std::set<std::string>{"ExtScaleAdd@ve1", "BlockSparseAttention@ve1", "DraftBlockMask@ve1"}));
 
     EXPECT_EQ(passes.passes.size(), 2u);
     EXPECT_EQ(passes.passes.at("ov_ext.FuseScaleAdd"), GpuPassStage::PRE_GPU_TRANSFORMATIONS);
