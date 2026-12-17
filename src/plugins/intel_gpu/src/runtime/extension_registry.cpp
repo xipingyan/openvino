@@ -8,8 +8,45 @@
 #include "openvino/core/so_extension.hpp"
 #include "openvino/pass/manager.hpp"
 #include "openvino/runtime/extension/kernel_provider_extension.hpp"
+#include "openvino/util/log.hpp"
+
+#ifdef _WIN32
+#    ifndef NOMINMAX
+#        define NOMINMAX
+#    endif
+#    include <windows.h>
+#elif defined(__linux__) || defined(__APPLE__)
+#    include <dlfcn.h>
+#endif
 
 namespace ov::intel_gpu {
+
+namespace {
+
+/// Base address of the module (shared object) that contains the code of the object, or nullptr if unknown. Used only to
+/// tell two copies of the same runtime extension apart in a diagnostic.
+const void* module_of(const void* object) {
+    if (object == nullptr) {
+        return nullptr;
+    }
+    // The vtable of a polymorphic object lives in the module that defines the class.
+    const void* vtable = *reinterpret_cast<const void* const*>(object);
+#ifdef _WIN32
+    HMODULE module = nullptr;
+    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCWSTR>(vtable), &module)) {
+        return module;
+    }
+    return nullptr;
+#elif defined(__linux__) || defined(__APPLE__)
+    Dl_info info{};
+    return dladdr(vtable, &info) != 0 ? info.dli_fbase : nullptr;
+#else
+    (void)vtable;
+    return nullptr;
+#endif
+}
+
+}  // namespace
 
 ext::GpuArch to_ext_gpu_arch(cldnn::gpu_arch arch) {
     switch (arch) {
@@ -61,17 +98,41 @@ GpuExtensionRegistry::Ptr GpuExtensionRegistry::create(const std::vector<ov::Ext
         }
         // A runtime extension that cannot be bound must not break compilations that do not use it: the failure is
         // recorded and reported by the compilations that need the extension (see GpuExtensionRegistry::errors()).
+        // The current binder version provides content_id(); binders of the base version are bound as they are.
         const void* iface = provider_ext->query_interface(ext::kGpuExtensionBinderV1Id, ext::kGpuExtensionBinderV1Version);
+        const bool has_content_id = iface != nullptr;
+        if (iface == nullptr) {
+            iface = provider_ext->query_interface(ext::kGpuExtensionBinderV1Id, ext::kGpuExtensionBinderV1BaseVersion);
+        }
         if (iface == nullptr) {
             registry->m_errors.push_back(std::string("Runtime extension does not provide ") + ext::kGpuExtensionBinderV1Id + " version " +
-                                         std::to_string(ext::kGpuExtensionBinderV1Version));
+                                         std::to_string(ext::kGpuExtensionBinderV1Version) + " or " + std::to_string(ext::kGpuExtensionBinderV1BaseVersion));
             continue;
         }
-        registry->m_owners.push_back(ext);
         const auto* binder = static_cast<const ext::IGpuExtensionBinder_v1*>(iface);
+        if (has_content_id) {
+            // The same runtime extension can reach one ov::Core through two loaders (e.g. ov::Core::add_extension(path)
+            // and a loader that injects the extension objects): its providers and passes are registered once.
+            const auto content_id = binder->content_id();
+            if (!content_id.empty()) {
+                const auto* module = module_of(binder);
+                const auto inserted = registry->m_content_ids.emplace(content_id, module);
+                if (!inserted.second) {
+                    if (module != nullptr && inserted.first->second != nullptr && module != inserted.first->second) {
+                        OPENVINO_WARN("[GPU] The runtime extension '",
+                                      content_id,
+                                      "' is loaded from two different library files; the first one is used. Load it "
+                                      "from one location only.");
+                    }
+                    continue;
+                }
+            }
+        }
+        registry->m_owners.push_back(ext);
         if (!binder->bind_kernels(*registry)) {
-            registry->m_errors.push_back("Runtime extension failed to register kernel providers (duplicate operation type or provider id: is the same "
-                                         "runtime extension loaded twice from different paths?)");
+            registry->m_errors.push_back("Runtime extension failed to register kernel providers (duplicate operation type or provider id: two "
+                                         "different runtime extensions register the same operation, or the same extension is loaded twice by "
+                                         "a loader that does not provide content_id())");
             continue;
         }
         if (!binder->bind_passes(*registry)) {

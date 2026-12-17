@@ -50,12 +50,18 @@
  * change of the SPI. A runtime extension that supports more than one OpenVINO release selects the code of an older SPI
  * with it (only in the thin adapter layer of the extension, never in operation, provider or pass code).
  */
-#define OV_GPU_EXTENSION_SPI_VERSION 1
+#define OV_GPU_EXTENSION_SPI_VERSION 2
 
 namespace ov::intel_gpu::ext {
 
 inline constexpr const char* kGpuExtensionBinderV1Id = "IGpuExtensionBinder_v1";
-inline constexpr uint32_t kGpuExtensionBinderV1Version = 1u;
+/// Current version of the binder interface (equal to OV_GPU_EXTENSION_SPI_VERSION): the binder provides content_id().
+inline constexpr uint32_t kGpuExtensionBinderV1Version = 2u;
+/// Version of the binder interface without content_id(). The plugin asks for kGpuExtensionBinderV1Version first and
+/// falls back to this version, so binders built for it keep working (they are never deduplicated).
+inline constexpr uint32_t kGpuExtensionBinderV1BaseVersion = 1u;
+static_assert(kGpuExtensionBinderV1Version == OV_GPU_EXTENSION_SPI_VERSION,
+              "the binder interface version follows the SPI version");
 
 // ----------------------------------------------------------------------------------------------------------------
 // Data description
@@ -350,12 +356,21 @@ public:
     virtual bool register_pass(const std::string& name, GpuPassStage stage, GpuPassRegisterFn fn) = 0;
 };
 
-/// @brief Binder returned by KernelProviderExtension::query_interface(kGpuExtensionBinderV1Id, 1).
+/// @brief Binder returned by KernelProviderExtension::query_interface(kGpuExtensionBinderV1Id, version). A binder
+/// returns itself for every version from kGpuExtensionBinderV1BaseVersion to kGpuExtensionBinderV1Version it supports.
 class IGpuExtensionBinder_v1 {
 public:
     virtual ~IGpuExtensionBinder_v1() = default;
     virtual bool bind_kernels(IGpuKernelRegistry& registry) const = 0;
     virtual bool bind_passes(IGpuPassRegistry& registry) const = 0;
+    /// @brief Identifies everything this binder registers (providers and passes). When it is not empty and equal to
+    /// the id of a binder that is already bound in the registry, the plugin skips the binder: the same runtime
+    /// extension reaching one ov::Core through two loaders is registered once. Binders with different ids that register
+    /// the same provider id or pass name are a real conflict and are reported as an error. The empty default opts out
+    /// of the deduplication. Only called on a binder obtained with kGpuExtensionBinderV1Version.
+    virtual std::string content_id() const {
+        return {};
+    }
 };
 
 }  // namespace ov::intel_gpu::ext

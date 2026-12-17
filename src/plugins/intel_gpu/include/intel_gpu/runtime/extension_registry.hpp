@@ -76,6 +76,8 @@ private:
     std::map<std::string, std::shared_ptr<const ext::IGpuKernelProvider>> m_by_id;
     std::vector<std::tuple<std::string, ext::GpuPassStage, ext::GpuPassRegisterFn>> m_passes;
     std::vector<ov::Extension::Ptr> m_owners;
+    /// content_id() of every bound binder, with the module (shared object) that provides it
+    std::map<std::string, const void*> m_content_ids;
 };
 
 }  // namespace ov::intel_gpu
