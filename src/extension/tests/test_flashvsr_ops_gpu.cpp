@@ -334,6 +334,17 @@ protected:
         }
     }
 
+    // Binds every input of a write-back case except the caches.
+    static void set_write_back_inputs(ov::InferRequest& req, const BsaCase& c, const BsaData& d) {
+        const size_t nkb = ceil_div(c.Lk_cache, c.block) + ceil_div(c.Lk_cur, c.block);
+        const ov::Shape cur{c.B, c.Lk_cur, c.Hkv, c.E};
+        req.set_tensor("q", make_tensor(ov::element::f16, {c.B, c.Lq, c.Hq, c.E}, d.q));
+        req.set_tensor("k_cur", make_tensor(ov::element::f16, cur, d.k_cur));
+        req.set_tensor("v_cur", make_tensor(ov::element::f16, cur, d.v_cur));
+        req.set_tensor("mask", make_tensor(ov::element::u8, {c.B, c.Hq, ceil_div(c.Lq, c.block), nkb}, d.mask));
+        req.set_tensor("write_indices", make_tensor(ov::element::i32, {c.write_indices.size()}, c.write_indices));
+    }
+
     static void check_cache_write(const BsaCase& c,
                                   const BsaData& d,
                                   const ov::Tensor& k_out,
@@ -797,6 +808,59 @@ TEST_F(BlockSparseAttentionGpu, CacheWriteToNonParameterCacheIsRejected) {
     BsaCase read_only = c;
     read_only.write_indices.clear();
     EXPECT_NO_THROW(compile(make_bsa_model(read_only)));
+}
+
+// key_cache / value_cache are INOUT arguments: the kernel writes the memory the plugin uses for them. A tensor that
+// the plugin has to copy into a separate device buffer (a plain host tensor) would silently lose the write, so infer()
+// rejects it. A RemoteTensor and a USM host tensor of the compiled model's context are used directly.
+TEST_F(BlockSparseAttentionGpu, CacheWriteToPlainHostTensorIsRejected) {
+    BsaCase c;
+    c.Lk_cache = 384;
+    c.Lk_cur = 256;
+    c.write_indices = {2, 0};
+    const auto d = make_bsa_data(c);
+    auto compiled = compile(make_bsa_model(c));
+    const ov::Shape cache_shape{c.B, c.Lk_cache, c.Hkv, c.E};
+    const auto k_init = make_tensor(ov::element::f16, cache_shape, d.k);
+    const auto v_init = make_tensor(ov::element::f16, cache_shape, d.v);
+
+    {  // plain host tensors: copied by the plugin, the write would be lost
+        auto req = compiled.create_infer_request();
+        set_write_back_inputs(req, c, d);
+        req.set_tensor("k_cache", k_init);
+        req.set_tensor("v_cache", v_init);
+        try {
+            req.infer();
+            ADD_FAILURE() << "a plain host tensor bound to an in-place written cache is accepted";
+        } catch (const ov::Exception& e) {
+            const std::string message = e.what();
+            EXPECT_NE(message.find("_cache"), std::string::npos) << message;  // names the input, e.g. parameter:v_cache
+            EXPECT_NE(message.find("copied"), std::string::npos) << message;
+        }
+    }
+    {  // RemoteTensor: used directly, the write is visible
+        auto req = compiled.create_infer_request();
+        set_write_back_inputs(req, c, d);
+        const auto k_dev = device_tensor(compiled, k_init);
+        const auto v_dev = device_tensor(compiled, v_init);
+        req.set_tensor("k_cache", k_dev);
+        req.set_tensor("v_cache", v_dev);
+        ASSERT_NO_THROW(req.infer());
+        check_cache_write(c, d, to_host(k_dev), to_host(v_dev));
+    }
+    {  // USM host tensor of the compiled model's context: shared with the device, the write is visible
+        auto req = compiled.create_infer_request();
+        set_write_back_inputs(req, c, d);
+        auto context = compiled.get_context();
+        auto k_usm = context.create_host_tensor(ov::element::f16, cache_shape);
+        auto v_usm = context.create_host_tensor(ov::element::f16, cache_shape);
+        k_init.copy_to(k_usm);
+        v_init.copy_to(v_usm);
+        req.set_tensor("k_cache", k_usm);
+        req.set_tensor("v_cache", v_usm);
+        ASSERT_NO_THROW(req.infer());
+        check_cache_write(c, d, k_usm, v_usm);
+    }
 }
 
 TEST_F(DraftBlockMaskGpu, SingleSourceStatic) {

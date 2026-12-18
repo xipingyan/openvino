@@ -60,7 +60,8 @@ plugin-side passes registered through `IGpuPassRegistry`; they run only for a co
 - Kernels must not write their inputs, except an argument the stage declares `ArgKind::INOUT` (SPI version 3): only
   that argument may be written in place. The GPU plugin enforces the conditions at compile time (the input is produced
   directly by a `Parameter` / `ReadValue` with the exact element type, no padding, and every other reader of it runs
-  before the operation) and rejects a host tensor on a discrete GPU at inference time. On the SPI of the previous
+  before the operation) and, at inference, rejects a bound tensor that the plugin has to copy (the tensor must be used
+  directly: a remote tensor, or a USM host tensor of the same context). On the SPI of the previous
   release `ArgKind::INOUT` does not exist: use `inout_arg_kind()` of `src/gpu/binder/` (R9), which falls back to `INPUT`.
 
 ## Validation

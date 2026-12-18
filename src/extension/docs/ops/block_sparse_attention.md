@@ -58,8 +58,9 @@ per-token affine scale/zero-point pairs are packed after the data (`get_packed_c
   fails the compilation unless each of them is produced directly by a `Parameter` or a `ReadValue` (no `Convert` or
   other operation in between, so an f32 model whose caches the plugin would convert to f16 is rejected), keeps the
   element type the operation sees, and every other reader of that `Parameter` (for example `DraftBlockMask`) is an
-  ancestor of the operation. At inference a host tensor bound to the cache is rejected on a discrete GPU (the write
-  would hit a device copy): bind a remote (device) tensor there; on an integrated GPU a host tensor is accepted.
+  ancestor of the operation. At inference the bound tensor must be used directly by the plugin: a remote tensor or a
+  USM host tensor of the compiled model's context (also the tensor taken from the infer request); a tensor the plugin
+  has to copy (a plain host tensor, on any device) is rejected, because the write would hit the copy.
 
 ## CPU
 

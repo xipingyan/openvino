@@ -4,7 +4,8 @@
 
 // ArgKind::INOUT: an input of a runtime extension kernel that the kernel also writes in place. The plugin records the
 // INOUT inputs in the external_op primitive, fails the compilation when the write could not reach the caller's tensor
-// or would be unordered against other readers, and rejects host tensors on a discrete GPU at inference time.
+// or would be unordered against other readers, and rejects at inference time a tensor that the plugin would copy into a
+// separate device buffer (the in-place write would be lost).
 
 #include <gtest/gtest.h>
 
@@ -258,14 +259,6 @@ TEST(external_op_inout_primitive, inout_inputs_take_part_in_hash_compare_and_ser
     EXPECT_TRUE(loaded == inout);
 }
 
-// (iii) A host tensor is copied to the device on a discrete GPU, so the in-place write would be lost: reject it there.
-TEST(external_op_inout_primitive, host_tensor_is_rejected_only_on_a_discrete_gpu) {
-    EXPECT_TRUE(external_op::must_reject_host_tensor(true, false));
-    EXPECT_FALSE(external_op::must_reject_host_tensor(true, true));
-    EXPECT_FALSE(external_op::must_reject_host_tensor(false, false));
-    EXPECT_FALSE(external_op::must_reject_host_tensor(false, true));
-}
-
 // (ii) The compliant graph compiles and the kernel's write reaches the caller's device tensor.
 TEST_F(ExternalOpInout, compliant_graph_writes_the_callers_device_tensor) {
     auto compiled = m_core.compile_model(make_model(Cache::PARAMETER), test_device_name(), f32_config());
@@ -297,23 +290,50 @@ TEST_F(ExternalOpInout, compliant_graph_writes_the_callers_device_tensor) {
     }
 }
 
-// Host tensors are accepted on an integrated GPU (the write goes through a shared allocation or is the caller's
-// choice) and rejected on a discrete GPU. Only the branch of the device under test is exercised here.
-TEST_F(ExternalOpInout, host_tensor_binding_follows_the_device_type) {
+// (iii) A plain host tensor bound to an INOUT input is copied into a separate device buffer on every device (an integrated
+// GPU too), so the in-place write would be lost: infer() rejects it. An input that is not INOUT may still be a host tensor.
+TEST_F(ExternalOpInout, plain_host_tensor_on_an_inout_input_is_rejected) {
     auto compiled = m_core.compile_model(make_model(Cache::PARAMETER), test_device_name(), f32_config());
     auto request = compiled.create_infer_request();
-    const bool discrete = m_core.get_property(test_device_name(), ov::device::type) == ov::device::Type::DISCRETE;
-    request.get_input_tensor(0).data<float>()[0] = 1.0f;
-    request.get_input_tensor(1).data<float>()[0] = 1.0f;
-    if (discrete) {
-        try {
-            request.infer();
-            ADD_FAILURE() << "a host tensor bound to an INOUT input is accepted on a discrete GPU";
-        } catch (const ov::Exception& e) {
-            EXPECT_NE(std::string(e.what()).find("remote (device) tensor"), std::string::npos) << e.what();
-        }
-    } else {
+    std::vector<float> x(kN, 1.0f), cache(kN, 2.0f);
+    request.set_input_tensor(0, ov::Tensor(ov::element::f32, ov::Shape{1, kN}, x.data()));
+    request.set_input_tensor(1, ov::Tensor(ov::element::f32, ov::Shape{1, kN}, cache.data()));
+    try {
+        request.infer();
+        ADD_FAILURE() << "a plain host tensor bound to an INOUT input is accepted";
+    } catch (const ov::Exception& e) {
+        const std::string message = e.what();
+        EXPECT_NE(message.find("cache"), std::string::npos) << message;
+        EXPECT_NE(message.find("written in place"), std::string::npos) << message;
+        EXPECT_NE(message.find("copied"), std::string::npos) << message;
+    }
+    EXPECT_EQ(cache, std::vector<float>(kN, 2.0f));
+}
+
+// (iii) A tensor the plugin uses directly is accepted: the one the infer request allocates, and a USM host tensor of the
+// compiled model's context, whose memory the kernel writes (checked on the tensor the caller holds).
+TEST_F(ExternalOpInout, tensors_used_directly_by_the_plugin_are_accepted) {
+    auto compiled = m_core.compile_model(make_model(Cache::PARAMETER), test_device_name(), f32_config());
+    {
+        auto request = compiled.create_infer_request();
+        request.get_input_tensor(0).data<float>()[0] = 1.0f;
+        request.get_input_tensor(1).data<float>()[0] = 1.0f;
         EXPECT_NO_THROW(request.infer());
+    }
+    auto request = compiled.create_infer_request();
+    auto context = compiled.get_context();
+    auto x_usm = context.create_host_tensor(ov::element::f32, ov::Shape{1, kN});
+    auto cache_usm = context.create_host_tensor(ov::element::f32, ov::Shape{1, kN});
+    for (size_t i = 0; i < kN; ++i) {
+        x_usm.data<float>()[i] = 1.0f;
+        cache_usm.data<float>()[i] = 2.0f;
+    }
+    request.set_input_tensor(0, x_usm);
+    request.set_input_tensor(1, cache_usm);
+    ASSERT_NO_THROW(request.infer());
+    EXPECT_FLOAT_EQ(request.get_output_tensor(0).data<const float>()[0], 3.0f);
+    for (size_t i = 0; i < kN; ++i) {
+        ASSERT_FLOAT_EQ(cache_usm.data<const float>()[i], 3.0f) << "index " << i;
     }
 }
 

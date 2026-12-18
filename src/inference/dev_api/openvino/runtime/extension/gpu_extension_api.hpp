@@ -174,8 +174,9 @@ struct RuntimeView : NodeView {
 ///  - the input is produced directly by a Parameter or a ReadValue, with exactly the element type the operation sees
 ///    (no Convert / precision conversion in between) and without padding;
 ///  - every other consumer of that producer output is an ancestor of the operation (it runs before the write).
-/// At inference the plugin rejects a host tensor bound to the Parameter on a discrete GPU (the kernel would write a
-/// device copy): use a remote (device) tensor there. Added in SPI version 3.
+/// At inference the bound tensor must be used directly by the plugin (a remote tensor, or a USM host tensor of the same
+/// context); a tensor the plugin has to copy into a separate device buffer (a plain host tensor, or a tensor that needs
+/// a type conversion) is rejected, because the kernel would write the copy. Added in SPI version 3.
 enum class ArgKind : uint8_t { INPUT, OUTPUT, INTERNAL, SCALAR, INOUT };
 
 /// @brief Kernel argument binding. `index` is the input / output / internal buffer / scalar index.

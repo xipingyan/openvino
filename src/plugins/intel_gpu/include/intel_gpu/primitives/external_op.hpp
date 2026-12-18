@@ -52,12 +52,6 @@ struct external_op : public primitive_base<external_op> {
     static std::string encode_attrs(const ov::AnyMap& attrs);
     static ov::AnyMap decode_attrs(const std::string& blob);
 
-    /// @brief Whether a tensor bound to a network input that feeds an INOUT input must be rejected. On a discrete GPU a
-    /// host tensor is copied to a device buffer, so the in-place write of the kernel would not reach it.
-    static bool must_reject_host_tensor(bool is_discrete_gpu, bool is_remote_tensor) {
-        return is_discrete_gpu && !is_remote_tensor;
-    }
-
     size_t hash() const override {
         size_t seed = primitive::hash();
         seed = hash_range(seed, provider_id.begin(), provider_id.end());

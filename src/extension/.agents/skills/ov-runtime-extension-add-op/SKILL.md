@@ -229,7 +229,8 @@ Kernel rules:
 - `gws` must be a multiple of `lws`; guard with `if (i < n)`.
 - Never write to inputs, except an argument declared `ArgKind::INOUT` (an input the kernel also writes in place,
   SPI version 3; the plugin enforces a direct `Parameter` / `ReadValue` producer, exact element type, no padding and
-  ordered sibling readers, and rejects host tensors on a discrete GPU). Declare it with `inout_arg_kind()` from
+  ordered sibling readers; at inference it rejects a bound tensor it has to copy: the tensor must be used directly,
+  a remote tensor or a USM host tensor of the same context). Declare it with `inout_arg_kind()` from
   `src/gpu/binder/` so that the SPI of the previous release (no `INOUT`) still builds.
 - Different dtype needs `half` pragma (`cl_khr_fp16`) and `validate()` must check
   `device.supports_fp16`.

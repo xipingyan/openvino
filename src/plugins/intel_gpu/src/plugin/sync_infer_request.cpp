@@ -182,19 +182,16 @@ bool feeds_inout_input(const cldnn::network& network, const cldnn::primitive_id&
     return false;
 }
 
-// A kernel that writes its INOUT input in place must write the memory of the tensor the caller bound. On a discrete GPU a
-// host tensor is copied to a device buffer, which would silently drop the write: require a remote (device) tensor there.
-void check_inout_input_binding(const cldnn::network& network,
-                               const cldnn::engine& engine,
-                               const cldnn::primitive_id& input_id,
-                               const std::shared_ptr<ov::ITensor>& tensor) {
-    const bool is_discrete = engine.get_device_info().dev_type == cldnn::device_type::discrete_gpu;
-    const bool is_remote = std::dynamic_pointer_cast<ov::IRemoteTensor>(tensor) != nullptr;
-    OPENVINO_ASSERT(!cldnn::external_op::must_reject_host_tensor(is_discrete, is_remote) || !feeds_inout_input(network, input_id),
+// A kernel that writes its INOUT input in place writes the memory the plugin binds for that input. Inputs are never copied
+// back, so when the plugin copies the user tensor into a separate device buffer the write is lost. Called by prepare_input
+// on the branches that copy.
+void check_inout_input_is_not_copied(const cldnn::network& network, const cldnn::primitive_id& input_id) {
+    OPENVINO_ASSERT(!feeds_inout_input(network, input_id),
                     "[GPU] Input '",
                     input_id,
-                    "' is written in place by a runtime extension kernel (INOUT) and must be bound to a remote (device) tensor on a discrete GPU: "
-                    "a host tensor is copied to the device and the update would be lost");
+                    "' is written in place by a runtime extension kernel (INOUT), but the bound tensor is copied into a separate device buffer "
+                    "(a plain host tensor or a tensor that needs a type conversion), so the update would be lost. "
+                    "Bind a remote tensor or a USM host tensor of the compiled model's context (e.g. the tensor from the infer request).");
 }
 
 }  // namespace
@@ -495,7 +492,6 @@ void SyncInferRequest::enqueue() {
             if (m_identity_beam_idx_inputs.count(internal_name) != 0) {
                 check_identity_beam_idx(user_tensor.ptr, internal_name);
             }
-            check_inout_input_binding(*m_graph->get_network(), m_graph->get_engine(), internal_name, user_tensor.ptr);
             auto events = prepare_input(internal_name, port_idx, port, user_tensor, is_repacked);
             std::move(events.begin(), events.end(), std::back_inserter(dependencies));
         }
@@ -1287,6 +1283,7 @@ std::vector<cldnn::event::ptr> SyncInferRequest::prepare_input(const std::string
 
     cldnn::event::ptr ret_event = nullptr;
     if (convert_needed) {
+        check_inout_input_is_not_copied(*network, internal_name);
         if (is_remote_tensor_impl) {
             convert_and_copy(remote_tensor_impl_ptr->get_memory(), device_tensor->get_memory(), stream);
         } else {
@@ -1296,6 +1293,7 @@ std::vector<cldnn::event::ptr> SyncInferRequest::prepare_input(const std::string
         if (!is_remote_tensor_impl && !is_generic_remote) {
             const auto* src_ptr = static_cast<const uint8_t*>(user_tensor->data());
             if (!same_host_mem(memory, src_ptr)) {
+                check_inout_input_is_not_copied(*network, internal_name);
                 // WA: Set need_lockable_mem as a blocking argument
                 // The current input_layout (wait_for_events) does not provide proper synchronization for subsequent CPU implementations
                 // For IOQ, it creates an already set user event, leading to accessing memory that hasn't completed copying
@@ -1304,6 +1302,7 @@ std::vector<cldnn::event::ptr> SyncInferRequest::prepare_input(const std::string
                 ret_event = memory->copy_from(stream, src_ptr, need_lockable_mem || is_temporary_repacked_input);
             }
         } else if (is_generic_remote) {
+            check_inout_input_is_not_copied(*network, internal_name);
             user_tensor->copy_to(device_tensor);
         }
     }
