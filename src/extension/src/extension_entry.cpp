@@ -16,7 +16,6 @@
 
 namespace {
 
-// The list of extensions is written once and shared by both entry points.
 std::vector<ov::Extension::Ptr> make_extensions() {
     return {std::make_shared<ov::OpExtension<ov::op::extension::ve1::ExtScaleAdd>>(),
             std::make_shared<ov::op::extension::gpu::GpuRuntimeKernelExtension>()};
@@ -24,11 +23,8 @@ std::vector<ov::Extension::Ptr> make_extensions() {
 
 }  // namespace
 
-// Entry points of the library (everything else except the developer API classes is hidden, see
-// cmake/version_script.map):
-//  - ov_create_runtime_extensions: ov::Core::add_extension(path), checked by the C ABI handshake and pinned by
-//  OpenVINO.
-//  - create_extensions: loaders that dlopen the library themselves (for example the GenAI extension loader); they
-//    keep the library loaded for the lifetime of the process.
+// The only entry point of the library (everything else except the developer API classes is hidden, see
+// cmake/version_script.map): ov_create_runtime_extensions, used by ov::Core::add_extension(path). Every loader (an
+// application, the GenAI extension loader) goes through it, so the C ABI handshake, the pin and the per-Core
+// deduplication apply to every load.
 OPENVINO_CREATE_RUNTIME_EXTENSIONS("openvino_runtime_extension", OV_RUNTIME_EXTENSION_VERSION, make_extensions())
-OPENVINO_CREATE_EXTENSIONS(make_extensions())

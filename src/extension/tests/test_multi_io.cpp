@@ -2,9 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-// Multi-input / multi-output / multi-stage runtime extension operations on GPU and ov::create_op attribute
-// handling. The operations (ExtPair, ExtPair2) come from the test-only extension mocks/complex/pair_extension.cpp,
-// which is loaded like any other runtime extension library.
+// Multi-input / multi-output / multi-stage runtime extension operations on GPU and attribute
+// handling. The operations (ExtPair, ExtPair2, ExtHostScale) come from the test-only extension
+// mocks/complex/pair_extension.cpp, which is loaded like any other runtime extension library.
 //
 // GPU tests run with OV_GPU_USE_ONEDNN=0 (effective in builds with GPU debug capabilities): convolutions then use
 // OpenCL kernels that need padded inputs, which is the situation where the plugin has to keep the inputs and outputs
@@ -24,7 +24,9 @@
 #include "openvino/op/convolution.hpp"
 #include "openvino/op/if.hpp"
 #include "openvino/op/loop.hpp"
+#include "openvino/op/multiply.hpp"
 #include "openvino/op/parameter.hpp"
+#include "openvino/op/reduce_mean.hpp"
 #include "openvino/op/relu.hpp"
 #include "openvino/op/subtract.hpp"
 #include "openvino/runtime/core.hpp"
@@ -60,9 +62,9 @@ PairFn reference_pair() {
     };
 }
 
-PairFn extension_pair(const ov::Core& core, const std::string& type = "ExtPair") {
-    return [&core, type](const Out& a, const Out& b) {
-        return ov::create_op(core, type, "test", {a, b});
+PairFn extension_pair(const std::string& type = "ExtPair") {
+    return [type](const Out& a, const Out& b) {
+        return create_op(mock_library("pair"), type, "test", {a, b});
     };
 }
 
@@ -134,7 +136,7 @@ protected:
 
     // Compares the model built with the extension operation against the same model built with standard operations.
     void expect_same_as_reference(const Topology& topology, const std::string& pair_type = "ExtPair") {
-        const auto actual = run(topology(extension_pair(*m_core, pair_type)));
+        const auto actual = run(topology(extension_pair(pair_type)));
         const auto expected = run(topology(reference_pair()));
         ASSERT_EQ(actual.size(), expected.size());
         for (size_t o = 0; o < actual.size(); ++o) {
@@ -279,7 +281,7 @@ TEST_F(PairExtensionGpu, SecondOutputFeedsPaddedConvolution) {
 
 // The test kernels support f32 only: query_model converts the model to the default inference precision (f16)
 TEST_F(PairExtensionGpu, QueryModelOfIfWithSecondOutputConsumer) {
-    auto model = make_if_model(extension_pair(*m_core));
+    auto model = make_if_model(extension_pair());
     const auto supported = m_core->query_model(model, "GPU", {ov::hint::inference_precision(ov::element::f32)});
     for (const auto& op : model->get_ordered_ops()) {
         if (ov::is_type<ov::op::v8::If>(op)) {
@@ -292,7 +294,7 @@ TEST_F(PairExtensionGpu, QueryModelOfIfWithSecondOutputConsumer) {
 TEST_F(PairExtensionGpu, IfBodyModelCacheRoundTrip) {
     TempDir cache;
     const ov::AnyMap cfg{ov::cache_dir(cache.path().string()), ov::hint::inference_precision(ov::element::f32)};
-    auto model = make_if_model(extension_pair(*m_core));
+    auto model = make_if_model(extension_pair());
     std::vector<float> first;
     {
         auto compiled = m_core->compile_model(model, "GPU", cfg);
@@ -314,7 +316,7 @@ TEST_F(PairExtensionGpu, IfBodyModelCacheRoundTrip) {
 TEST_F(PairExtensionGpu, ModelCacheRoundTrip) {
     TempDir cache;
     const ov::AnyMap cfg{ov::cache_dir(cache.path().string()), ov::hint::inference_precision(ov::element::f32)};
-    auto model = basic_topology()(extension_pair(*m_core));
+    auto model = basic_topology()(extension_pair());
     {
         auto compiled = m_core->compile_model(model, "GPU", cfg);
         EXPECT_FALSE(compiled.get_property(ov::loaded_from_cache));
@@ -329,7 +331,7 @@ TEST_F(PairExtensionGpu, ModelCacheRoundTrip) {
 TEST_F(PairExtensionGpu, LoopBodyModelCacheRoundTrip) {
     TempDir cache;
     const ov::AnyMap cfg{ov::cache_dir(cache.path().string()), ov::hint::inference_precision(ov::element::f32)};
-    auto model = make_loop_model(extension_pair(*m_core));
+    auto model = make_loop_model(extension_pair());
     std::vector<std::vector<float>> first;
     {
         auto compiled = m_core->compile_model(model, "GPU", cfg);
@@ -349,15 +351,24 @@ TEST_F(PairExtensionGpu, LoopBodyModelCacheRoundTrip) {
     }
 }
 
-// An extension that registers plugin passes does not change how a compilation that does not ask for them is done: a
-// cached model is loaded although the extension is present.
-TEST_F(PairExtensionGpu, ModelCacheOfStandardModelIgnoresExtensionPassesWithoutOptIn) {
+// The cache key of a Core that loaded an extension contains the fingerprint of the extension
+// (GPU_EXTENSION_FINGERPRINT): a model cached by a Core without the extension is compiled again, then cached under the
+// new key.
+TEST_F(PairExtensionGpu, ModelCacheKeyContainsTheExtensionFingerprint) {
     TempDir cache;
     const ov::AnyMap cfg{ov::cache_dir(cache.path().string()), ov::hint::inference_precision(ov::element::f32)};
     auto model = basic_topology()(reference_pair());
     ov::Core plain;
     {
         auto compiled = plain.compile_model(model, "GPU", cfg);
+        EXPECT_FALSE(compiled.get_property(ov::loaded_from_cache));
+    }
+    {
+        auto compiled = plain.compile_model(model, "GPU", cfg);
+        EXPECT_TRUE(compiled.get_property(ov::loaded_from_cache));
+    }
+    {
+        auto compiled = m_core->compile_model(model, "GPU", cfg);
         EXPECT_FALSE(compiled.get_property(ov::loaded_from_cache));
     }
     auto compiled = m_core->compile_model(model, "GPU", cfg);
@@ -372,7 +383,7 @@ TEST_F(PairExtensionGpu, QueryModelOfIfWithPassGeneratedMultiOutputOp) {
     const auto supported = m_core->query_model(
         model,
         "GPU",
-        {ov::hint::inference_precision(ov::element::f32), ov::internal::enable_runtime_extension(true)});
+        {ov::hint::inference_precision(ov::element::f32), ov::internal::enable_runtime_extension_passes(true)});
     size_t n_if = 0;
     for (const auto& op : model->get_ordered_ops()) {
         if (ov::is_type<ov::op::v8::If>(op)) {
@@ -390,7 +401,7 @@ TEST_F(PairExtensionGpu, CompileModelOfIfWithPassGeneratedMultiOutputOp) {
     auto actual = m_core->compile_model(
         flagged,
         "GPU",
-        {ov::hint::inference_precision(ov::element::f32), ov::internal::enable_runtime_extension(true)});
+        {ov::hint::inference_precision(ov::element::f32), ov::internal::enable_runtime_extension_passes(true)});
     auto expected = m_core->compile_model(make_if_model(reference_pair()), "GPU", cfg);
     const auto a = infer_if_model(actual);
     const auto e = infer_if_model(expected);
@@ -400,8 +411,59 @@ TEST_F(PairExtensionGpu, CompileModelOfIfWithPassGeneratedMultiOutputOp) {
     }
 }
 
+// A value that the kernel provider reads on the host (host_read_inputs) is produced by a long running kernel on the
+// device: the plugin waits for the producer of this input before it reads the value.
+struct HostReadAccess : PairExtensionGpu {
+    using PairExtensionGpu::infer;
+    void TestBody() override {}
+};
+
+void expect_host_read_matches_reference(ov::Core& core) {
+    const auto build = [](bool use_extension) {
+        auto x = param({1, 8, 48, 48});
+        auto heavy = relu_conv(relu_conv(x, 0.3f), 0.7f);
+        auto axes = ov::op::v0::Constant::create(ov::element::i64, {4}, std::vector<int64_t>{0, 1, 2, 3});
+        auto scale = std::make_shared<ov::op::v1::ReduceMean>(heavy, axes, true);
+        ov::Output<ov::Node> y;
+        if (use_extension) {
+            y = create_op(mock_library("pair"), "ExtHostScale", "test", {x, scale})[0];
+        } else {
+            y = std::make_shared<ov::op::v1::Multiply>(x, scale);
+        }
+        return std::make_shared<ov::Model>(ov::OutputVector{y}, ov::ParameterVector{x});
+    };
+    const auto run_model = [&core](const std::shared_ptr<ov::Model>& model) {
+        auto compiled = core.compile_model(model, "GPU", {{ov::hint::inference_precision.name(), ov::element::f32}});
+        return HostReadAccess::infer(compiled);
+    };
+    for (int repeat = 0; repeat < 3; ++repeat) {
+        const auto actual = run_model(build(true));
+        const auto expected = run_model(build(false));
+        ASSERT_EQ(actual.size(), 1u);
+        ASSERT_EQ(actual[0].size(), expected[0].size());
+        for (size_t i = 0; i < actual[0].size(); ++i) {
+            ASSERT_NEAR(actual[0][i], expected[0][i], 1e-3f) << "repeat " << repeat << " index " << i;
+        }
+    }
+}
+
+// OV_GPU_USE_ONEDNN=0 of the fixture selects the out-of-order queue: the plugin waits for the event of the producer.
+TEST_F(PairExtensionGpu, HostReadInputWaitsForItsProducerOnOutOfOrderQueue) {
+    expect_host_read_matches_reference(*m_core);
+}
+
+// Default configuration: with oneDNN the queue is in-order and the value is read with a blocking copy.
+TEST(PairExtensionGpuDefaultQueue, HostReadInputWaitsForItsProducer) {
+    ov::Core core;
+    if (!has_gpu(core)) {
+        GTEST_SKIP() << "No GPU device available";
+    }
+    core.add_extension(mock_library("pair"));
+    expect_host_read_matches_reference(core);
+}
+
 //
-// ov::create_op attribute handling (no GPU required)
+// Attribute handling of extension operations created by name (no GPU required)
 //
 
 namespace {
@@ -426,12 +488,8 @@ public:
 
 class CreateOpAttributes : public ::testing::Test {
 protected:
-    CreateOpAttributes() {
-        m_core.add_extension(mock_library("pair"));
-    }
-
     ov::OutputVector create(const ov::AnyMap& attributes) {
-        return ov::create_op(m_core, "ExtPair", "test", {param({1, 2}), param({1, 2})}, attributes);
+        return create_op(mock_library("pair"), "ExtPair", "test", {param({1, 2}), param({1, 2})}, attributes);
     }
 
     AttributeReader read(const ov::AnyMap& attributes) {
@@ -439,8 +497,6 @@ protected:
         create(attributes)[0].get_node_shared_ptr()->visit_attributes(reader);
         return reader;
     }
-
-    ov::Core m_core;
 };
 
 }  // namespace

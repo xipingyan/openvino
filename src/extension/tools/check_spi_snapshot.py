@@ -25,7 +25,6 @@ SPI_HEADERS = {
     "openvino/runtime/extension/kernel_provider_extension.hpp": "src/inference/dev_api",
     "openvino/runtime/extension/gpu_extension_api.hpp": "src/inference/dev_api",
     "openvino/runtime/extension/op_attributes.hpp": "src/inference/dev_api",
-    "openvino/runtime/extension/op_factory.hpp": "src/inference/dev_api",
     "openvino/core/extension_abi.h": "src/core/dev_api",
     "openvino/core/runtime_extension.hpp": "src/core/dev_api",
 }

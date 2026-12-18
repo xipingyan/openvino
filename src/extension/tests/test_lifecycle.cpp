@@ -15,7 +15,7 @@ using namespace ov_ext_test;
 namespace {
 
 SerializedModel make_ir() {
-    return serialize(make_scale_add_model(core_with_extension(), ov::element::f32, {1, 3, 8, 8}, 2.0f, 1.0f));
+    return serialize(make_scale_add_model(ov::element::f32, {1, 3, 8, 8}, 2.0f, 1.0f));
 }
 
 }  // namespace

@@ -12,18 +12,19 @@
  *  - kernel providers (IGpuKernelProvider): multi-stage OpenCL / CM kernels for an operation type, and
  *  - plugin-side transformations (IGpuPassRegistry): passes injected into the GPU transformation pipeline.
  *
- * Passes run only for a compilation that sets ov::internal::enable_runtime_extension (ENABLE_RUNTIME_EXTENSION), so
- * loading an extension does not change other compilations. A pass must only rewrite subgraphs it fully recognizes.
+ * Passes run only for a compilation that sets ov::internal::enable_runtime_extension_passes
+ * (ENABLE_RUNTIME_EXTENSION_PASSES), so loading an extension does not change other compilations. A pass must only
+ * rewrite subgraphs it fully recognizes.
  *
  * Compatibility: this header is a source-level contract between one OpenVINO release and the extension binary that is
  * rebuilt for it, not a binary-stable interface across releases. The extension must be built for the same OpenVINO
  * major.minor (and, on Linux, the same patch: libopenvino.so is pinned by its SONAME) and with a matching toolchain ABI
  * fingerprint, so the layout of the types below may change from release to release. The only persistent surfaces are
- * extension_abi.h (the C ABI handshake) and the ve<N> operation versions (IR). The external_op attribute encoding is not
- * one of them: it exists only inside GPU compiled models, which are bound to the runtime build.
- * Within one release the binder is versioned by its interface id: an incompatible change of the types below requires a
- * new binder interface id (IGpuExtensionBinder_v2, ...), so that several binders can coexist and an interface mismatch is
- * an explicit error.
+ * extension_abi.h (the C ABI handshake) and the ve<N> operation versions (IR). The external_op attribute encoding is
+ * not one of them: it exists only inside GPU compiled models, which are bound to the runtime build. Within one release
+ * the binder is versioned by its interface id: an incompatible change of the types below requires a new binder
+ * interface id (IGpuExtensionBinder_v2, ...), so that several binders can coexist and an interface mismatch is an
+ * explicit error.
  */
 
 #pragma once
@@ -55,13 +56,7 @@
 namespace ov::intel_gpu::ext {
 
 inline constexpr const char* kGpuExtensionBinderV1Id = "IGpuExtensionBinder_v1";
-/// Current version of the binder interface (equal to OV_GPU_EXTENSION_SPI_VERSION): the binder provides content_id().
-inline constexpr uint32_t kGpuExtensionBinderV1Version = 2u;
-/// Version of the binder interface without content_id(). The plugin asks for kGpuExtensionBinderV1Version first and
-/// falls back to this version, so binders built for it keep working (they are never deduplicated).
-inline constexpr uint32_t kGpuExtensionBinderV1BaseVersion = 1u;
-static_assert(kGpuExtensionBinderV1Version == OV_GPU_EXTENSION_SPI_VERSION,
-              "the binder interface version follows the SPI version");
+inline constexpr uint32_t kGpuExtensionBinderV1Version = 1u;
 
 // ----------------------------------------------------------------------------------------------------------------
 // Data description
@@ -271,7 +266,9 @@ public:
     virtual std::string provider_id() const = 0;
 
     /// @brief Hash of kernel sources and provider logic. A mismatch invalidates cached compiled models that contain
-    /// the operation (it is stored in exported blobs and checked on import).
+    /// the operation (it is stored in exported blobs and checked on import). It must also cover the passes registered
+    /// by the same extension: the GPU plugin folds the content hashes of all providers into the model cache key
+    /// (ov::intel_gpu::extension_fingerprint), so a pass that changed without a provider change would go unnoticed.
     virtual std::string content_hash() const = 0;
 
     /// @brief Returns true if this provider can execute the node on the device described in `view`.
@@ -283,9 +280,10 @@ public:
     virtual std::vector<TensorDesc> infer_outputs(const NodeView& view) const = 0;
 
     /// @brief Inputs whose values must be copied to the host before each execution (small tensors only).
-    /// @note Cost: the plugin waits for the producers of these inputs (strm.finish() unless the copy is already
-    /// blocking) and performs a device -> host transfer before every execution, so the stream is synchronized once per
-    /// execution. Keep the list short and the tensors tiny.
+    /// @note Cost: the plugin waits for the producers of these inputs (the event of the producer on an out-of-order
+    /// queue; on an in-order queue the queue is drained unless the copy is already blocking) and performs a
+    /// device -> host transfer before every execution, so the stream is synchronized once per execution. Keep the list
+    /// short and the tensors tiny.
     virtual std::vector<uint32_t> host_read_inputs(const NodeView& /*view*/) const {
         return {};
     }
@@ -356,21 +354,12 @@ public:
     virtual bool register_pass(const std::string& name, GpuPassStage stage, GpuPassRegisterFn fn) = 0;
 };
 
-/// @brief Binder returned by KernelProviderExtension::query_interface(kGpuExtensionBinderV1Id, version). A binder
-/// returns itself for every version from kGpuExtensionBinderV1BaseVersion to kGpuExtensionBinderV1Version it supports.
+/// @brief Binder returned by KernelProviderExtension::query_interface(kGpuExtensionBinderV1Id, 1).
 class IGpuExtensionBinder_v1 {
 public:
     virtual ~IGpuExtensionBinder_v1() = default;
     virtual bool bind_kernels(IGpuKernelRegistry& registry) const = 0;
     virtual bool bind_passes(IGpuPassRegistry& registry) const = 0;
-    /// @brief Identifies everything this binder registers (providers and passes). When it is not empty and equal to
-    /// the id of a binder that is already bound in the registry, the plugin skips the binder: the same runtime
-    /// extension reaching one ov::Core through two loaders is registered once. Binders with different ids that register
-    /// the same provider id or pass name are a real conflict and are reported as an error. The empty default opts out
-    /// of the deduplication. Only called on a binder obtained with kGpuExtensionBinderV1Version.
-    virtual std::string content_id() const {
-        return {};
-    }
 };
 
 }  // namespace ov::intel_gpu::ext

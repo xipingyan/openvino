@@ -6,6 +6,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cmath>
 
 #include "openvino/core/except.hpp"
@@ -51,7 +52,7 @@ protected:
     }
 
     std::shared_ptr<ov::Model> make_model(ov::element::Type et, const ov::PartialShape& shape, float a, float b) {
-        return make_scale_add_model(*m_core, et, shape, a, b);
+        return make_scale_add_model(et, shape, a, b);
     }
 
     std::unique_ptr<ov::Core> m_core;
@@ -73,10 +74,10 @@ void check_scale_add(ov::InferRequest& req, const ov::Shape& shape, float a, flo
     }
 }
 
-// y = x * a + b, either through ExtScaleAdd (created with ov::create_op) or through standard Multiply + Add
-ov::Output<ov::Node> scale_add(const ov::Core* ext_core, const ov::Output<ov::Node>& x, float a, float b) {
-    if (ext_core) {
-        return ov::create_op(*ext_core, "ExtScaleAdd", "ve1", {x}, {{"alpha", a}, {"beta", b}})[0];
+// y = x * a + b, either through ExtScaleAdd (created by name) or through standard Multiply + Add
+ov::Output<ov::Node> scale_add(bool use_extension, const ov::Output<ov::Node>& x, float a, float b) {
+    if (use_extension) {
+        return create_op(extension_library(), "ExtScaleAdd", "ve1", {x}, {{"alpha", a}, {"beta", b}})[0];
     }
     auto mul = std::make_shared<ov::op::v1::Multiply>(x, ov::op::v0::Constant::create(ov::element::f32, {}, {a}));
     return std::make_shared<ov::op::v1::Add>(mul, ov::op::v0::Constant::create(ov::element::f32, {}, {b}));
@@ -179,7 +180,7 @@ size_t count_layer_type(const ov::CompiledModel& compiled, const std::string& la
     return n;
 }
 
-// Relu(x * a + b); ExtScaleAdd (created with ov::create_op) when ext_core is set, standard operations otherwise.
+// Relu(x * a + b); ExtScaleAdd (created by name) when ext_core is set, standard operations otherwise.
 std::shared_ptr<ov::Model> make_scale_add_relu_model(const ov::Core* ext_core, const ov::PartialShape& shape) {
     auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, shape);
     auto sa = scale_add(ext_core, x, 2.0f, -0.5f);
@@ -191,7 +192,7 @@ std::shared_ptr<ov::Model> make_scale_add_relu_model(const ov::Core* ext_core, c
 
 // Compilation configuration that asks for the plugin passes of the extension.
 ov::AnyMap with_extension_passes(ov::element::Type precision = ov::element::f32) {
-    return {ov::hint::inference_precision(precision), ov::internal::enable_runtime_extension(true)};
+    return {ov::hint::inference_precision(precision), ov::internal::enable_runtime_extension_passes(true)};
 }
 
 }  // namespace
@@ -252,8 +253,8 @@ TEST_F(ExtScaleAddGpu, ModelCacheRoundTrip) {
 }
 
 // The plugin passes of the extension run only for a compilation that asks for them
-// (ov::internal::enable_runtime_extension). A model with standard operations is cached separately with and without
-// them, in one Core.
+// (ov::internal::enable_runtime_extension_passes). A model with standard operations is cached separately with and
+// without them, in one Core.
 TEST_F(ExtScaleAddGpu, ModelCacheDependsOnEnableRuntimeExtension) {
     TempDir cache;
     auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, 3, 8, 8});
@@ -263,7 +264,7 @@ TEST_F(ExtScaleAddGpu, ModelCacheDependsOnEnableRuntimeExtension) {
     const ov::AnyMap plain_cfg{ov::cache_dir(cache.path().string()), ov::hint::inference_precision(ov::element::f32)};
     const ov::AnyMap ext_cfg{ov::cache_dir(cache.path().string()),
                              ov::hint::inference_precision(ov::element::f32),
-                             ov::internal::enable_runtime_extension(true)};
+                             ov::internal::enable_runtime_extension_passes(true)};
 
     const auto has_external_op = [](const ov::CompiledModel& compiled) {
         for (const auto& op : compiled.get_runtime_model()->get_ordered_ops()) {
@@ -300,6 +301,30 @@ TEST_F(ExtScaleAddGpu, ModelCacheDependsOnEnableRuntimeExtension) {
     }
 }
 
+// The fingerprint of the bound extension logic is a caching property: the model cache key of a Core that loaded an
+// extension differs from the key of a Core without it and from the key of a Core with another extension.
+TEST_F(ExtScaleAddGpu, ExtensionFingerprintIsACachingProperty) {
+    const auto caching = m_core->get_property("GPU", ov::internal::caching_properties);
+    EXPECT_NE(std::find_if(caching.begin(),
+                           caching.end(),
+                           [](const ov::PropertyName& p) {
+                               return p == "GPU_EXTENSION_FINGERPRINT";
+                           }),
+              caching.end());
+
+    const auto fingerprint = [](ov::Core& core) {
+        return core.get_property("GPU", "GPU_EXTENSION_FINGERPRINT").as<std::string>();
+    };
+    ov::Core without_extension;
+    ov::Core other_extension;
+    other_extension.add_extension(mock_library("pair"));
+    EXPECT_TRUE(fingerprint(without_extension).empty());
+    EXPECT_FALSE(fingerprint(*m_core).empty());
+    EXPECT_FALSE(fingerprint(other_extension).empty());
+    EXPECT_NE(fingerprint(*m_core), fingerprint(other_extension));
+    EXPECT_EQ(fingerprint(*m_core), fingerprint(*m_core));
+}
+
 // UT-4: the GPU plugin pass of the extension fuses Mul+Add only for a compilation that asks for it, on GPU only.
 // Both compilations use the same Core, as a pipeline that compiles several models does.
 TEST_F(ExtScaleAddGpu, PluginPassIsOptInPerCompilation) {
@@ -316,7 +341,7 @@ TEST_F(ExtScaleAddGpu, PluginPassIsOptInPerCompilation) {
     auto gpu = m_core->compile_model(
         model,
         "GPU",
-        {ov::hint::inference_precision(ov::element::f32), ov::internal::enable_runtime_extension(true)});
+        {ov::hint::inference_precision(ov::element::f32), ov::internal::enable_runtime_extension_passes(true)});
     // Operations executed by runtime extension kernel providers appear with the type of the extension operation
     EXPECT_EQ(count_layer_type(gpu, "ExtScaleAdd"), 1u);
     auto gpu_req = gpu.create_infer_request();

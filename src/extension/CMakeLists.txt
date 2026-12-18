@@ -246,7 +246,17 @@ if(ENABLE_TESTS OR OV_EXT_STANDALONE)
     add_subdirectory(tests)
 endif()
 
-if(TARGET ov_runtime_extension_prev_spi_tests)
-    add_test(NAME ov_ext_prev_spi_tests COMMAND ov_runtime_extension_prev_spi_tests)
-    set_tests_properties(ov_ext_prev_spi_tests PROPERTIES LABELS OV_EXT)
-endif()
+# Every extension test binary is part of ctest -L OV_EXT. GPU cases skip themselves when no GPU device is available.
+foreach(ov_ext_test_entry
+        "ov_ext_functional_tests:ov_runtime_extension_tests"
+        "ov_ext_unit_tests:ov_runtime_extension_unit_tests"
+        "ov_ext_devapi_tests:ov_runtime_extension_devapi_tests"
+        "ov_ext_prev_spi_tests:ov_runtime_extension_prev_spi_tests")
+    string(REPLACE ":" ";" ov_ext_test_entry ${ov_ext_test_entry})
+    list(GET ov_ext_test_entry 0 ov_ext_test_name)
+    list(GET ov_ext_test_entry 1 ov_ext_test_target)
+    if(TARGET ${ov_ext_test_target})
+        add_test(NAME ${ov_ext_test_name} COMMAND ${ov_ext_test_target})
+        set_tests_properties(${ov_ext_test_name} PROPERTIES LABELS OV_EXT)
+    endif()
+endforeach()

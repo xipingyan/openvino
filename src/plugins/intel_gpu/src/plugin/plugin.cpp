@@ -619,6 +619,10 @@ ov::Any Plugin::get_property(const std::string& name, const ov::AnyMap& options)
     if (name == ov::internal::caching_properties) {
         return decltype(ov::internal::caching_properties)::value_type(get_caching_properties());
     }
+    if (name == ov::intel_gpu::extension_fingerprint) {
+        const auto registry = get_extension_registry();
+        return decltype(ov::intel_gpu::extension_fingerprint)::value_type{registry ? registry->fingerprint() : std::string()};
+    }
 
     ov::AnyMap actual_runtime_info;
     auto prepare_actual_runtime_info = [&]() {
@@ -865,7 +869,8 @@ std::vector<ov::PropertyName> Plugin::get_caching_properties() {
         ov::PropertyName{ov::hint::dynamic_quantization_group_size.name(), PropertyMutability::RW},
         ov::PropertyName{ov::hint::activations_scale_factor.name(), PropertyMutability::RW},
         ov::PropertyName{ov::hint::kv_cache_precision.name(), PropertyMutability::RW},
-        ov::PropertyName{ov::internal::enable_runtime_extension.name(), PropertyMutability::RW},
+        ov::PropertyName{ov::internal::enable_runtime_extension_passes.name(), PropertyMutability::RW},
+        ov::PropertyName{ov::intel_gpu::extension_fingerprint.name(), PropertyMutability::RO},
         ov::PropertyName{ov::intel_gpu::runtime_type.name(), PropertyMutability::RO},
     };
 

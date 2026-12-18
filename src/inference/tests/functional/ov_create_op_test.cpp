@@ -9,51 +9,17 @@
 #include "common_test_utils/test_assertions.hpp"
 #include "openvino/core/attribute_visitor.hpp"
 #include "openvino/core/except.hpp"
-#include "openvino/core/op_extension.hpp"
 #include "openvino/op/op.hpp"
-#include "openvino/op/parameter.hpp"
 #include "openvino/op/util/attr_types.hpp"
-#include "openvino/runtime/core.hpp"
 #include "openvino/runtime/extension/op_attributes.hpp"
-#include "openvino/runtime/extension/op_factory.hpp"
-#include "openvino/runtime/internal_properties.hpp"
 
 namespace {
 
-class CreateOpTestOp : public ov::op::Op {
-public:
-    OPENVINO_OP("CreateOpTestOp", "create_op_test");
-
-    CreateOpTestOp() = default;
-
-    void validate_and_infer_types() override {
-        NODE_VALIDATION_CHECK(this, m_count >= 0, "count must be non-negative");
-        set_output_type(0, get_input_element_type(0), get_input_partial_shape(0));
-    }
-
-    bool visit_attributes(ov::AttributeVisitor& visitor) override {
-        visitor.on_attribute("alpha", m_alpha);
-        visitor.on_attribute("count", m_count);
-        visitor.on_attribute("mode", m_mode);
-        return true;
-    }
-
-    std::shared_ptr<ov::Node> clone_with_new_inputs(const ov::OutputVector& new_args) const override {
-        auto op = std::make_shared<CreateOpTestOp>(*this);
-        op->set_arguments(new_args);
-        return op;
-    }
-
-    float m_alpha = 1.0f;
-    int64_t m_count = 0;
-    std::string m_mode = "default";
-};
-
 // Operation with an attribute of every kind that ov::AttributeVisitor offers. Defaults are zero values, so that an
-// attribute that is not restored by ov::create_op is detected.
+// attribute that is not read is detected.
 class AttributeKindsOp : public ov::op::Op {
 public:
-    OPENVINO_OP("AttributeKindsOp", "create_op_test");
+    OPENVINO_OP("AttributeKindsOp", "read_attributes_test");
 
     AttributeKindsOp() = default;
 
@@ -145,7 +111,7 @@ public:
 // Operation with an attribute that has no canonical representation
 class UnsupportedAttributeOp : public ov::op::Op {
 public:
-    OPENVINO_OP("UnsupportedAttributeOp", "create_op_test");
+    OPENVINO_OP("UnsupportedAttributeOp", "read_attributes_test");
 
     UnsupportedAttributeOp() = default;
 
@@ -161,106 +127,10 @@ public:
     ov::PartialShape m_partial_shape{2, -1};
 };
 
-class CreateOpTest : public ::testing::Test {
-protected:
-    void SetUp() override {
-        m_core.add_extension(std::make_shared<ov::OpExtension<CreateOpTestOp>>());
-        m_core.add_extension(std::make_shared<ov::OpExtension<AttributeKindsOp>>());
-        m_input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{2, -1});
-    }
-
-    ov::Core m_core;
-    std::shared_ptr<ov::op::v0::Parameter> m_input;
-};
-
-std::shared_ptr<CreateOpTestOp> as_test_op(const ov::OutputVector& outputs) {
-    EXPECT_EQ(outputs.size(), 1u);
-    return ov::as_type_ptr<CreateOpTestOp>(outputs.at(0).get_node_shared_ptr());
-}
-
 }  // namespace
 
-TEST_F(CreateOpTest, CreatesOperationWithAttributes) {
-    const auto outputs = ov::create_op(m_core,
-                                       "CreateOpTestOp",
-                                       "create_op_test",
-                                       {m_input},
-                                       {{"alpha", 2.5f}, {"count", int64_t{3}}, {"mode", std::string("fast")}});
-    const auto op = as_test_op(outputs);
-    ASSERT_NE(op, nullptr);
-    EXPECT_FLOAT_EQ(op->m_alpha, 2.5f);
-    EXPECT_EQ(op->m_count, 3);
-    EXPECT_EQ(op->m_mode, "fast");
-    EXPECT_EQ(outputs[0].get_partial_shape(), (ov::PartialShape{2, -1}));
-}
-
-TEST_F(CreateOpTest, MissingAttributesKeepDefaults) {
-    const auto op = as_test_op(ov::create_op(m_core, "CreateOpTestOp", "create_op_test", {m_input}));
-    ASSERT_NE(op, nullptr);
-    EXPECT_FLOAT_EQ(op->m_alpha, 1.0f);
-    EXPECT_EQ(op->m_count, 0);
-    EXPECT_EQ(op->m_mode, "default");
-}
-
-TEST_F(CreateOpTest, AcceptsAccessorType) {
-    // float attributes are visited through a double accessor
-    const auto op = as_test_op(ov::create_op(m_core, "CreateOpTestOp", "create_op_test", {m_input}, {{"alpha", 0.5}}));
-    ASSERT_NE(op, nullptr);
-    EXPECT_FLOAT_EQ(op->m_alpha, 0.5f);
-}
-
-TEST_F(CreateOpTest, UnregisteredOperationThrows) {
-    OV_EXPECT_THROW(ov::create_op(m_core, "CreateOpTestOp", "other_version", {m_input}),
-                    ov::Exception,
-                    ::testing::AllOf(::testing::HasSubstr("CreateOpTestOp"),
-                                     ::testing::HasSubstr("other_version"),
-                                     ::testing::HasSubstr("add_extension")));
-}
-
-TEST_F(CreateOpTest, OperationsOfAnotherCoreAreNotVisible) {
-    ov::Core other;
-    OV_EXPECT_THROW(ov::create_op(other, "CreateOpTestOp", "create_op_test", {m_input}), ov::Exception, ::testing::_);
-}
-
-TEST_F(CreateOpTest, RegisteredExtensionsProperty) {
-    const auto extensions = m_core.get_property("", ov::internal::registered_extensions);
-    EXPECT_EQ(extensions.size(), 2u);
-    const auto extension = std::make_shared<ov::OpExtension<CreateOpTestOp>>();
-    ov::Core other;
-    EXPECT_TRUE(other.get_property("", ov::internal::registered_extensions).empty());
-    other.add_extension(extension);
-    const auto other_extensions = other.get_property("", ov::internal::registered_extensions);
-    ASSERT_EQ(other_extensions.size(), 1u);
-    EXPECT_EQ(other_extensions.front(), extension);
-    EXPECT_EQ(m_core.get_property("", ov::internal::registered_extensions).size(), 2u);
-}
-
-TEST_F(CreateOpTest, BuiltinOperationsAreNotServed) {
-    OV_EXPECT_THROW(ov::create_op(m_core, "Relu", "opset1", {m_input}), ov::Exception, ::testing::_);
-}
-
-TEST_F(CreateOpTest, UnknownAttributeThrows) {
-    OV_EXPECT_THROW_HAS_SUBSTRING(
-        ov::create_op(m_core, "CreateOpTestOp", "create_op_test", {m_input}, {{"alhpa", 2.0f}}),
-        ov::Exception,
-        "alhpa");
-}
-
-TEST_F(CreateOpTest, WrongAttributeTypeThrows) {
-    OV_EXPECT_THROW_HAS_SUBSTRING(
-        ov::create_op(m_core, "CreateOpTestOp", "create_op_test", {m_input}, {{"count", std::string("three")}}),
-        ov::Exception,
-        "count");
-}
-
-TEST_F(CreateOpTest, ValidationErrorIsReported) {
-    OV_EXPECT_THROW(ov::create_op(m_core, "CreateOpTestOp", "create_op_test", {m_input}, {{"count", int64_t{-1}}}),
-                    ov::Exception,
-                    ::testing::_);
-}
-
 // The canonical attribute types are the only ones that ov::read_attributes() produces.
-TEST_F(CreateOpTest, ReadAttributesReturnsCanonicalTypes) {
+TEST(ReadAttributes, ReturnsCanonicalTypes) {
     AttributeKindsOp op;
     op.set_non_default_values();
     const auto attrs = ov::read_attributes(op);
@@ -287,67 +157,12 @@ TEST_F(CreateOpTest, ReadAttributesReturnsCanonicalTypes) {
     EXPECT_EQ(attrs.at("texts").as<std::vector<std::string>>(), (std::vector<std::string>{"x", "yz"}));
 }
 
-// read_attributes() followed by create_op() restores every attribute kind, including the narrow integer and float
-// vectors that are exposed with a canonical wider type.
-TEST_F(CreateOpTest, ReadAttributesRoundTripsThroughCreateOp) {
-    AttributeKindsOp source;
-    source.set_non_default_values();
-    const auto created =
-        ov::create_op(m_core, "AttributeKindsOp", "create_op_test", {m_input}, ov::read_attributes(source));
-    ASSERT_EQ(created.size(), 1u);
-    const auto op = ov::as_type_ptr<AttributeKindsOp>(created[0].get_node_shared_ptr());
-    ASSERT_NE(op, nullptr);
-    EXPECT_EQ(op->m_flag, source.m_flag);
-    EXPECT_EQ(op->m_i8, source.m_i8);
-    EXPECT_EQ(op->m_u16, source.m_u16);
-    EXPECT_EQ(op->m_i32, source.m_i32);
-    EXPECT_EQ(op->m_u32, source.m_u32);
-    EXPECT_EQ(op->m_i64, source.m_i64);
-    EXPECT_EQ(op->m_u64, source.m_u64);
-    EXPECT_EQ(op->m_f32, source.m_f32);
-    EXPECT_EQ(op->m_f64, source.m_f64);
-    EXPECT_EQ(op->m_text, source.m_text);
-    EXPECT_EQ(op->m_type, source.m_type);
-    EXPECT_EQ(op->m_mode, source.m_mode);
-    EXPECT_EQ(op->m_shape, source.m_shape);
-    EXPECT_EQ(op->m_strides, source.m_strides);
-    EXPECT_EQ(op->m_i8s, source.m_i8s);
-    EXPECT_EQ(op->m_i32s, source.m_i32s);
-    EXPECT_EQ(op->m_u32s, source.m_u32s);
-    EXPECT_EQ(op->m_i64s, source.m_i64s);
-    EXPECT_EQ(op->m_u64s, source.m_u64s);
-    EXPECT_EQ(op->m_f32s, source.m_f32s);
-    EXPECT_EQ(op->m_f64s, source.m_f64s);
-    EXPECT_EQ(op->m_texts, source.m_texts);
-
-    const auto expected = ov::read_attributes(source);
-    const auto actual = ov::read_attributes(*op);
-    ASSERT_EQ(actual.size(), expected.size());
-    for (const auto& [name, value] : expected) {
-        EXPECT_TRUE(actual.at(name) == value) << name;
-    }
-}
-
-TEST_F(CreateOpTest, NarrowVectorAttributeOutOfRangeThrows) {
-    OV_EXPECT_THROW_HAS_SUBSTRING(ov::create_op(m_core,
-                                                "AttributeKindsOp",
-                                                "create_op_test",
-                                                {m_input},
-                                                {{"i32s", std::vector<int64_t>{int64_t{1} << 40}}}),
-                                  ov::Exception,
-                                  "i32s");
-    OV_EXPECT_THROW_HAS_SUBSTRING(
-        ov::create_op(m_core, "AttributeKindsOp", "create_op_test", {m_input}, {{"u32s", std::vector<int64_t>{-1}}}),
-        ov::Exception,
-        "u32s");
-}
-
-TEST_F(CreateOpTest, ReadAttributesRejectsAttributeWithoutCanonicalType) {
+TEST(ReadAttributes, RejectsAttributeWithoutCanonicalType) {
     UnsupportedAttributeOp op;
     OV_EXPECT_THROW_HAS_SUBSTRING(ov::read_attributes(op), ov::Exception, "partial_shape");
 }
 
-TEST_F(CreateOpTest, ReadAttributesRejectsIntegerThatDoesNotFitInt64) {
+TEST(ReadAttributes, RejectsIntegerThatDoesNotFitInt64) {
     AttributeKindsOp op;
     op.m_u64s = {std::numeric_limits<uint64_t>::max()};
     OV_EXPECT_THROW_HAS_SUBSTRING(ov::read_attributes(op), ov::Exception, "u64s");

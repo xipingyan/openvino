@@ -2,15 +2,15 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-// Extension operations are available to OpenVINO users through IR (read_model) and the dev API
-// (ov::create_op) only when the extension library is loaded. The tests depend on OpenVINO only.
+// Extension operations are available to OpenVINO users through IR (read_model) and the operation classes of the
+// developer API only when the extension library is loaded. The tests create operations by name through the extension
+// objects of the library (test_attributes_helper.hpp) and do not compile or link the extension sources.
 
 #include <gtest/gtest.h>
 
 #include "openvino/core/except.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/runtime/core.hpp"
-#include "openvino/runtime/extension/op_factory.hpp"
 #include "test_utils.hpp"
 
 using namespace ov_ext_test;
@@ -18,7 +18,7 @@ using namespace ov_ext_test;
 namespace {
 
 std::shared_ptr<ov::Model> make_model() {
-    return make_scale_add_model(core_with_extension(), ov::element::f32, {-1, 4, -1, -1}, 2.5f, -1.0f);
+    return make_scale_add_model(ov::element::f32, {-1, 4, -1, -1}, 2.5f, -1.0f);
 }
 
 void expect_missing_op_error(const ov::Exception& e) {
@@ -76,21 +76,19 @@ TEST(RuntimeExtensionPublicOp, CpuReportsUnsupported) {
     EXPECT_THROW(core.compile_model(model, "CPU"), ov::Exception);
 }
 
-TEST(RuntimeExtensionPublicOp, CreateOpFailsWithoutExtension) {
-    ov::Core core;
+TEST(RuntimeExtensionPublicOp, CreateOpFailsWhenTheLibraryDoesNotProvideIt) {
     auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, 4});
     try {
-        ov::create_op(core, "ExtScaleAdd", "ve1", {x}, {{"alpha", 2.0f}});
-        FAIL() << "create_op must fail without the extension";
+        create_op(mock_library("pair"), "ExtScaleAdd", "ve1", {x}, {{"alpha", 2.0f}});
+        FAIL() << "create_op must fail when the library does not provide the operation";
     } catch (const ov::Exception& e) {
         expect_missing_op_error(e);
     }
 }
 
 TEST(RuntimeExtensionPublicOp, CreateOpWithExplicitExtension) {
-    auto core = core_with_extension();
     auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{2, -1});
-    const auto outputs = ov::create_op(core, "ExtScaleAdd", "ve1", {x}, {{"alpha", 0.5f}, {"beta", 3.0f}});
+    const auto outputs = create_op(extension_library(), "ExtScaleAdd", "ve1", {x}, {{"alpha", 0.5f}, {"beta", 3.0f}});
     ASSERT_EQ(outputs.size(), 1u);
     const auto op = outputs[0].get_node_shared_ptr();
     EXPECT_STREQ(op->get_type_info().name, "ExtScaleAdd");
@@ -116,25 +114,26 @@ TEST(RuntimeExtensionPublicOp, CreateOpMatchesReadModel) {
 }
 
 TEST(RuntimeExtensionPublicOp, CreateOpRejectsInvalidAttributes) {
-    auto core = core_with_extension();
+    const auto library = extension_library();
     auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, 4});
-    EXPECT_THROW(ov::create_op(core, "ExtScaleAdd", "ve1", {x}, {{"gamma", 1.0f}}), ov::Exception);
-    EXPECT_THROW(ov::create_op(core, "ExtScaleAdd", "ve1", {x}, {{"alpha", std::string("2")}}), ov::Exception);
+    EXPECT_THROW(create_op(library, "ExtScaleAdd", "ve1", {x}, {{"gamma", 1.0f}}), ov::Exception);
+    EXPECT_THROW(create_op(library, "ExtScaleAdd", "ve1", {x}, {{"alpha", std::string("2")}}), ov::Exception);
     auto i32 = std::make_shared<ov::op::v0::Parameter>(ov::element::i32, ov::PartialShape{1, 4});
-    EXPECT_THROW(ov::create_op(core, "ExtScaleAdd", "ve1", {i32}), ov::Exception);
+    EXPECT_THROW(create_op(library, "ExtScaleAdd", "ve1", {i32}), ov::Exception);
 }
 
 TEST(RuntimeExtensionPublicOp, ReluAttributeRoundTrip) {
     auto core = core_with_extension();
     auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, 4});
-    auto relu_op = ov::create_op(core, "ExtScaleAdd", "ve1", {x}, {{"alpha", 2.0f}, {"relu", true}});
+    auto relu_op = create_op(extension_library(), "ExtScaleAdd", "ve1", {x}, {{"alpha", 2.0f}, {"relu", true}});
     const auto ir = serialize(std::make_shared<ov::Model>(relu_op, ov::ParameterVector{x}));
     EXPECT_NE(ir.xml.find("relu=\"true\""), std::string::npos) << ir.xml;
 
     auto model = core.read_model(ir.xml, ir.weights());
     EXPECT_NE(serialize(model).xml.find("relu=\"true\""), std::string::npos);
 
-    EXPECT_THROW(ov::create_op(core, "ExtScaleAdd", "ve1", {x}, {{"relu", std::string("yes")}}), ov::Exception);
+    EXPECT_THROW(create_op(extension_library(), "ExtScaleAdd", "ve1", {x}, {{"relu", std::string("yes")}}),
+                 ov::Exception);
 }
 
 // IR written before the relu attribute existed has no such attribute: it must read as relu = false.

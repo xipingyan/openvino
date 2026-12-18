@@ -40,12 +40,13 @@ set_target_properties(${pair_target} PROPERTIES
 list(APPEND OV_EXT_MOCK_TARGETS ${pair_target})
 
 #
-# Functional tests: consume the extension like any OpenVINO user (IR, ov::create_op dev API, plugins) and
+# Functional tests: consume the extension like any OpenVINO user (IR, plugins) and
 # depend on OpenVINO only. They must not include or compile extension sources.
 #
 set(TEST_TARGET ov_runtime_extension_tests)
 add_executable(${TEST_TARGET}
     ${CMAKE_CURRENT_SOURCE_DIR}/test_utils.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/test_attributes_helper.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test_handshake.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test_discovery.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test_public_op.cpp

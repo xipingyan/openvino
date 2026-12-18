@@ -15,8 +15,8 @@ infrastructure end to end.
 
 ## GPU plugin pass
 
-The passes run only for a compilation that sets `ov::internal::enable_runtime_extension`
-(`ENABLE_RUNTIME_EXTENSION`) to `true`; without it the model is compiled as written.
+The passes run only for a compilation that sets `ov::internal::enable_runtime_extension_passes`
+(`ENABLE_RUNTIME_EXTENSION_PASSES`) to `true`; without it the model is compiled as written.
 
 `ov_ext.FuseScaleAdd` (PRE_GPU_TRANSFORMATIONS) replaces
 `Add(Multiply(x, scalar_const), scalar_const)` with `ExtScaleAdd` when `x` is

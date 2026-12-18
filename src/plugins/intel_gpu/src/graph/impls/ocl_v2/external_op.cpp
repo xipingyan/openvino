@@ -352,11 +352,18 @@ public:
                 } else {
                     const auto mem = instance.dep_memory_ptr(idx);
                     // Locking usm_device memory performs a blocking copy which, on an in-order queue, waits for the
-                    // producers. Other allocations are mapped directly, so the producers must be waited for explicitly.
-                    const bool blocking_copy =
-                        mem && mem->get_allocation_type() == allocation_type::usm_device && strm.get_queue_type() == QueueTypes::in_order;
+                    // producers. Other allocations are mapped directly, so the producer must be waited for explicitly:
+                    // on an out-of-order queue only for the event of this input (no event means no pending work), on an
+                    // in-order queue there are no per-dependency events and the queue is drained (as primitive_inst
+                    // does for shape infer dependencies).
+                    const bool in_order = strm.get_queue_type() == QueueTypes::in_order;
+                    const bool blocking_copy = mem && mem->get_allocation_type() == allocation_type::usm_device && in_order;
                     if (!blocking_copy) {
-                        strm.finish();
+                        if (in_order) {
+                            strm.finish();
+                        } else if (const auto& producer_event = instance.dependencies().at(idx).first->get_impl_params()->out_event) {
+                            strm.wait_for_events({producer_event});
+                        }
                     }
                     m_host_values.push_back(read_host_value(idx, mem, strm));
                 }

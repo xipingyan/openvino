@@ -18,8 +18,8 @@
 #include "openvino/op/parameter.hpp"
 #include "openvino/pass/serialize.hpp"
 #include "openvino/runtime/core.hpp"
-#include "openvino/runtime/extension/op_factory.hpp"
 #include "openvino/runtime/tensor.hpp"
+#include "test_attributes_helper.hpp"
 
 namespace ov_ext_test {
 
@@ -112,15 +112,14 @@ inline ov::Core core_with_extension() {
     return core;
 }
 
-/// y = ExtScaleAdd(x, alpha, beta), created through the OpenVINO dev API (ov::create_op): the tests depend on
-/// OpenVINO only and do not compile or link the extension sources.
-inline std::shared_ptr<ov::Model> make_scale_add_model(const ov::Core& core,
-                                                       ov::element::Type type,
+/// y = ExtScaleAdd(x, alpha, beta), created by name through the extension objects of the library (create_op of
+/// test_attributes_helper.hpp): the tests do not compile or link the extension sources.
+inline std::shared_ptr<ov::Model> make_scale_add_model(ov::element::Type type,
                                                        const ov::PartialShape& shape,
                                                        float alpha,
                                                        float beta) {
     auto x = std::make_shared<ov::op::v0::Parameter>(type, shape);
-    auto y = ov::create_op(core, "ExtScaleAdd", "ve1", {x}, {{"alpha", alpha}, {"beta", beta}});
+    auto y = create_op(extension_library(), "ExtScaleAdd", "ve1", {x}, {{"alpha", alpha}, {"beta", beta}});
     return std::make_shared<ov::Model>(y, ov::ParameterVector{x});
 }
 

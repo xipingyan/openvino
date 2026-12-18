@@ -31,11 +31,9 @@ flowchart LR
    version, toolchain flags, OpenVINO version window and payload, then pins the
    library (`RTLD_NODELETE`) so objects created by it stay valid for the process
    lifetime.
-3. Op extensions are registered in the Core (IR reader, `read_model`). Other
-   components build graphs with them through the dev API
-   `ov::create_op(core, type, version, inputs, attributes)`
-   (`openvino/runtime/extension/op_factory.hpp`), which looks the operation up in
-   the extensions of that core; the op classes are never linked. Device
+3. Op extensions are registered in the Core (IR reader, `read_model`). C++ consumers build graphs with the op
+   classes of the developer API (`openvino/extension/dev/ops/`, linked against the shared library), Python with
+   `NodeFactory`; OpenVINO has no operation factory of its own. Device
    extensions (`ov::KernelProviderExtension`) are exposed to plugins through
    `ICore::get_extensions_for_device()`; `ICore::get_extensions_epoch()` lets
    plugins cache what they built from them.
@@ -45,16 +43,13 @@ flowchart LR
 - `Plugin::get_config_for_device()` attaches a frozen `GpuExtensionRegistry`
   (providers by op type / id, passes, content hash) to every
   `ExecutionConfig` used for compile / import / query.
-- The registry is idempotent: a binder reports `content_id()` (binder interface
-  version 2; version 1 binders are still bound, without deduplication) and a
-  binder whose id is already bound is skipped. The same library reaching one
-  `ov::Core` through `add_extension(path)` and through a loader that injects the
-  extension objects is therefore bound once. Different content that registers the same
-  provider id or pass name is still an error; two different library files with
-  the same content give a warning.
+- Every load of the library goes through `ov::Core::add_extension(path)`, which deduplicates by library handle, so the
+  registry binds an extension once per `ov::Core`. A binder that registers a provider id or pass name that is already
+  bound (two different extensions, or two different copies of the library) is an error that is reported by the
+  compilations that need the extension.
 - Transformations: PRE passes run before the GPU pipeline, POST passes just
   before `ResolveNameCollisions`. They run only for a compilation that sets
-  `ov::internal::enable_runtime_extension` (`ENABLE_RUNTIME_EXTENSION`, default
+  `ov::internal::enable_runtime_extension_passes` (`ENABLE_RUNTIME_EXTENSION_PASSES`, default
   `false`), so loading an extension does not change other compilations, even in
   the same `ov::Core`. Operations of a loaded extension compile without it. The
   passes must only rewrite subgraphs they fully recognize. Extensions cannot
@@ -79,14 +74,15 @@ flowchart LR
   (and Core recompiles) if the provider is missing or its hash changed.
 - Model cache compatibility: models that contain extension operations are
   protected by the provider hash stored in the blob (see above).
-  `ENABLE_RUNTIME_EXTENSION` is a caching property, so a model compiled with
-  and without the passes is cached separately. The provider hash covers every
-  source of the extension, pass sources included, so a cached model that
-  contains an extension operation is recompiled when a pass changes. Known
-  limit: a model compiled with the passes that did not get an extension
-  operation is not recompiled when a pass changes (the cached result stays
-  correct, it only misses the new optimization). Compilations that do not ask
-  for the passes are never invalidated by an extension.
+  `ENABLE_RUNTIME_EXTENSION_PASSES` is a caching property, so a model compiled with
+  and without the passes is cached separately. The read-only caching property
+  `GPU_EXTENSION_FINGERPRINT` (`GpuExtensionRegistry::fingerprint()`: the provider ids with their content hashes and
+  the pass names) changes the cache key of every GPU model whenever the bound extension logic changes, so a cached model
+  that the passes did not rewrite is recompiled as well. The provider hash covers every source of the extension, pass
+  sources included. The property is empty when no extension is bound, so the cache key of a run without extensions is
+  the one of a build without the extension framework. The cache of a Core that loaded an extension is invalidated once
+  per extension change, for all models of that Core, also for those compiled without the passes (the cache key is
+  computed without the compile properties of the user).
 
 ## Lifetime
 

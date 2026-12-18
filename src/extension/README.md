@@ -13,7 +13,7 @@ src/extension/
 ├── docs/                  architecture, add_new_op, release_maintenance, upstream_ledger, ops/
 ├── include/openvino/extension/dev/   developer API: visibility.hpp, ops/ve<N>/<op>.hpp (installed, linkable)
 ├── src/
-│   ├── extension_entry.cpp                OPENVINO_CREATE_RUNTIME_EXTENSIONS + OPENVINO_CREATE_EXTENSIONS
+│   ├── extension_entry.cpp                OPENVINO_CREATE_RUNTIME_EXTENSIONS
 │   ├── ops/ve<N>/                         op implementations
 │   └── gpu/                               binder/ (framework), ve<N>/ (providers, passes, kernels, registrations.hpp)
 ├── tests/                 handshake, loading, lifecycle, public op, provider logic, GPU
@@ -59,26 +59,22 @@ A mismatch is reported as an `ov::Exception` with the reason.
 
 The library is a `SHARED` library with a SONAME, installed next to `libopenvino` (component `runtime_extension`, CMake
 package `OpenVINORuntimeExtension`, target `openvino::runtime::extension`, the OpenVINO version must match exactly). It exports
-the two entry points (`ov_create_runtime_extensions`, `create_extensions`) and the developer API classes
+the one entry point (`ov_create_runtime_extensions`, used by `ov::Core::add_extension(path)`) and the developer API classes
 `ov::op::extension::ve<N>::*` (headers in `openvino/extension/dev/ops/ve<N>/`, EXPERIMENTAL: guaranteed for the current
 OpenVINO release and N-1 only). Everything else is hidden. Extension operations can be obtained in these ways:
 
 - C++ graph construction with the class: `#include "openvino/extension/dev/ops/ve1/ext_scale_add.hpp"` and link
   `openvino::runtime::extension`. The consumer's own RPATH (or `LD_LIBRARY_PATH`) must point to the OpenVINO library
   directory; the RPATH of this library only locates `libopenvino`;
-- loaders that open the library themselves (for example the GenAI extension loader): `dlopen(path)` + `create_extensions` +
-  `ov::Core::add_extension(vector)`; the loader never `dlclose`s the library. A loader may call `ov_create_runtime_extensions`
-  only to read the manifest (version check) and release the payload with `destroy_payload`;
+- loaders that open the library themselves (for example the GenAI extension loader): register it with
+  `ov::Core::add_extension(resolved_path)` (the library has no other entry point, so the ABI handshake, the pin and the
+  per-Core deduplication apply once; opening it earlier, e.g. as a dependency of another extension, is fine). The loader
+  never `dlclose`s the library;
 
 - IR: `core.read_model(...)` of an IR with `version="ve<N>"` operations;
-- C++ graph construction: the dev API `ov::create_op` from
-  `openvino/runtime/extension/op_factory.hpp`:
+- Python: `NodeFactory.add_extension(path)` and `create(type, inputs, attributes)`.
 
-  ```cpp
-  auto y = ov::create_op(core, "ExtScaleAdd", "ve1", {x}, {{"alpha", 2.0f}, {"beta", 1.0f}});
-  ```
-
-Both fail with an `ov::Exception` naming the operation when the extension is not
+IR reading fails with an `ov::Exception` naming the operation when the extension is not
 loaded in that core. Adding an operation to the extension needs no OpenVINO change.
 
 ## Operations
@@ -98,7 +94,7 @@ when the kernels change.
 ## Tests
 
 ```bash
-bin/intel64/Release/ov_runtime_extension_tests       # functional: OpenVINO API only (IR, ov::create_op, GPU)
+bin/intel64/Release/ov_runtime_extension_tests       # functional: OpenVINO API only (IR, GPU)
 bin/intel64/Release/ov_runtime_extension_unit_tests  # white-box: provider logic and passes
 ```
 

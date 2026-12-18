@@ -63,7 +63,6 @@ def main() -> int:
 
     errors = []
     required = [
-        "create_extensions",
         "ov_create_runtime_extensions",
         "ov::op::extension::ve1::A::g()",
         "ov::op::extension::ve1::A::f() const",
@@ -78,7 +77,7 @@ def main() -> int:
     ]
     errors += [f"not exported: {s}" for s in required if s not in symbols]
     for s in sorted(symbols):
-        outside = ("create_extensions", "ov_create_runtime_extensions")
+        outside = ("ov_create_runtime_extensions",)
         if s not in outside and "ov::op::extension::ve1::" not in s and "ov::op::extension::ve10::" not in s:
             errors.append(f"exported but must be hidden: {s}")
     for e in errors:

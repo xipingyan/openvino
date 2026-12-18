@@ -18,7 +18,7 @@ Scope: everything under `src/extension/`. Read [README.md](README.md) and
 | R9 | No OpenVINO version conditionals (`#if OPENVINO_VERSION...`, `OV_EXT_SDK_AT_LEAST`). The only allowed conditional is on `OV_GPU_EXTENSION_SPI_VERSION`, and only in the adapter layer `src/gpu/binder/`: it keeps one source working with the SPI of master and of the previous release (N-1), each branch commented with the N-1 release and removed when N-1 leaves the window. Operation, provider and pass code never contain it. The SPI of N-1 is frozen in `tests/mocks/sdk_prev` and verified by `ov_runtime_extension_prev_spi_tests`. See skill `ov-runtime-extension-release`. | `check_purity.py --no-version-ifs`, `ctest -R "ov_ext_prev_spi_tests\|ov_ext_spi_snapshot"` |
 | R10 | Providers and passes hold no global mutable state (several `ov::Core` objects may coexist). | review + lifecycle tests |
 | R12 | Developer API headers (`include/openvino/extension/dev/**`) include only OpenVINO public `openvino/**` headers and other developer API headers of the extension; their signatures show only `openvino/**` types. Experimental: guaranteed for the current OpenVINO release and N-1 only. | `check_purity.py --dev-api`, `UT-HDR` |
-| R13 | Export whitelist of `libopenvino_runtime_extension`: `ov_create_runtime_extensions`, `create_extensions` and `ov::op::extension::ve<N>::*` (members, vtable, typeinfo). Linux: [cmake/version_script.map](cmake/version_script.map) (GNU ld matches quoted patterns literally: data symbols use unquoted mangled patterns); Windows: `OV_RUNTIME_EXTENSION_API`. | `ctest -R "ov_ext_exports\|ov_ext_version_script"` |
+| R13 | Export whitelist of `libopenvino_runtime_extension`: `ov_create_runtime_extensions` (the only entry point: every loader uses `ov::Core::add_extension(path)`; `create_extensions` is not exported) and `ov::op::extension::ve<N>::*` (members, vtable, typeinfo). Linux: [cmake/version_script.map](cmake/version_script.map) (GNU ld matches quoted patterns literally: data symbols use unquoted mangled patterns); Windows: `OV_RUNTIME_EXTENSION_API`. | `ctest -R "ov_ext_exports\|ov_ext_version_script"` |
 | R14 | The extension never depends on GenAI: no `openvino/genai/**` include. | `check_purity.py --ext-includes` |
 | R11 | OpenVINO public API is unchanged: no diff in `src/core/include`, `src/inference/include`, `src/bindings/c/include`, `src/bindings/python/src/openvino` relative to the merge-base. New interfaces go to `src/core/dev_api`, `src/inference/dev_api`, `openvino::util` or plugin internals (the C ABI handshake headers are core dev API). | `check_purity.py --public-api <base>` |
 
@@ -35,7 +35,7 @@ Follow [docs/add_new_op.md](docs/add_new_op.md); the full step by step workflow
 [.agents/skills/ov-runtime-extension-add-op](.agents/skills/ov-runtime-extension-add-op/SKILL.md). Changing the semantics of an
 existing op requires a new `ve<N>` namespace and IR version. Transformations are
 plugin-side passes registered through `IGpuPassRegistry`; they run only for a compilation that sets
-`ov::internal::enable_runtime_extension`.
+`ov::internal::enable_runtime_extension_passes`.
 
 ## GPU
 
@@ -54,7 +54,7 @@ plugin-side passes registered through `IGpuPassRegistry`; they run only for a co
   listed by hand. Every file under `src/` and `include/` feeds `kernels::sources_hash` (`embed_kernels.py --hash-dir`),
   which invalidates cached GPU compiled models that contain an operation of the extension when its passes or providers
   change.
-- Passes run only for a compilation with `ov::internal::enable_runtime_extension`: match only what you fully recognize.
+- Passes run only for a compilation with `ov::internal::enable_runtime_extension_passes`: match only what you fully recognize.
 - `internal_buffers()` depends on shapes / attributes only (no host values).
 - Global work size must be a multiple of the local work size.
 - Kernels must not write their inputs: in-place input mutation is not part of the GPU SPI v1.

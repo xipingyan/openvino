@@ -9,7 +9,6 @@
 
 #pragma once
 
-#include "openvino/core/extension.hpp"
 #include "openvino/runtime/aligned_buffer.hpp"
 #include "openvino/runtime/properties.hpp"
 #include "openvino/runtime/threading/istreams_executor.hpp"
@@ -116,22 +115,13 @@ static constexpr Property<bool, PropertyMutability::RW> enable_lp_transformation
 /**
  * @brief Allow a plugin to run the transformation passes provided by runtime extensions (default: false).
  *
- * Runtime extensions are loaded per ov::Core. Operations they provide are always available once the extension is
- * loaded. Their transformation passes rewrite models, so they run only for a compilation that asks for them with this
- * property. The value is part of the compiled model cache key.
+ * Only the plugin passes are gated by this property. Operations and kernel providers of a runtime extension are always
+ * available once the extension is loaded in an ov::Core. Passes rewrite models, so they run only for a compilation
+ * that asks for them with this property. The value is part of the compiled model cache key.
  * @ingroup ov_dev_api_plugin_api
  */
-static constexpr Property<bool, PropertyMutability::RW> enable_runtime_extension{"ENABLE_RUNTIME_EXTENSION"};
-
-/**
- * @brief Read-only core property: the extensions registered in this ov::Core (the list read_model uses).
- *
- * Read it with `core.get_property("", ov::internal::registered_extensions)`. It is used by developer API helpers
- * such as ov::create_op and is not listed as a supported property.
- * @ingroup ov_dev_api_plugin_api
- */
-static constexpr Property<std::vector<std::shared_ptr<ov::Extension>>, PropertyMutability::RO> registered_extensions{
-    "REGISTERED_EXTENSIONS"};
+static constexpr Property<bool, PropertyMutability::RW> enable_runtime_extension_passes{
+    "ENABLE_RUNTIME_EXTENSION_PASSES"};
 
 /**
  * @brief Read-only property to get plugin specific needed alignment for cache header

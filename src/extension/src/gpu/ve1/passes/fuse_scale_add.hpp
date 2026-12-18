@@ -12,7 +12,7 @@ namespace ov::op::extension::pass {
  * @brief GPU plugin side pass: Add(Multiply(x, scalar_alpha), scalar_beta) -> ve1::ExtScaleAdd(x, alpha, beta).
  *
  * Demonstration pass of the runtime extension. The GPU plugin runs it only for a compilation that asks for the
- * extension passes (ov::internal::enable_runtime_extension), so other compilations are never affected.
+ * extension passes (ov::internal::enable_runtime_extension_passes), so other compilations are never affected.
  *
  * Before:                         After:
  *

@@ -21,7 +21,7 @@ using namespace ov_ext_test;
 namespace {
 
 std::shared_ptr<ov::Model> make_scale_add_model() {
-    return ov_ext_test::make_scale_add_model(core_with_extension(), ov::element::f32, {1, 3, 8, 8}, 2.5f, -1.0f);
+    return ov_ext_test::make_scale_add_model(ov::element::f32, {1, 3, 8, 8}, 2.5f, -1.0f);
 }
 
 void copy_into(const fs::path& lib, const fs::path& dir) {

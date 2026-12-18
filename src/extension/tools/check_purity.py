@@ -38,7 +38,7 @@ OV_TREE_PATTERNS = [
 ]
 # Files allowed to mention the extension (option definition and gated add_subdirectory).
 OV_TREE_ALLOWED = {"cmake/features.cmake", "src/CMakeLists.txt"}
-OV_TREE_SKIP_PREFIXES = ("thirdparty/", "build", "bin/", ".git/", f"{EXT_REL}/")
+OV_TREE_SKIP_PREFIXES = ("thirdparty/", "build/", "bin/", ".git/", f"{EXT_REL}/")
 
 INCLUDE_RE = re.compile(r'^\s*#\s*include\s*([<"])([^>"]+)[>"]', re.MULTILINE)
 FORBIDDEN_INCLUDE_PREFIXES = ("intel_gpu/", "intel_cpu/", "intel_npu/", "cpu/", "graph/", "plugin/", "impls/", "src/plugins/")

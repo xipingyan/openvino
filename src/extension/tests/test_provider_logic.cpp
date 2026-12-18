@@ -6,6 +6,8 @@
 
 #include <gtest/gtest.h>
 
+#include <type_traits>
+
 #include "openvino/extension/dev/ops/ve1/ext_scale_add.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/constant.hpp"
@@ -15,6 +17,7 @@
 #include "openvino/op/relu.hpp"
 #include "openvino/pass/manager.hpp"
 #include "openvino/runtime/extension/op_attributes.hpp"
+#include "ops/legacy_alias.hpp"
 #include "ve1/passes/fuse_scale_add.hpp"
 #include "ve1/passes/fuse_scale_add_relu.hpp"
 #include "ve1/providers/ext_scale_add_provider.hpp"
@@ -197,4 +200,14 @@ TEST(FuseScaleAddReluPass, DoesNotFuseTwice) {
 
     EXPECT_EQ(count_ext_ops(model), 1u);
     EXPECT_TRUE(ov::is_type<ov::op::v0::Relu>(model->get_results().at(0)->input_value(0).get_node_shared_ptr()));
+}
+
+// The type info of a legacy alias points into its own version string: the object must not be copied or moved.
+TEST(LegacyAliasOpExtension, IsNeitherCopyableNorMovable) {
+    using Alias = ov::op::extension::LegacyAliasOpExtension<ExtScaleAdd>;
+    static_assert(!std::is_copy_constructible_v<Alias> && !std::is_move_constructible_v<Alias> &&
+                      !std::is_copy_assignable_v<Alias> && !std::is_move_assignable_v<Alias>,
+                  "LegacyAliasOpExtension must be neither copyable nor movable");
+    const auto alias = ov::op::extension::make_legacy_alias<ExtScaleAdd>("legacy_v0");
+    EXPECT_STREQ(alias->get_type_info().version_id, "legacy_v0");
 }

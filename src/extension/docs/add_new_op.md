@@ -15,7 +15,7 @@
 4. **Entry**: add `std::make_shared<ov::OpExtension<...>>()` to
    `src/extension_entry.cpp`.
 5. **Tests**: public op tests (IR round trip through `ov::Core::read_model` and
-   creation through `ov::create_op`) in `tests/test_public_op.cpp`. Functional
+   creation by name through `create_op` of `tests/test_attributes_helper.hpp`) in `tests/test_public_op.cpp`. Functional
    tests use the OpenVINO API only; tests that need the op class belong to
    `ov_runtime_extension_unit_tests`.
 6. **GPU provider** (`src/gpu/ve1/providers/<op>_provider.{hpp,cpp}`):

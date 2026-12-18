@@ -8,10 +8,11 @@
 //
 //   ExtPair  : out0 = a + b, out1 = a - b, one stage
 //   ExtPair2 : same result, two stages whose names are equal after sanitizing ("s-1" / "s_1")
+//   ExtHostScale : out = x * s, where the scalar s (input 1) is read on the host before every execution
 //
 // The extension also registers a PRE_GPU pass that replaces a Subtract carrying rt_info["ov_ext_test_pair_subtract"]
 // by output 1 of ExtPair: a multi-output extension operation that only exists after the plugin transformations. Like
-// every extension pass it runs only for a compilation with ov::internal::enable_runtime_extension.
+// every extension pass it runs only for a compilation with ov::internal::enable_runtime_extension_passes.
 
 #include <cstdlib>
 #include <cstring>
@@ -70,7 +71,7 @@ public:
     ExtPair(const ov::Output<ov::Node>& a, const ov::Output<ov::Node>& b) : PairBase(a, b) {
         constructor_validate_and_infer_types();
     }
-    // dtype, u32, count and shape only exercise ov::create_op, the kernel does not use them.
+    // dtype, u32, count and shape only exercise the attribute handling of the tests, the kernel does not use them.
     bool visit_attributes(ov::AttributeVisitor& visitor) override {
         visit_provider_attributes(visitor);
         visitor.on_attribute("dtype", m_dtype);
@@ -114,6 +115,30 @@ public:
 };
 
 constexpr const char* kPairSubtractFlag = "ov_ext_test_pair_subtract";
+
+// out = x * s with a one element input s that the kernel provider reads on the host (host_read_inputs).
+class ExtHostScale : public ov::op::Op {
+public:
+    OPENVINO_OP("ExtHostScale", "test");
+    ExtHostScale() = default;
+    ExtHostScale(const ov::Output<ov::Node>& x, const ov::Output<ov::Node>& s) : ov::op::Op({x, s}) {
+        constructor_validate_and_infer_types();
+    }
+    void validate_and_infer_types() override {
+        NODE_VALIDATION_CHECK(this, get_input_size() == 2, "expects two inputs");
+        set_output_type(0, get_input_element_type(0), get_input_partial_shape(0));
+    }
+    bool visit_attributes(ov::AttributeVisitor&) override {
+        return true;
+    }
+    bool has_evaluate() const override {
+        return false;
+    }
+    std::shared_ptr<ov::Node> clone_with_new_inputs(const ov::OutputVector& new_args) const override {
+        check_new_args_count(this, new_args);
+        return std::make_shared<ExtHostScale>(new_args.at(0), new_args.at(1));
+    }
+};
 
 // Subtract(a, b) with the rt_info flag -> output 1 of ExtPair(a, b)
 class FusePairSubtract : public ov::pass::MatcherPass {
@@ -218,11 +243,58 @@ private:
     bool m_two_stages;
 };
 
+const char* kHostScale = R"CL(
+__kernel void KERNEL_NAME(const __global float* x, __global float* y, uint n, float s) {
+    const uint i = get_global_id(0);
+    if (i < n) {
+        y[i] = x[i] * s;
+    }
+}
+)CL";
+
+class HostScaleProvider : public IGpuKernelProvider {
+public:
+    std::string provider_id() const override {
+        return "ExtHostScale@test";
+    }
+    std::string content_hash() const override {
+        return "test-host-scale-1";
+    }
+    bool validate(const NodeView& view) const override {
+        return view.inputs.size() == 2 && view.outputs.size() == 1 && view.inputs[0].type == ov::element::f32 &&
+               view.inputs[1].type == ov::element::f32;
+    }
+    std::vector<TensorDesc> infer_outputs(const NodeView& view) const override {
+        return {view.inputs.at(0)};
+    }
+    std::vector<uint32_t> host_read_inputs(const NodeView&) const override {
+        return {1};
+    }
+    std::vector<StageSpec> make_stages(const NodeView&) const override {
+        StageSpec stage;
+        stage.language = KernelLanguage::OCL;
+        stage.name = "main";
+        stage.source = kHostScale;
+        stage.args = {{ArgKind::INPUT, 0}, {ArgKind::OUTPUT, 0}, {ArgKind::SCALAR, 0}, {ArgKind::SCALAR, 1}};
+        return {stage};
+    }
+    void dispatch(uint32_t, const RuntimeView& view, DispatchSpec& out) const override {
+        const auto* scale = view.host_input(1);
+        OPENVINO_ASSERT(scale != nullptr, "the host value of input 1 is missing");
+        const size_t n = view.inputs.at(0).element_count();
+        const size_t rounded = ((n + 63) / 64) * 64;
+        out.gws = {rounded == 0 ? 64 : rounded, 1, 1};
+        out.lws = {64, 1, 1};
+        out.scalars = {Scalar::make_u32(static_cast<uint32_t>(n)), Scalar::make_f32(scale->as_scalar<float>())};
+    }
+};
+
 class Binder final : public IGpuExtensionBinder_v1 {
 public:
     bool bind_kernels(IGpuKernelRegistry& registry) const override {
         bool ok = registry.register_provider(ExtPair::get_type_info_static(), std::make_shared<PairProvider>(false));
         ok &= registry.register_provider(ExtPair2::get_type_info_static(), std::make_shared<PairProvider>(true));
+        ok &= registry.register_provider(ExtHostScale::get_type_info_static(), std::make_shared<HostScaleProvider>());
         return ok;
     }
     bool bind_passes(IGpuPassRegistry& registry) const override {
@@ -257,4 +329,5 @@ OPENVINO_CREATE_RUNTIME_EXTENSIONS("test_pair_extension",
                                    "0.0.0",
                                    std::make_shared<ov::OpExtension<ExtPair>>(),
                                    std::make_shared<ov::OpExtension<ExtPair2>>(),
+                                   std::make_shared<ov::OpExtension<ExtHostScale>>(),
                                    std::make_shared<PairGpuExtension>())

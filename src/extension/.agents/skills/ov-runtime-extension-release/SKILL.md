@@ -61,7 +61,7 @@ description: Maintain the OpenVINO runtime extension (src/extension) across Open
 | `Cannot find entry point` | Not an OpenVINO extension library | Check the path |
 | Extension not loaded (unsupported `ve<N>` operation) | Extensions are loaded only through `core.add_extension(path)`; nothing is loaded implicitly (no default directory, no environment variable) | Call `core.add_extension(path)` or pass `benchmark_app -extensions <path>` |
 | Cached GPU model recompiled once | Model with extension ops: provider hash differs (extension or its passes rebuilt) | Expected |
-| Extension pass does not fire | The compilation did not set `ov::internal::enable_runtime_extension` (`ENABLE_RUNTIME_EXTENSION`) to `true` | Set it in the `compile_model` config |
+| Extension pass does not fire | The compilation did not set `ov::internal::enable_runtime_extension_passes` (`ENABLE_RUNTIME_EXTENSION_PASSES`) to `true` | Set it in the `compile_model` config |
 
 ## Never
 

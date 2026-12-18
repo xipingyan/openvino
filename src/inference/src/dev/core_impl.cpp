@@ -1638,8 +1638,6 @@ ov::Any ov::CoreImpl::get_property_for_core(const std::string& name) const {
     } else if (name == ov::enable_mmap.name()) {
         const auto flag = m_core_config.get_enable_mmap();
         return decltype(ov::enable_mmap)::value_type(flag);
-    } else if (name == ov::internal::registered_extensions.name()) {
-        return decltype(ov::internal::registered_extensions)::value_type(get_extensions_copy());
     }
 
     OPENVINO_THROW("Exception is thrown while trying to call get_property with unsupported property: '", name, "'");

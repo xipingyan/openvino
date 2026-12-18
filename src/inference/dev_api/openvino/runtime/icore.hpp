@@ -275,6 +275,19 @@ public:
     virtual bool device_supports_model_caching(const std::string& device_name) const = 0;
 
     /**
+     * @brief Default virtual destructor
+     */
+    virtual ~ICore();
+
+private:
+    virtual void set_property(const std::string& device_name, const AnyMap& properties) = 0;
+    friend class ov::proxy::Plugin;
+
+public:
+    // The virtual methods below are declared after all the others, so that every virtual method that existed before
+    // keeps its position in the virtual table.
+
+    /**
      * @brief Returns extensions registered in the core that target the given device.
      * Only ov::KernelProviderExtension objects whose target device matches `device_name` (device index is ignored,
      * e.g. "GPU.1" matches "GPU") are returned. Returned pointers keep the owning library alive.
@@ -288,15 +301,6 @@ public:
      * Plugins may use it to refresh cached extension snapshots.
      */
     virtual uint64_t get_extensions_epoch() const;
-
-    /**
-     * @brief Default virtual destructor
-     */
-    virtual ~ICore();
-
-private:
-    virtual void set_property(const std::string& device_name, const AnyMap& properties) = 0;
-    friend class ov::proxy::Plugin;
 };
 
 }  // namespace ov

@@ -69,6 +69,11 @@ public:
     /// @brief Errors joined into one message (empty if there are none).
     std::string errors_to_string() const;
 
+    /// @brief Stable fingerprint of everything bound in this registry: the sorted (provider id, content hash) pairs and
+    /// the pass names with their stage. Empty if no provider and no pass is bound. It is part of the model cache key
+    /// (see Plugin::get_caching_properties), so a change of extension logic never serves a stale cached blob.
+    std::string fingerprint() const;
+
 private:
     bool m_frozen = false;
     std::vector<std::string> m_errors;
@@ -76,8 +81,6 @@ private:
     std::map<std::string, std::shared_ptr<const ext::IGpuKernelProvider>> m_by_id;
     std::vector<std::tuple<std::string, ext::GpuPassStage, ext::GpuPassRegisterFn>> m_passes;
     std::vector<ov::Extension::Ptr> m_owners;
-    /// content_id() of every bound binder, with the module (shared object) that provides it
-    std::map<std::string, const void*> m_content_ids;
 };
 
 }  // namespace ov::intel_gpu

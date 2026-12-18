@@ -24,6 +24,12 @@ public:
         : m_version(std::move(legacy_version)),
           m_type_info(T::get_type_info_static().name, m_version.c_str()) {}
 
+    // m_type_info points into m_version: a copy or a move would keep pointing into the source object.
+    LegacyAliasOpExtension(const LegacyAliasOpExtension&) = delete;
+    LegacyAliasOpExtension(LegacyAliasOpExtension&&) = delete;
+    LegacyAliasOpExtension& operator=(const LegacyAliasOpExtension&) = delete;
+    LegacyAliasOpExtension& operator=(LegacyAliasOpExtension&&) = delete;
+
     const ov::DiscreteTypeInfo& get_type_info() const override {
         return m_type_info;
     }
