@@ -27,18 +27,22 @@ struct external_op : public primitive_base<external_op> {
                 const ov::AnyMap& attrs,
                 size_t num_outputs,
                 std::vector<optional_data_type> output_data_types,
-                std::vector<uint32_t> host_read_inputs)
+                std::vector<uint32_t> host_read_inputs,
+                std::vector<uint32_t> inout_inputs = {})
         : primitive_base(id, inputs, num_outputs, std::move(output_data_types)),
           provider_id(std::move(provider_id)),
           attrs_blob(encode_attrs(attrs)),
           attrs(decode_attrs(attrs_blob)),
-          host_read_inputs(std::move(host_read_inputs)) {}
+          host_read_inputs(std::move(host_read_inputs)),
+          inout_inputs(std::move(inout_inputs)) {}
 
     std::string provider_id;
     /// Canonical encoding of `attrs` (source of truth for hashing, comparison and serialization)
     std::string attrs_blob;
     ov::AnyMap attrs;
     std::vector<uint32_t> host_read_inputs;
+    /// Inputs that any stage of the provider declares ArgKind::INOUT (written in place by a kernel); sorted, unique.
+    std::vector<uint32_t> inout_inputs;
     /// Friendly names of the operations fused into this one by transformations (debug / execution graph only,
     /// does not affect hashing or comparison)
     std::vector<std::string> fused_names;
@@ -53,6 +57,7 @@ struct external_op : public primitive_base<external_op> {
         seed = hash_range(seed, provider_id.begin(), provider_id.end());
         seed = hash_range(seed, attrs_blob.begin(), attrs_blob.end());
         seed = hash_range(seed, host_read_inputs.begin(), host_read_inputs.end());
+        seed = hash_range(seed, inout_inputs.begin(), inout_inputs.end());
         return seed;
     }
 
@@ -61,7 +66,8 @@ struct external_op : public primitive_base<external_op> {
             return false;
         }
         auto rhs_casted = downcast<const external_op>(rhs);
-        return provider_id == rhs_casted.provider_id && attrs_blob == rhs_casted.attrs_blob && host_read_inputs == rhs_casted.host_read_inputs;
+        return provider_id == rhs_casted.provider_id && attrs_blob == rhs_casted.attrs_blob && host_read_inputs == rhs_casted.host_read_inputs &&
+               inout_inputs == rhs_casted.inout_inputs;
     }
 
     void save(BinaryOutputBuffer& ob) const override {
@@ -69,6 +75,7 @@ struct external_op : public primitive_base<external_op> {
         ob << provider_id;
         ob << attrs_blob;
         ob << host_read_inputs;
+        ob << inout_inputs;
         ob << fused_names;
     }
 
@@ -77,6 +84,7 @@ struct external_op : public primitive_base<external_op> {
         ib >> provider_id;
         ib >> attrs_blob;
         ib >> host_read_inputs;
+        ib >> inout_inputs;
         ib >> fused_names;
         attrs = decode_attrs(attrs_blob);
     }

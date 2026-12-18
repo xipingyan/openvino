@@ -1021,9 +1021,6 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
     // Runtime extensions: plugin-side passes. They run only for a compilation that asks for them
     // (ov::internal::enable_runtime_extension_passes), so loading an extension does not change other compilations.
     const auto ext_registry = config.get_enable_runtime_extension_passes() ? config.get_extension_registry() : nullptr;
-    OPENVINO_ASSERT(!ext_registry || ext_registry->errors().empty(),
-                    "[GPU] ENABLE_RUNTIME_EXTENSION_PASSES is set, but a runtime extension could not be bound: ",
-                    ext_registry ? ext_registry->errors_to_string() : std::string{});
     if (config.get_enable_runtime_extension_passes() && (!ext_registry || !ext_registry->has_passes())) {
         OPENVINO_WARN("[GPU] ENABLE_RUNTIME_EXTENSION_PASSES is set, but no loaded runtime extension provides transformation "
                       "passes. The model is compiled as written.");
@@ -2166,10 +2163,6 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         manager.register_pass<ov::pass::MultiScaleDeformableAttnGridSampleFusion>();
 
         manager.register_pass<ov::intel_gpu::PreserveSingleSelectiveSSMOutput>();
-
-        if (ext_registry) {
-            ext_registry->register_passes(ext::GpuPassStage::POST_GPU_TRANSFORMATIONS, manager, ext_pass_ctx);
-        }
 
         // This is supposed to be the last pass to ensure that we don't have name collisions until
         // GPU plugin stops using friendly names for program creation

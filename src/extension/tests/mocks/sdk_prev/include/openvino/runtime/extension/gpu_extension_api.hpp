@@ -50,7 +50,8 @@
  * change of the SPI. A runtime extension that supports more than one OpenVINO release selects the code of an older SPI
  * with it (only in the thin adapter layer of the extension, never in operation, provider or pass code).
  */
-#define OV_GPU_EXTENSION_SPI_VERSION 1
+#define OV_GPU_EXTENSION_SPI_VERSION 0  // synthetic N-1 snapshot: the layout below is pre-SPI-v1 (no ArgKind::INOUT,
+                                         // no IGpuPassBinder_v1); see tests/mocks/sdk_prev/README.md
 
 namespace ov::intel_gpu::ext {
 

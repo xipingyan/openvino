@@ -38,6 +38,7 @@
 #include "openvino/pass/visualize_tree.hpp"
 #include "openvino/runtime/device_id_parser.hpp"
 #include "openvino/runtime/intel_gpu/properties.hpp"
+#include "openvino/util/log.hpp"
 #include "openvino/runtime/internal_properties.hpp"
 #include "openvino/runtime/make_tensor.hpp"
 #include "openvino/runtime/performance_heuristics.hpp"
@@ -297,15 +298,38 @@ std::shared_ptr<const GpuExtensionRegistry> Plugin::get_extension_registry() con
     std::lock_guard<std::mutex> lock(m_extension_registry_mutex);
     const auto epoch = core->get_extensions_epoch();
     if (epoch != m_extension_registry_epoch) {
-        m_extension_registry = GpuExtensionRegistry::create(core->get_extensions_for_device(get_device_name()));
+        // The device name is the literal the C ABI handshake reports; Core does not normalize it.
+        m_extension_registry_error.clear();
+        m_extension_registry = GpuExtensionRegistry::create(core->get_extensions_for_device("GPU"), &m_extension_registry_error);
+        if (!m_extension_registry_error.empty()) {
+            OPENVINO_WARN("[GPU] Runtime extension binding failed: ", m_extension_registry_error);
+        }
         m_extension_registry_epoch = epoch;
     }
     return m_extension_registry;
 }
 
+void Plugin::throw_if_extension_registry_failed() const {
+    const std::string error = get_extension_registry_error();
+    OPENVINO_ASSERT(error.empty(), "[GPU] Runtime extension binding failed: ", error);
+}
+
+std::string Plugin::get_extension_registry_error() const {
+    // Builds the snapshot first, so that a failure is recorded even if nothing asked for the registry before.
+    get_extension_registry();
+    std::lock_guard<std::mutex> lock(m_extension_registry_mutex);
+    return m_extension_registry_error;
+}
+
 ExecutionConfig Plugin::get_config_for_device(const std::string& device_id) const {
     ExecutionConfig config = m_configs_map.at(device_id);
     config.set_extension_registry(get_extension_registry());
+    // A runtime extension that cannot be bound does not fail compilations that do not request extension passes
+    // (the binding failure is logged via OPENVINO_WARN once per epoch); compilations that enable extension passes
+    // fail fast here.
+    if (config.get_enable_runtime_extension_passes()) {
+        throw_if_extension_registry_failed();
+    }
     return config;
 }
 
@@ -619,10 +643,6 @@ ov::Any Plugin::get_property(const std::string& name, const ov::AnyMap& options)
     if (name == ov::internal::caching_properties) {
         return decltype(ov::internal::caching_properties)::value_type(get_caching_properties());
     }
-    if (name == ov::intel_gpu::extension_fingerprint) {
-        const auto registry = get_extension_registry();
-        return decltype(ov::intel_gpu::extension_fingerprint)::value_type{registry ? registry->fingerprint() : std::string()};
-    }
 
     ov::AnyMap actual_runtime_info;
     auto prepare_actual_runtime_info = [&]() {
@@ -870,7 +890,6 @@ std::vector<ov::PropertyName> Plugin::get_caching_properties() {
         ov::PropertyName{ov::hint::activations_scale_factor.name(), PropertyMutability::RW},
         ov::PropertyName{ov::hint::kv_cache_precision.name(), PropertyMutability::RW},
         ov::PropertyName{ov::internal::enable_runtime_extension_passes.name(), PropertyMutability::RW},
-        ov::PropertyName{ov::intel_gpu::extension_fingerprint.name(), PropertyMutability::RO},
         ov::PropertyName{ov::intel_gpu::runtime_type.name(), PropertyMutability::RO},
     };
 

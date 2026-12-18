@@ -23,6 +23,7 @@
 #include "intel_gpu/plugin/remote_tensor.hpp"
 #include "intel_gpu/plugin/usm_host_tensor.hpp"
 #include "intel_gpu/plugin/variable_state.hpp"
+#include "intel_gpu/primitives/external_op.hpp"
 #include "intel_gpu/primitives/kv_cache.hpp"
 #include "intel_gpu/primitives/read_value.hpp"
 #include "intel_gpu/runtime/debug_configuration.hpp"
@@ -35,6 +36,7 @@
 #include "openvino/core/preprocess/input_tensor_info.hpp"
 #include "openvino/core/validation_util.hpp"
 #include "openvino/runtime/make_tensor.hpp"
+#include "program_node.h"
 
 namespace {
 
@@ -160,6 +162,36 @@ cldnn::data_types data_type_for_remote_tensor(ov::element::Type t) {
     default:
         return t;
     }
+}
+
+// True if the network input `input_id` directly feeds an input that a runtime extension kernel writes in place (INOUT).
+bool feeds_inout_input(const cldnn::network& network, const cldnn::primitive_id& input_id) {
+    const auto program = network.get_program();
+    const auto& node = program->get_node(input_id);
+    for (const auto* user : node.get_users()) {
+        const auto ext_op = std::dynamic_pointer_cast<const cldnn::external_op>(user->get_primitive());
+        if (!ext_op) {
+            continue;
+        }
+        for (const auto idx : ext_op->inout_inputs) {
+            if (idx < user->get_dependencies().size() && user->get_dependency(idx).id() == input_id) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// A kernel that writes its INOUT input in place writes the memory the plugin binds for that input. Inputs are never
+// copied back, so when the plugin copies the user tensor into a separate device buffer the write is lost. Called by
+// prepare_input on the branches that copy.
+void check_inout_input_is_not_copied(const cldnn::network& network, const cldnn::primitive_id& input_id) {
+    OPENVINO_ASSERT(!feeds_inout_input(network, input_id),
+                    "[GPU] Input '",
+                    input_id,
+                    "' is written in place by a runtime extension kernel (INOUT), but the bound tensor is copied into a separate device buffer "
+                    "(a plain host tensor or a tensor that needs a type conversion), so the update would be lost. "
+                    "Bind a remote tensor or a USM host tensor of the compiled model's context (e.g. the tensor from the infer request).");
 }
 
 }  // namespace
@@ -1075,6 +1107,11 @@ std::vector<cldnn::event::ptr> SyncInferRequest::prepare_batched_input(size_t in
     bool is_host = all_host_tensors(user_tensors);
     bool is_remote_buffer = all_remote_buffers(user_tensors);
     const cldnn::primitive::primitive_id_arr& internal_names = m_graph->input_port_index_to_internal(input_idx);
+    // A tensor written in place by an extension kernel must not be merged into a plugin-owned batch buffer: the merge
+    // copies it and prepare_input() would then take its no-copy path for the merged tensor, so the write would be lost.
+    for (const auto& internal_name : internal_names) {
+        check_inout_input_is_not_copied(*m_graph->get_network(), internal_name);
+    }
     // Host buffers are merged to single tensor
     if (is_host || is_remote_buffer) {
         auto tmp_shape = user_tensors.at(0)->get_shape();
@@ -1251,6 +1288,7 @@ std::vector<cldnn::event::ptr> SyncInferRequest::prepare_input(const std::string
 
     cldnn::event::ptr ret_event = nullptr;
     if (convert_needed) {
+        check_inout_input_is_not_copied(*network, internal_name);
         if (is_remote_tensor_impl) {
             convert_and_copy(remote_tensor_impl_ptr->get_memory(), device_tensor->get_memory(), stream);
         } else {
@@ -1260,6 +1298,7 @@ std::vector<cldnn::event::ptr> SyncInferRequest::prepare_input(const std::string
         if (!is_remote_tensor_impl && !is_generic_remote) {
             const auto* src_ptr = static_cast<const uint8_t*>(user_tensor->data());
             if (!same_host_mem(memory, src_ptr)) {
+                check_inout_input_is_not_copied(*network, internal_name);
                 // WA: Set need_lockable_mem as a blocking argument
                 // The current input_layout (wait_for_events) does not provide proper synchronization for subsequent CPU implementations
                 // For IOQ, it creates an already set user event, leading to accessing memory that hasn't completed copying
@@ -1268,6 +1307,7 @@ std::vector<cldnn::event::ptr> SyncInferRequest::prepare_input(const std::string
                 ret_event = memory->copy_from(stream, src_ptr, need_lockable_mem || is_temporary_repacked_input);
             }
         } else if (is_generic_remote) {
+            check_inout_input_is_not_copied(*network, internal_name);
             user_tensor->copy_to(device_tensor);
         }
     }

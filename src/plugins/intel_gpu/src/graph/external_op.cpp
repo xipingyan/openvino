@@ -6,9 +6,11 @@
 #include <sstream>
 
 #include "external_op_inst.h"
+#include "input_layout_inst.h"
 #include "intel_gpu/runtime/extension_registry.hpp"
 #include "json_object.h"
 #include "primitive_type_base.h"
+#include "read_value_inst.h"
 
 namespace cldnn {
 GPU_DEFINE_PRIMITIVE_TYPE_ID(external_op);
@@ -183,6 +185,13 @@ ov::AnyMap external_op::decode_attrs(const std::string& blob) {
     return attrs;
 }
 
+bool external_op_inst::check_dense(const layout& l) {
+    if (l.get_partial_shape().rank().is_dynamic()) {
+        return false;
+    }
+    return l.format == format::get_default_format(l.get_rank()) && !l.data_padding;
+}
+
 std::shared_ptr<const ov::intel_gpu::ext::IGpuKernelProvider> external_op_inst::get_provider(const kernel_impl_params& params) {
     const auto desc = params.typed_desc<external_op>();
     const auto& registry = params.get_program().get_config().get_extension_registry();
@@ -193,8 +202,7 @@ std::shared_ptr<const ov::intel_gpu::ext::IGpuKernelProvider> external_op_inst::
                     desc->id,
                     ": kernel provider ",
                     desc->provider_id,
-                    " is not registered",
-                    registry->errors().empty() ? std::string{} : ". Runtime extension errors: " + registry->errors_to_string());
+                    " is not registered");
     return provider;
 }
 
@@ -268,6 +276,41 @@ std::string external_op_inst::to_string(const external_op_node& node) {
     return primitive_description.str();
 }
 
-external_op_inst::typed_primitive_inst(network& network, const external_op_node& node) : parent(network, node) {}
+external_op_inst::typed_primitive_inst(network& network, const external_op_node& node) : parent(network, node) {
+    // Final-graph invariant for inputs a kernel writes in place: this constructor runs on the compile path and on the
+    // cache import path (which does not run the optimizer), so no graph optimization can introduce a copy after it.
+    // The producers are read from the graph node: the dependency list of the instance is filled later.
+    const auto desc = node.get_primitive();
+    for (const auto idx : desc->inout_inputs) {
+        OPENVINO_ASSERT(idx < node.get_dependencies().size(),
+                        "[GPU] external_op ",
+                        desc->id,
+                        ": INOUT input index ",
+                        idx,
+                        " has no dependency in the final graph, so the in-place write would be lost");
+        const auto& dep = node.get_dependency(idx);
+        const bool direct_binding = dep.is_type<input_layout>() || (dep.is_type<read_value>() && dep.can_be_optimized());
+        OPENVINO_ASSERT(direct_binding,
+                        "[GPU] external_op ",
+                        desc->id,
+                        ": INOUT input ",
+                        idx,
+                        " must be bound to the memory of a Parameter or of a ReadValue, but the final graph feeds it from node ",
+                        dep.id(),
+                        " (primitive ",
+                        dep.get_primitive()->type->to_string(dep),
+                        "): the kernel would write a temporary copy instead of the caller's buffer");
+        OPENVINO_ASSERT(check_dense(dep.get_output_layout()),
+                        "[GPU] external_op ",
+                        desc->id,
+                        ": INOUT input ",
+                        idx,
+                        " must be dense, but ",
+                        dep.id(),
+                        " produces a ",
+                        dep.get_output_layout().to_string(),
+                        ": the kernel would write the wrong elements");
+    }
+}
 
 }  // namespace cldnn

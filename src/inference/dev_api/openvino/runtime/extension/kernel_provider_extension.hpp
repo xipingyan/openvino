@@ -9,7 +9,6 @@
 
 #pragma once
 
-#include <cstdint>
 #include <memory>
 
 #include "openvino/core/extension.hpp"
@@ -21,8 +20,9 @@ namespace ov {
  * @brief Common base of all device specific runtime extension providers.
  *
  * A plugin finds providers for its device through ov::ICore::get_extensions_for_device() and asks for a
- * device specific binder interface via query_interface(). The interface identifier is a string plus a version,
- * so that a plugin and an extension agree on the interface without relying on C++ RTTI across libraries.
+ * device specific binder interface via query_interface(). The interface identifier is a versioned string
+ * (carrying its own `_v1` suffix), so that a plugin and an extension agree on the interface without relying
+ * on C++ RTTI across libraries.
  */
 class OPENVINO_RUNTIME_API KernelProviderExtension : public Extension {
 public:
@@ -38,10 +38,9 @@ public:
 
     /**
      * @brief Returns a pointer to the requested interface or nullptr if it is not supported.
-     * @param interface_id Interface identifier, e.g. "IGpuExtensionBinder_v1"
-     * @param version Interface version
+     * @param interface_id Interface identifier, e.g. "IGpuKernelBinder_v1"
      */
-    virtual const void* query_interface(const char* interface_id, uint32_t version) const noexcept = 0;
+    virtual const void* query_interface(const char* interface_id) const noexcept = 0;
 };
 
 }  // namespace ov

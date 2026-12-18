@@ -69,6 +69,8 @@ CompiledModel::CompiledModel(std::shared_ptr<ov::Model> model,
       m_loaded_from_cache(false),
       m_weight_sharing_context(std::move(weightSharingContext)) {
     m_runtime_requirements = build_runtime_requirements(m_context->get_engine().get_device_info());
+    const auto& ext_registry = m_config.get_extension_registry();
+    m_pass_fingerprint = (m_config.get_enable_runtime_extension_passes() && ext_registry) ? ext_registry->pass_fingerprint() : std::string{};
     auto graph_base = std::make_shared<Graph>(model, m_context, m_config, 0, m_weight_sharing_context);
     m_weight_sharing_source_buffers = graph_base->get_weight_sharing_source_buffers();
     for (uint16_t n = 0; n < m_config.get_num_streams(); n++) {
@@ -122,6 +124,18 @@ CompiledModel::CompiledModel(cldnn::BinaryInputBuffer& ib,
                        "this device.\n"
                        "  blob:    ", m_runtime_requirements, "\n"
                        "  current: ", build_runtime_requirements(device_info));
+    }
+
+    // The pass fingerprint is a private field of the blob (not part of the requirements descriptor): a model optimized by
+    // one set of extension passes is never imported by a run whose pass set differs.
+    ib >> m_pass_fingerprint;
+    {
+        const auto& ext_registry = m_config.get_extension_registry();
+        const std::string expected_fingerprint =
+            (m_config.get_enable_runtime_extension_passes() && ext_registry) ? ext_registry->pass_fingerprint() : std::string{};
+        if (m_pass_fingerprint != expected_fingerprint) {
+            throw GpuPassFingerprintMismatch(m_pass_fingerprint, expected_fingerprint);
+        }
     }
 
     {
@@ -226,6 +240,7 @@ std::shared_ptr<ov::IAsyncInferRequest> CompiledModel::create_infer_request() co
 //     [ ov::CacheMode ]
 //     [ compatibility-descriptor block:
 //           [ uint64 magic ][ uint32 descriptor layout version ][ descriptor string ] ]
+//     [ pass fingerprint: runtime extension passes that optimized the model (empty if they were not enabled) ]
 //     [ inputs:  count + per-input  records ]
 //     [ outputs: count + per-output records ]
 //     [ ov::intel_gpu::Graph ]
@@ -250,6 +265,8 @@ void CompiledModel::export_model(std::ostream& model) const {
     const uint32_t requirements_version = runtime_requirements_version;
     ob << requirements_version;
     ob << m_runtime_requirements;
+    // Private field of the blob, right after the descriptor (see the import side).
+    ob << m_pass_fingerprint;
 
     // Inputs
     {

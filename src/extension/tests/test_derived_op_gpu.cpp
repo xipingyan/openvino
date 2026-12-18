@@ -74,14 +74,11 @@ public:
     }
 };
 
-class TestBinder final : public IGpuExtensionBinder_v1 {
+class TestBinder final : public IGpuKernelBinder_v1 {
 public:
     explicit TestBinder(ov::DiscreteTypeInfo type) : m_type(type) {}
-    bool bind_kernels(IGpuKernelRegistry& registry) const override {
-        return registry.register_provider(m_type, std::make_shared<NegateProvider>());
-    }
-    bool bind_passes(IGpuPassRegistry&) const override {
-        return true;
+    bool bind_kernels(IGpuKernelRegistry& registry, std::string& error) const override {
+        return registry.register_provider(m_type, std::make_shared<NegateProvider>(), error);
     }
 
 private:
@@ -94,9 +91,9 @@ public:
     const char* get_target_device() const noexcept override {
         return "GPU";
     }
-    const void* query_interface(const char* interface_id, uint32_t version) const noexcept override {
-        if (interface_id && std::string(interface_id) == kGpuExtensionBinderV1Id && version == kGpuExtensionBinderV1Version) {
-            return static_cast<const IGpuExtensionBinder_v1*>(&m_binder);
+    const void* query_interface(const char* interface_id) const noexcept override {
+        if (interface_id && std::string(interface_id) == kGpuKernelBinderV1Id) {
+            return static_cast<const IGpuKernelBinder_v1*>(&m_binder);
         }
         return nullptr;
     }

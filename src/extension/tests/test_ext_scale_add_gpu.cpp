@@ -301,28 +301,23 @@ TEST_F(ExtScaleAddGpu, ModelCacheDependsOnEnableRuntimeExtension) {
     }
 }
 
-// The fingerprint of the bound extension logic is a caching property: the model cache key of a Core that loaded an
-// extension differs from the key of a Core without it and from the key of a Core with another extension.
-TEST_F(ExtScaleAddGpu, ExtensionFingerprintIsACachingProperty) {
+// Extension passes are opt-in per compilation and that opt-in is the only caching property they add: loading an
+// extension must not change the cache key of any other compilation.
+TEST_F(ExtScaleAddGpu, ExtensionPassesOptInIsTheOnlyCachingProperty) {
     const auto caching = m_core->get_property("GPU", ov::internal::caching_properties);
-    EXPECT_NE(std::find_if(caching.begin(),
-                           caching.end(),
-                           [](const ov::PropertyName& p) {
-                               return p == "GPU_EXTENSION_FINGERPRINT";
-                           }),
-              caching.end());
-
-    const auto fingerprint = [](ov::Core& core) {
-        return core.get_property("GPU", "GPU_EXTENSION_FINGERPRINT").as<std::string>();
-    };
-    ov::Core without_extension;
-    ov::Core other_extension;
-    other_extension.add_extension(mock_library("pair"));
-    EXPECT_TRUE(fingerprint(without_extension).empty());
-    EXPECT_FALSE(fingerprint(*m_core).empty());
-    EXPECT_FALSE(fingerprint(other_extension).empty());
-    EXPECT_NE(fingerprint(*m_core), fingerprint(other_extension));
-    EXPECT_EQ(fingerprint(*m_core), fingerprint(*m_core));
+    const auto opt_in = std::find_if(caching.begin(),
+                                     caching.end(),
+                                     [](const ov::PropertyName& p) {
+                                         return p == ov::internal::enable_runtime_extension_passes.name();
+                                     });
+    ASSERT_NE(opt_in, caching.end());
+    EXPECT_EQ(opt_in->is_mutable(), true);
+    const auto fingerprint = std::find_if(caching.begin(),
+                                          caching.end(),
+                                          [](const ov::PropertyName& p) {
+                                              return p == "GPU_EXTENSION_FINGERPRINT";
+                                          });
+    EXPECT_EQ(fingerprint, caching.end());
 }
 
 // UT-4: the GPU plugin pass of the extension fuses Mul+Add only for a compilation that asks for it, on GPU only.
@@ -404,7 +399,8 @@ TEST_F(ExtScaleAddGpu, DynamicSplitReshapeFeedsExtensionOp) {
     compare_with_reference(actual, expected, {2, 3, 4, 8});
 }
 
-// POST_GPU_TRANSFORMATIONS pass FuseScaleAddRelu: ExtScaleAdd + Relu become one external_op.
+// PRE_GPU_TRANSFORMATIONS pass FuseScaleAddRelu (registered after FuseScaleAdd): ExtScaleAdd + Relu become one
+// external_op.
 TEST_F(ExtScaleAddGpu, PostPassFusesRelu) {
     const auto cfg = with_extension_passes();
     auto actual = m_core->compile_model(make_scale_add_relu_model(m_core.get(), {1, 4, 8, 8}), "GPU", cfg);

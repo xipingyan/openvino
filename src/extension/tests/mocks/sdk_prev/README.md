@@ -8,7 +8,7 @@ extension sources are compiled against it (`openvino_runtime_extension_prev_objs
 |---|---|
 | Source | OpenVINO commit `a2cbeed7e5398c0f23a76e490afbfc6e476bfb2d` (master of the framework branch, before the `content_id()` change) |
 | Standing in for release | N-1 = **2026.3.0 (placeholder, the release this tree is developed on top of)**: no 2026 tag exists in this clone and no released package contains the SPI. Replace it with the real tag when the baseline is released |
-| `OV_GPU_EXTENSION_SPI_VERSION` | 1 |
+| `OV_GPU_EXTENSION_SPI_VERSION` | `0` (synthetic: pre-SPI-v1 layout, no `ArgKind::INOUT` and no `IGpuPassBinder_v1`) |
 | Files | `openvino/runtime/extension/{kernel_provider_extension,gpu_extension_api,op_attributes,op_factory}.hpp`, `openvino/core/{extension_abi.h,runtime_extension.hpp}` |
 
 Rules:

@@ -67,7 +67,8 @@ OV_DEV_API_INCLUDE_PREFIXES = (
     "transformations/",
 )
 SPI_VERSION_RE = re.compile(r"OV_GPU_EXTENSION_SPI_VERSION")
-SPI_VERSION_ALLOWED_DIR = EXT_DIR / "src" / "gpu" / "binder"
+# R9: the SPI version conditional is confined to the adapter layer: the binder and its ve1 registration site.
+SPI_VERSION_ALLOWED_DIRS = (EXT_DIR / "src" / "gpu" / "binder", EXT_DIR / "src" / "gpu" / "ve1")
 VERSION_IF_RE = re.compile(r"^\s*#\s*(if|elif|ifdef|ifndef)\b.*OPENVINO_VERSION", re.MULTILINE)
 # R11: OpenVINO public API; new interfaces for the extension go to dev_api, openvino::util or plugin internals.
 PUBLIC_API_PATHS = (
@@ -175,11 +176,11 @@ def check_no_version_ifs() -> list:
         for match in VERSION_IF_RE.finditer(text):
             line = text.count("\n", 0, match.start()) + 1
             errors.append(f"R9 {path.relative_to(OV_ROOT).as_posix()}:{line}: OpenVINO version conditional")
-        if SPI_VERSION_ALLOWED_DIR not in path.parents:
+        if not any(allowed in path.parents for allowed in SPI_VERSION_ALLOWED_DIRS):
             for match in SPI_VERSION_RE.finditer(text):
                 line = text.count("\n", 0, match.start()) + 1
                 errors.append(f"R9 {path.relative_to(OV_ROOT).as_posix()}:{line}: OV_GPU_EXTENSION_SPI_VERSION is allowed "
-                              "only in src/gpu/binder/ (adapter layer)")
+                              "only in src/gpu/binder/ and src/gpu/ve1/registrations.hpp (adapter layer)")
     return errors
 
 

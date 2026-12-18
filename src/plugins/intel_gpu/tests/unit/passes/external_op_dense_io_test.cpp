@@ -74,13 +74,10 @@ public:
     }
 };
 
-class TestBinder final : public IGpuExtensionBinder_v1 {
+class TestBinder final : public IGpuKernelBinder_v1 {
 public:
-    bool bind_kernels(IGpuKernelRegistry& registry) const override {
-        return registry.register_provider(ov::DiscreteTypeInfo{"DenseIoCopy", "test"}, std::make_shared<CopyProvider>());
-    }
-    bool bind_passes(IGpuPassRegistry&) const override {
-        return true;
+    bool bind_kernels(IGpuKernelRegistry& registry, std::string& error) const override {
+        return registry.register_provider(ov::DiscreteTypeInfo{"DenseIoCopy", "test"}, std::make_shared<CopyProvider>(), error);
     }
 };
 
@@ -89,9 +86,9 @@ public:
     const char* get_target_device() const noexcept override {
         return "GPU";
     }
-    const void* query_interface(const char* interface_id, uint32_t version) const noexcept override {
-        if (interface_id && std::string(interface_id) == kGpuExtensionBinderV1Id && version == kGpuExtensionBinderV1Version) {
-            return static_cast<const IGpuExtensionBinder_v1*>(&m_binder);
+    const void* query_interface(const char* interface_id) const noexcept override {
+        if (interface_id && std::string(interface_id) == kGpuKernelBinderV1Id) {
+            return static_cast<const IGpuKernelBinder_v1*>(&m_binder);
         }
         return nullptr;
     }
@@ -137,14 +134,11 @@ private:
     mutable std::vector<NodeView> m_views;
 };
 
-class InferProbeBinder final : public IGpuExtensionBinder_v1 {
+class InferProbeBinder final : public IGpuKernelBinder_v1 {
 public:
     explicit InferProbeBinder(std::shared_ptr<const IGpuKernelProvider> provider) : m_provider(std::move(provider)) {}
-    bool bind_kernels(IGpuKernelRegistry& registry) const override {
-        return registry.register_provider(ov::DiscreteTypeInfo{"InferProbe", "test"}, m_provider);
-    }
-    bool bind_passes(IGpuPassRegistry&) const override {
-        return true;
+    bool bind_kernels(IGpuKernelRegistry& registry, std::string& error) const override {
+        return registry.register_provider(ov::DiscreteTypeInfo{"InferProbe", "test"}, m_provider, error);
     }
 
 private:
@@ -157,9 +151,9 @@ public:
     const char* get_target_device() const noexcept override {
         return "GPU";
     }
-    const void* query_interface(const char* interface_id, uint32_t version) const noexcept override {
-        if (interface_id && std::string(interface_id) == kGpuExtensionBinderV1Id && version == kGpuExtensionBinderV1Version) {
-            return static_cast<const IGpuExtensionBinder_v1*>(&m_binder);
+    const void* query_interface(const char* interface_id) const noexcept override {
+        if (interface_id && std::string(interface_id) == kGpuKernelBinderV1Id) {
+            return static_cast<const IGpuKernelBinder_v1*>(&m_binder);
         }
         return nullptr;
     }
@@ -283,18 +277,22 @@ TEST(external_op_dense_io, crop_feeding_the_kernel_is_not_in_place) {
     }
 }
 
-// A runtime extension that cannot be bound (here: the same extension is registered twice) must not make the registry
-// creation fail: compilations that do not use extensions stay unaffected, the error is kept for those that do.
-TEST(extension_registry, binding_failure_is_recorded_and_not_thrown) {
+// A runtime extension that cannot be bound (here: the same extension is registered twice) rejects the whole set: the
+// registry is not created and the error says why (R30-7 - no partial residue).
+TEST(extension_registry, binding_failure_returns_no_registry_and_an_error) {
+    std::string error;
     ov::intel_gpu::GpuExtensionRegistry::Ptr registry;
-    ASSERT_NO_THROW(registry = ov::intel_gpu::GpuExtensionRegistry::create({std::make_shared<TestExtension>(), std::make_shared<TestExtension>()}));
-    ASSERT_NE(registry, nullptr);
-    EXPECT_FALSE(registry->errors().empty());
-    EXPECT_NE(registry->find_provider(std::string(kProviderId)), nullptr);
+    ASSERT_NO_THROW(registry = ov::intel_gpu::GpuExtensionRegistry::create(
+                        {std::make_shared<TestExtension>(), std::make_shared<TestExtension>()},
+                        &error));
+    EXPECT_EQ(registry, nullptr);
+    EXPECT_NE(error.find(kProviderId), std::string::npos) << error;
 
-    const auto healthy = ov::intel_gpu::GpuExtensionRegistry::create({std::make_shared<TestExtension>()});
-    ASSERT_NE(healthy, nullptr);
-    EXPECT_TRUE(healthy->errors().empty());
+    error.clear();
+    const auto healthy = ov::intel_gpu::GpuExtensionRegistry::create({std::make_shared<TestExtension>()}, &error);
+    ASSERT_NE(healthy, nullptr) << error;
+    EXPECT_TRUE(error.empty());
+    EXPECT_NE(healthy->find_provider(std::string(kProviderId)), nullptr);
 }
 
 // The attribute blob accepts exactly the canonical attribute types of openvino/runtime/extension/op_attributes.hpp.

@@ -351,9 +351,9 @@ TEST_F(PairExtensionGpu, LoopBodyModelCacheRoundTrip) {
     }
 }
 
-// The cache key of a Core that loaded an extension contains the fingerprint of the extension
-// (GPU_EXTENSION_FINGERPRINT): a model cached by a Core without the extension is compiled again, then cached under the
-// new key.
+// An extension operation makes the compiled model depend on the extension: a model cached by a Core without the
+// extension is rejected on import (the blob embeds the provider id and content hash) and compiled again, then cached
+// under the new key.
 TEST_F(PairExtensionGpu, ModelCacheKeyContainsTheExtensionFingerprint) {
     TempDir cache;
     const ov::AnyMap cfg{ov::cache_dir(cache.path().string()), ov::hint::inference_precision(ov::element::f32)};

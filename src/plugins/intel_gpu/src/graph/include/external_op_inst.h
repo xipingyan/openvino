@@ -50,6 +50,11 @@ public:
 
     typed_primitive_inst(network& network, const external_op_node& node);
 
+    /// @brief True if the layout is dense, in the default format of its rank, without padding or padding offset.
+    /// Runtime extension kernels index their inputs and outputs densely, so any other layout would make them read or
+    /// write the wrong elements. Dynamic rank is not dense (the format of the rank is unknown).
+    static bool check_dense(const layout& l);
+
     /// @brief Finds the kernel provider of the primitive in the extension registry of the program config.
     static std::shared_ptr<const ov::intel_gpu::ext::IGpuKernelProvider> get_provider(const kernel_impl_params& params);
 

@@ -100,6 +100,7 @@ std::string sanitize(const std::string& s) {
 ArgumentDescriptor::Types to_arg_type(gpu_ext::ArgKind kind) {
     switch (kind) {
     case gpu_ext::ArgKind::INPUT:
+    case gpu_ext::ArgKind::INOUT:  // written in place by the kernel, but bound like any other input
         return ArgumentDescriptor::Types::INPUT;
     case gpu_ext::ArgKind::OUTPUT:
         return ArgumentDescriptor::Types::OUTPUT;
@@ -322,10 +323,18 @@ public:
         // The graph optimizer must keep every input and output dense: fail instead of computing with a wrong layout.
         const auto& impl_params = *instance.get_impl_params();
         for (const auto& l : impl_params.input_layouts) {
-            OPENVINO_ASSERT(!l.data_padding, "[GPU] external_op ", m_ctx->provider_id, ": padded input is not supported");
+            OPENVINO_ASSERT(cldnn::external_op_inst::check_dense(l),
+                            "[GPU] external_op ",
+                            m_ctx->provider_id,
+                            ": non-dense input is not supported: ",
+                            l.to_string());
         }
         for (const auto& l : impl_params.output_layouts) {
-            OPENVINO_ASSERT(!l.data_padding, "[GPU] external_op ", m_ctx->provider_id, ": padded output is not supported");
+            OPENVINO_ASSERT(cldnn::external_op_inst::check_dense(l),
+                            "[GPU] external_op ",
+                            m_ctx->provider_id,
+                            ": non-dense output is not supported: ",
+                            l.to_string());
         }
 
         // update_stages_flags() overwrites the flags of every stage, but a stage skipped by execution_order() has not
@@ -431,16 +440,13 @@ bool ExternalOpImpl::validate_impl(const program_node& node) const {
     if (!node.is_type<external_op>() || node.has_fused_primitives()) {
         return false;
     }
-    const auto plain = [](const cldnn::layout& l) {
-        return l.format == format::get_default_format(l.get_rank()) && !l.data_padding;
-    };
     for (const auto& l : node.get_input_layouts()) {
-        if (!plain(l)) {
+        if (!cldnn::external_op_inst::check_dense(l)) {
             return false;
         }
     }
     for (size_t i = 0; i < node.get_outputs_count(); i++) {
-        if (!plain(node.get_output_layout(i))) {
+        if (!cldnn::external_op_inst::check_dense(node.get_output_layout(i))) {
             return false;
         }
     }

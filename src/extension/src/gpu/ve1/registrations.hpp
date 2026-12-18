@@ -18,28 +18,34 @@
 
 namespace ov::op::extension::gpu {
 
-inline bool bind_ve1_kernels(ov::intel_gpu::ext::IGpuKernelRegistry& registry) {
-    bool ok = true;
-    ok &= registry.register_provider(ve1::ExtScaleAdd::get_type_info_static(), std::make_shared<ExtScaleAddProvider>());
-    return ok;
+#if OV_GPU_EXTENSION_SPI_VERSION >= 1
+
+inline bool bind_ve1_kernels(ov::intel_gpu::ext::IGpuKernelRegistry& registry, std::string& error) {
+    return registry.register_provider(ve1::ExtScaleAdd::get_type_info_static(), std::make_shared<ExtScaleAddProvider>(), error);
 }
 
-inline bool bind_ve1_passes(ov::intel_gpu::ext::IGpuPassRegistry& registry) {
+inline bool bind_ve1_passes(ov::intel_gpu::ext::IGpuPassRegistry& registry, std::string& error) {
     using ov::intel_gpu::ext::GpuPassContext;
+    using ov::intel_gpu::ext::GpuPassDescriptor;
     using ov::intel_gpu::ext::GpuPassStage;
-    bool ok = true;
-    ok &= registry.register_pass("ov_ext.FuseScaleAdd",
-                                 GpuPassStage::PRE_GPU_TRANSFORMATIONS,
-                                 [](ov::pass::Manager& manager, const GpuPassContext&) {
-                                     manager.register_pass<ov::op::extension::pass::FuseScaleAdd>();
-                                 });
-    // Runs after the core GPU transformations: also fuses the ExtScaleAdd produced by FuseScaleAdd.
-    ok &= registry.register_pass("ov_ext.FuseScaleAddRelu",
-                                 GpuPassStage::POST_GPU_TRANSFORMATIONS,
-                                 [](ov::pass::Manager& manager, const GpuPassContext&) {
-                                     manager.register_pass<ov::op::extension::pass::FuseScaleAddRelu>();
-                                 });
-    return ok;
+    // Registration order is the execution order. FuseScaleAddRelu runs second, so it also fuses the ExtScaleAdd
+    // produced by FuseScaleAdd.
+    if (!registry.register_pass(GpuPassDescriptor{"ov_ext.FuseScaleAdd",
+                                                  GpuPassStage::PRE_GPU_TRANSFORMATIONS,
+                                                  [](ov::pass::Manager& manager, const GpuPassContext&) {
+                                                      manager.register_pass<ov::op::extension::pass::FuseScaleAdd>();
+                                                  }},
+                                error)) {
+        return false;
+    }
+    return registry.register_pass(GpuPassDescriptor{"ov_ext.FuseScaleAddRelu",
+                                                    GpuPassStage::PRE_GPU_TRANSFORMATIONS,
+                                                    [](ov::pass::Manager& manager, const GpuPassContext&) {
+                                                        manager.register_pass<ov::op::extension::pass::FuseScaleAddRelu>();
+                                                    }},
+                                  error);
 }
+
+#endif  // OV_GPU_EXTENSION_SPI_VERSION >= 1
 
 }  // namespace ov::op::extension::gpu

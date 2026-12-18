@@ -86,6 +86,7 @@ set(GPU_UNIT_TESTS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/passes/basic_memory_dependencies_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/clamp_fp16_output_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/external_op_dense_io_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/passes/external_op_inout_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/external_op_multistage_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/external_op_registry_dedup_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/fuse_primitives_with_layout.cpp

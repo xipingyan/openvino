@@ -30,14 +30,6 @@ static constexpr Property<std::string, PropertyMutability::RO> device_id{"GPU_DE
  */
 static constexpr Property<std::string, PropertyMutability::RO> runtime_type{"GPU_RUNTIME_TYPE"};
 
-/**
- * @brief Read-only property carrying the fingerprint of the runtime extensions bound in the plugin (providers with their
- * content hashes and passes, see GpuExtensionRegistry::fingerprint()). Empty if no runtime extension is bound, so the
- * model cache key of a run without extensions equals the one without this property. Folded into the model cache key:
- * a compiled model optimized by extension passes is never reused after the extension logic changed.
- */
-static constexpr Property<std::string, PropertyMutability::RO> extension_fingerprint{"GPU_EXTENSION_FINGERPRINT"};
-
 enum class QueueTypes : int16_t {
     in_order,
     out_of_order
