@@ -3,25 +3,35 @@
 //
 
 // SPI binding of the GPU adapter layer. This file is compiled twice: against the SPI of this OpenVINO tree
-// (ov_runtime_extension_unit_tests) and against the frozen SPI of the previous release (N-1,
-// ov_runtime_extension_prev_spi_tests, see mocks/sdk_prev/README.md). Both must give the same result. The mock host
-// below is what the GPU plugin does: ask for each capability interface by id, then bind kernels and passes.
+// (ov_runtime_extension_unit_tests) and against the SPI 0 snapshot of the previous release
+// (ov_runtime_extension_prev_spi_tests, see mocks/sdk_synthetic_v0/README.md). The SPI 1 binary checks:
+//  - the framework skeleton of the library (src/extension/src/gpu/binder) answers both capability interfaces and binds
+//    no provider and no pass (PR #30 ships the framework only);
+//  - the sample extension (mocks/sample/sample_extension.cpp) binds one provider and two PRE passes, in that order;
+//  - the only version conditional of the repository, the synthetic branch of the sample, is compiled on SPI 1.
+// The SPI 0 binary has its own test, compiled only there (test_prev_spi.cpp).
 
 #include <gtest/gtest.h>
 
 #include <map>
-#include <set>
+#include <string>
+#include <vector>
+
+#include "openvino/core/extension.hpp"
+#include "openvino/runtime/extension/gpu_extension_api.hpp"
+
+static_assert(OV_GPU_EXTENSION_SPI_VERSION >= 1,
+              "this file is the SPI 1 half; the SPI 0 test is test_prev_spi.cpp");
 
 #include "embedded_kernels.hpp"
 #include "gpu/binder/gpu_runtime_kernel_extension.hpp"
-#include "openvino/extension/dev/ops/ve1/ext_scale_add.hpp"
-#include "openvino/runtime/extension/gpu_extension_api.hpp"
 
 namespace {
 
 using namespace ov::intel_gpu::ext;
 
-#if OV_GPU_EXTENSION_SPI_VERSION >= 1
+// The sample extension (and its synthetic branch) lives in the anonymous namespace of
+// mocks/sample/sample_extension.cpp, which this executable compiles in (sample_extension_under_test.cpp).
 
 class MockKernelRegistry final : public IGpuKernelRegistry {
 public:
@@ -36,12 +46,12 @@ public:
             error = std::string("operation type '") + op_type.name + "' is registered twice";
             return false;
         }
-        provider_ids.insert(provider->provider_id());
+        provider_ids.push_back(provider->provider_id());
         providers.emplace(op_type.name, std::move(provider));
         return true;
     }
     std::map<std::string, std::shared_ptr<const IGpuKernelProvider>> providers;
-    std::set<std::string> provider_ids;
+    std::vector<std::string> provider_ids;
 };
 
 class MockPassRegistry final : public IGpuPassRegistry {
@@ -51,14 +61,16 @@ public:
             error = "pass '" + desc.name + "' has no register function";
             return false;
         }
-        if (passes.count(desc.name)) {
+        if (std::find(names.begin(), names.end(), desc.name) != names.end()) {
             error = "pass '" + desc.name + "' is registered twice";
             return false;
         }
-        passes.emplace(desc.name, desc.stage);
+        names.push_back(desc.name);
+        stages.push_back(desc.stage);
         return true;
     }
-    std::map<std::string, GpuPassStage> passes;
+    std::vector<std::string> names;  // registration order == execution order
+    std::vector<GpuPassStage> stages;
 };
 
 const IGpuKernelBinder_v1* query_kernel_binder(const ov::KernelProviderExtension& ext) {
@@ -69,22 +81,28 @@ const IGpuPassBinder_v1* query_pass_binder(const ov::KernelProviderExtension& ex
     return static_cast<const IGpuPassBinder_v1*>(ext.query_interface(kGpuPassBinderV1Id));
 }
 
-#else
-
-// N-1 (SPI 0) binder id: the interface the previous release exports and whose layout is not compatible with SPI 1.
-constexpr const char* kGpuExtensionBinderV0Id = "IGpuExtensionBinder_v1";
-
-#endif
+/// The GPU extension object of the sample extension.
+ov::KernelProviderExtension& sample_gpu_extension() {
+    static const std::vector<ov::Extension::Ptr> extensions = make_sample_extensions();
+    for (const auto& ext : extensions) {
+        if (auto* gpu = dynamic_cast<ov::KernelProviderExtension*>(ext.get())) {
+            return *gpu;
+        }
+    }
+    OPENVINO_THROW("the sample extension provides no ov::KernelProviderExtension");
+}
 
 }  // namespace
-
-#if OV_GPU_EXTENSION_SPI_VERSION >= 1
 
 TEST(SpiBinding, SpiVersionIsDefined) {
     EXPECT_GE(OV_GPU_EXTENSION_SPI_VERSION, 1);
 }
 
-TEST(SpiBinding, TargetDeviceAndInterface) {
+//
+// Framework skeleton of the library (src/extension/src/gpu/binder): no version conditional, no provider, no pass.
+//
+
+TEST(SpiBinding, LibrarySkeletonExposesBothCapabilityInterfaces) {
     ov::op::extension::gpu::GpuRuntimeKernelExtension ext;
     EXPECT_STREQ(ext.get_target_device(), "GPU");
     EXPECT_NE(query_kernel_binder(ext), nullptr);
@@ -93,7 +111,7 @@ TEST(SpiBinding, TargetDeviceAndInterface) {
     EXPECT_EQ(ext.query_interface(nullptr), nullptr);
 }
 
-TEST(SpiBinding, BindsExpectedProvidersAndPasses) {
+TEST(SpiBinding, LibrarySkeletonBindsNothing) {
     ov::op::extension::gpu::GpuRuntimeKernelExtension ext;
     const auto* kernel_binder = query_kernel_binder(ext);
     const auto* pass_binder = query_pass_binder(ext);
@@ -105,28 +123,58 @@ TEST(SpiBinding, BindsExpectedProvidersAndPasses) {
     std::string error;
     EXPECT_TRUE(kernel_binder->bind_kernels(kernels, error)) << error;
     EXPECT_TRUE(pass_binder->bind_passes(passes, error)) << error;
+    // PR #30 ships the framework only: the library carries no operation, so there is nothing to bind.
+    EXPECT_TRUE(kernels.providers.empty());
+    EXPECT_TRUE(passes.names.empty());
+    // The hash covers every source of the library (embed_kernels.py --hash-dir) and therefore exists even with no kernel:
+    // with 0 .cl files it is still a valid, non-empty sha256 of those sources.
+    ASSERT_NE(pass_binder->content_hash(), nullptr);
+    EXPECT_STREQ(pass_binder->content_hash(), ov::op::extension::gpu::kernels::sources_hash);
+    EXPECT_EQ(std::string(pass_binder->content_hash()).size(), 64u);
+}
 
-    EXPECT_EQ(kernels.providers.size(), 1u);
-    EXPECT_EQ(kernels.providers.count("ExtScaleAdd"), 1u);
-    EXPECT_EQ(kernels.provider_ids, (std::set<std::string>{"ExtScaleAdd@ve1"}));
+//
+// Sample extension (mocks/sample): one provider, two PRE passes registered in a deliberate order.
+//
 
-    EXPECT_EQ(passes.passes.size(), 2u);
-    EXPECT_EQ(passes.passes.at("ov_ext.FuseScaleAdd"), GpuPassStage::PRE_GPU_TRANSFORMATIONS);
-    EXPECT_EQ(passes.passes.at("ov_ext.FuseScaleAddRelu"), GpuPassStage::PRE_GPU_TRANSFORMATIONS);
+TEST(SpiBinding, SampleExtensionBindsItsProviderAndPasses) {
+    auto& ext = sample_gpu_extension();
+    const auto* kernel_binder = query_kernel_binder(ext);
+    const auto* pass_binder = query_pass_binder(ext);
+    ASSERT_NE(kernel_binder, nullptr);
+    ASSERT_NE(pass_binder, nullptr);
+
+    MockKernelRegistry kernels;
+    MockPassRegistry passes;
+    std::string error;
+    EXPECT_TRUE(kernel_binder->bind_kernels(kernels, error)) << error;
+    EXPECT_TRUE(pass_binder->bind_passes(passes, error)) << error;
+
+    ASSERT_EQ(kernels.providers.size(), 1u);
+    EXPECT_EQ(kernels.providers.count("SampleScaleAdd"), 1u);
+    ASSERT_EQ(kernels.provider_ids.size(), 1u);
+    EXPECT_EQ(kernels.provider_ids.front(), std::string("SampleScaleAdd@ve1"));
+
+    // Both passes are PRE and FuseSampleScaleAddRelu is registered right after FuseSampleScaleAdd (D4): the registration
+    // order is the execution order, so the Relu pass also fuses the SampleScaleAdd of the first one.
+    ASSERT_EQ(passes.names.size(), 2u);
+    EXPECT_EQ(passes.names.at(0), std::string("ov_ext_sample.FuseSampleScaleAdd"));
+    EXPECT_EQ(passes.names.at(1), std::string("ov_ext_sample.FuseSampleScaleAddRelu"));
+    EXPECT_EQ(passes.stages.at(0), GpuPassStage::PRE_GPU_TRANSFORMATIONS);
+    EXPECT_EQ(passes.stages.at(1), GpuPassStage::PRE_GPU_TRANSFORMATIONS);
     EXPECT_STRNE(pass_binder->content_hash(), "");
 }
 
-// The pass content hash covers the pass sources: it is the hash of every source of the extension.
-TEST(SpiBinding, PassContentHashIsTheSourcesHash) {
-    ov::op::extension::gpu::GpuRuntimeKernelExtension ext;
-    const auto* pass_binder = query_pass_binder(ext);
-    ASSERT_NE(pass_binder, nullptr);
-    EXPECT_STREQ(pass_binder->content_hash(), ov::op::extension::gpu::kernels::sources_hash);
+TEST(SpiBinding, SampleExtensionHasInterfaceForUnknownId) {
+    auto& ext = sample_gpu_extension();
+    EXPECT_EQ(ext.query_interface(nullptr), nullptr);
+    EXPECT_EQ(ext.query_interface("IGpuKernelBinder_v2"), nullptr);
+    EXPECT_EQ(ext.query_interface("IGpuPassBinder_v2"), nullptr);
 }
 
-// Binding the same binder twice into one registry is a duplicate registration for both SPIs.
+// Binding the same binder twice into one registry is a duplicate registration.
 TEST(SpiBinding, SecondBindingIntoTheSameRegistryFails) {
-    ov::op::extension::gpu::GpuRuntimeKernelExtension ext;
+    auto& ext = sample_gpu_extension();
     const auto* kernel_binder = query_kernel_binder(ext);
     const auto* pass_binder = query_pass_binder(ext);
     ASSERT_NE(kernel_binder, nullptr);
@@ -144,17 +192,11 @@ TEST(SpiBinding, SecondBindingIntoTheSameRegistryFails) {
     EXPECT_FALSE(error.empty());
 }
 
-#else
-
-TEST(SpiBinding, PreviousReleaseSpiOffersNoGpuCapability) {
-    ov::op::extension::gpu::GpuRuntimeKernelExtension ext;
-    EXPECT_STREQ(ext.get_target_device(), "GPU");
-    // N-1 SPI: the binder interface and the plugin passes do not exist. The extension reports no capability instead of
-    // exposing structs whose layout the plugin of the previous release would misread.
-    EXPECT_EQ(ext.query_interface(kGpuExtensionBinderV0Id, 1u), nullptr);
-    EXPECT_EQ(ext.query_interface("IGpuKernelBinder_v1", 1u), nullptr);
-    EXPECT_EQ(ext.query_interface("IGpuPassBinder_v1", 1u), nullptr);
-    EXPECT_EQ(ext.query_interface(nullptr, 1u), nullptr);
+// SPI 1 carries ArgKind::INOUT: a provider that needs an input written in place can express it, and the sample shows
+// both providers of its file.
+TEST(SpiBinding, InoutInputIsExpressible) {
+    static const ArgKind inout = ArgKind::INOUT;
+    EXPECT_EQ(static_cast<uint8_t>(inout), 4u);
+    EXPECT_NE(static_cast<uint8_t>(inout), static_cast<uint8_t>(ArgKind::INPUT));
+    EXPECT_NE(static_cast<uint8_t>(inout), static_cast<uint8_t>(ArgKind::OUTPUT));
 }
-
-#endif

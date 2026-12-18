@@ -122,9 +122,11 @@ set_target_properties(${TARGET_NAME} PROPERTIES
 
 # SONAME / version follow the rules of libopenvino (OpenVINO_SOVERSION); a loader that links the library by its SONAME
 # and a loader that opens it by path get the same file, hence the same instance.
-if(COMMAND ov_add_library_version)
-    ov_add_library_version(${TARGET_NAME})
-endif()
+# Unconditional: ov_add_library_version is provided by OpenVINODeveloperScriptsConfig.cmake both in-tree and in the
+# standalone developer package, and it fails loudly when OpenVINO_SOVERSION is missing. The real switch is
+# ENABLE_LIBRARY_VERSIONING (OFF on WIN32 / Android): setting VERSION / SOVERSION here would fork the versioning rules
+# of the extension and of libopenvino. check_exports.py asserts that the SONAME suffixes match.
+ov_add_library_version(${TARGET_NAME})
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     # Exported: the two entry points and the developer API (ov::op::extension::ve<N>, see cmake/version_script.map).
@@ -166,6 +168,16 @@ endif()
 # Same layout as the OpenVINO archive (runtime/lib/<arch>, runtime/include, runtime/cmake): the package of the extension,
 # built standalone against a released developer package, is unpacked over the OpenVINO package and the library lands next to
 # libopenvino. The developer package defines the OV_CPACK_* variables; the fallback is for packages that do not.
+# The architecture sub-directory of the OpenVINO package (runtime/lib/<arch>): the installed extension tests locate the
+# library of the package from there.
+if(DEFINED OV_CPACK_RUNTIMEDIR AND NOT OV_CPACK_RUNTIMEDIR STREQUAL "")
+    get_filename_component(OV_EXT_INSTALL_ARCH_SUBDIR ${OV_CPACK_RUNTIMEDIR} NAME)
+elseif(CMAKE_SIZEOF_VOID_P EQUAL 8 AND CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64|ARM64")
+    set(OV_EXT_INSTALL_ARCH_SUBDIR "arm64")
+else()
+    set(OV_EXT_INSTALL_ARCH_SUBDIR "intel64")
+endif()
+
 if(DEFINED OV_CPACK_LIBRARYDIR AND NOT OV_CPACK_LIBRARYDIR STREQUAL "")
     set(OV_EXT_INSTALL_LIBDIR ${OV_CPACK_LIBRARYDIR})
     set(OV_EXT_INSTALL_BINDIR ${OV_CPACK_RUNTIMEDIR})
@@ -221,11 +233,20 @@ set(OV_EXT_PUBLIC_API_BASE "auto" CACHE STRING "Git revision the R11 public API 
 add_test(NAME ov_ext_op_completeness
          COMMAND ${Python3_EXECUTABLE} ${OV_EXT_ROOT}/tools/check_op_completeness.py)
 add_test(NAME ov_ext_purity_ext_includes
-         COMMAND ${Python3_EXECUTABLE} ${OV_EXT_ROOT}/tools/check_purity.py --ext-includes --no-version-ifs)
+         COMMAND ${Python3_EXECUTABLE} ${OV_EXT_ROOT}/tools/check_purity.py --ext-includes)
+# R9: src/extension/src/ (the binder included) has no version conditional; the synthetic branches of the test mock are
+# the only allowed place for OV_GPU_EXTENSION_SPI_VERSION.
+add_test(NAME ov_ext_purity_no_version_ifs
+         COMMAND ${Python3_EXECUTABLE} ${OV_EXT_ROOT}/tools/check_purity.py --no-version-ifs)
 add_test(NAME ov_ext_purity_dev_api
          COMMAND ${Python3_EXECUTABLE} ${OV_EXT_ROOT}/tools/check_purity.py --dev-api)
 add_test(NAME ov_ext_purity_ov_tree
          COMMAND ${Python3_EXECUTABLE} ${OV_EXT_ROOT}/tools/check_purity.py --ov-tree)
+# D5: the interface the build tree exports, evaluated by ctest from the target property itself, so the gate sees exactly
+# what a consumer of the library links (the OBJECT library, which carries the dev dependency, is not exported).
+add_test(NAME ov_ext_purity_interface_libs
+         COMMAND ${Python3_EXECUTABLE} ${OV_EXT_ROOT}/tools/check_purity.py --interface-libs --interface-link-libraries
+                 "$<TARGET_PROPERTY:${TARGET_NAME},INTERFACE_LINK_LIBRARIES>")
 add_test(NAME ov_ext_purity_public_api
          COMMAND ${Python3_EXECUTABLE} ${OV_EXT_ROOT}/tools/check_purity.py --public-api ${OV_EXT_PUBLIC_API_BASE})
 add_test(NAME ov_ext_version_script
@@ -236,8 +257,9 @@ add_test(NAME ov_ext_spi_snapshot
          COMMAND ${Python3_EXECUTABLE} ${OV_EXT_ROOT}/tools/check_spi_snapshot.py)
 add_test(NAME ov_ext_embed_kernels_hash
          COMMAND ${Python3_EXECUTABLE} ${OV_EXT_ROOT}/tools/test_embed_kernels.py)
-set_tests_properties(ov_ext_op_completeness ov_ext_purity_ext_includes ov_ext_purity_dev_api ov_ext_purity_ov_tree ov_ext_purity_public_api
-                     ov_ext_embed_kernels_hash ov_ext_version_script ov_ext_exports ov_ext_spi_snapshot
+set_tests_properties(ov_ext_op_completeness ov_ext_purity_ext_includes ov_ext_purity_no_version_ifs ov_ext_purity_dev_api
+                     ov_ext_purity_ov_tree ov_ext_purity_interface_libs ov_ext_purity_public_api ov_ext_embed_kernels_hash
+                     ov_ext_version_script ov_ext_exports ov_ext_spi_snapshot
                      PROPERTIES LABELS OV_EXT)
 set_tests_properties(ov_ext_version_script ov_ext_exports ov_ext_spi_snapshot PROPERTIES SKIP_RETURN_CODE 77)
 set_tests_properties(ov_ext_purity_public_api PROPERTIES SKIP_RETURN_CODE 77)
@@ -247,6 +269,8 @@ if(ENABLE_TESTS OR OV_EXT_STANDALONE)
 endif()
 
 # Every extension test binary is part of ctest -L OV_EXT. GPU cases skip themselves when no GPU device is available.
+# A target that is not built (UT-DEVAPI with no developer API header, the prev SPI tests with no snapshot) is skipped:
+# add_test on a missing target would be a configure error.
 foreach(ov_ext_test_entry
         "ov_ext_functional_tests:ov_runtime_extension_tests"
         "ov_ext_unit_tests:ov_runtime_extension_unit_tests"

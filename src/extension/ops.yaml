@@ -1,15 +1,7 @@
 # Registry of runtime extension operations (source of truth for tools/check_op_completeness.py).
 # Flat format: one "- type:" entry per op, "key: value" pairs, lists as [a, b].
-ops:
-  - type: ExtScaleAdd
-    ve: 1
-    base: ov::op::Op
-    min_ov: 2027.0
-    legacy_aliases: []
-    devices: [GPU]
-    status: example
-    header: include/openvino/extension/dev/ops/ve1/ext_scale_add.hpp
-    source: src/ops/ve1/ext_scale_add.cpp
-    gpu_provider: src/gpu/ve1/providers/ext_scale_add_provider.cpp
-    spec: docs/ops/ext_scale_add.md
-    tests: [tests/test_public_op.cpp, tests/test_provider_logic.cpp, tests/test_ext_scale_add_gpu.cpp]
+#
+# PR #30 ships the framework only: the library has no operation of its own, so the list is empty. An operation is added
+# here together with its header, sources, spec and tests (see docs/add_new_op.md); the test-only sample operation used
+# by src/extension/tests/ is not listed, it is not part of the library.
+ops: []

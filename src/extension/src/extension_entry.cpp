@@ -8,7 +8,6 @@
 #include "openvino/core/extension.hpp"
 #include "openvino/core/op_extension.hpp"
 #include "openvino/core/runtime_extension.hpp"
-#include "openvino/extension/dev/ops/ve1/ext_scale_add.hpp"
 
 #ifndef OV_RUNTIME_EXTENSION_VERSION
 #    error "OV_RUNTIME_EXTENSION_VERSION must be defined by the build system"
@@ -16,9 +15,11 @@
 
 namespace {
 
+// The framework of the library: the GPU adapter layer. An operation of the extension adds its
+// std::make_shared<ov::OpExtension<...>>() here and its provider / pass in the binder; the sample operation used by the
+// tests is not part of the library (tests/mocks/sample/sample_extension.cpp).
 std::vector<ov::Extension::Ptr> make_extensions() {
-    return {std::make_shared<ov::OpExtension<ov::op::extension::ve1::ExtScaleAdd>>(),
-            std::make_shared<ov::op::extension::gpu::GpuRuntimeKernelExtension>()};
+    return {std::make_shared<ov::op::extension::gpu::GpuRuntimeKernelExtension>()};
 }
 
 }  // namespace
@@ -29,5 +30,5 @@ std::vector<ov::Extension::Ptr> make_extensions() {
 // two-phase C ABI handshake, the pin and the process-wide registration apply to every load.
 OPENVINO_RUNTIME_EXTENSION_ENTRY("openvino_runtime_extension",
                                  OV_RUNTIME_EXTENSION_VERSION,
-                                 OV_EXT_CAP_OPS | OV_EXT_CAP_GPU_KERNELS | OV_EXT_CAP_GPU_PASSES,
+                                 OV_EXT_CAP_GPU_KERNELS | OV_EXT_CAP_GPU_PASSES,
                                  make_extensions)

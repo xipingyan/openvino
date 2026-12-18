@@ -8,8 +8,12 @@ The exported (dynamic, defined) symbols must be exactly:
   - ov_query_runtime_extension and ov_create_runtime_extensions (create_extensions must not be exported: every loader
     uses ov::Core::add_extension);
   - the developer API: ov::op::extension::ve<N>::* (members, vtable, typeinfo, typeinfo name).
-Every operation of ops.yaml with dev_api != false must export its vtable, typeinfo and typeinfo name.
+Every operation of ops.yaml with dev_api != false must export its vtable, typeinfo and typeinfo name (an empty
+registry is valid: the library then ships the framework only).
 The library must have a SONAME, and its NEEDED entries must be libopenvino and system / C++ runtime libraries only (D5).
+The SONAME suffix must equal the one of libopenvino next to it: `libopenvino.so.<soversion>` and
+`libopenvino_runtime_extension.so.<soversion>` (ov_add_library_version is called unconditionally, and the SOVERSION is
+the one of OpenVINO).
 Linux only (exits with 77, the ctest skip code, elsewhere).
 """
 
@@ -37,6 +41,33 @@ def load_ops(ops_yaml: Path):
 
 def run(*cmd):
     return subprocess.run(cmd, check=True, capture_output=True, text=True).stdout
+
+
+def soname_suffix(soname: str):
+    """Returns `.so.<soversion>` of a `libX.so.<soversion>` SONAME, or None if it has none."""
+    match = re.search(r"\.so\.(.+)$", soname)
+    return match.group(0) if match else None
+
+
+def soname_of(path: Path):
+    match = re.search(r"\(SONAME\)\s+Library soname: \[([^\]]+)\]", run("readelf", "-d", str(path)))
+    return match.group(1) if match else None
+
+
+def check_soname_matches_openvino(lib: Path, soname: str) -> list:
+    """The version suffix of the extension SONAME must be the one of libopenvino in the same directory."""
+    candidates = sorted(p for p in lib.parent.glob("libopenvino.so*") if p.is_file() and p.name.startswith("libopenvino.so"))
+    if not candidates:
+        # A build without versioning (ENABLE_LIBRARY_VERSIONING=OFF) has plain libopenvino.so as well.
+        if soname_suffix(soname) is not None:
+            return [f"D21 '{lib.name}' is versioned ('{soname}') while libopenvino next to it is not"]
+        return []
+    reference = soname_of(candidates[0]) or candidates[0].name
+    if soname_suffix(soname) != soname_suffix(reference):
+        return [f"D21 the SONAME of '{lib.name}' ('{soname}') and of '{candidates[0].name}' ('{reference}') do not share "
+                "the version suffix: the extension must follow the versioning rules of libopenvino "
+                "(ov_add_library_version)"]
+    return []
 
 
 def exported_symbols(lib: Path):
@@ -76,8 +107,11 @@ def main() -> int:
             errors.append(f"R13 no constructor of {cls} is exported")
 
     dynamic = run("readelf", "-d", str(args.lib))
-    if "(SONAME)" not in dynamic:
+    soname = re.search(r"\(SONAME\)\s+Library soname: \[([^\]]+)\]", dynamic)
+    if not soname:
         errors.append("D21 the library has no SONAME")
+    else:
+        errors += check_soname_matches_openvino(args.lib, soname.group(1))
     for needed in re.findall(r"\(NEEDED\)\s+Shared library: \[([^\]]+)\]", dynamic):
         if not ALLOWED_NEEDED.match(needed):
             errors.append(f"D5 unexpected NEEDED entry: {needed}")

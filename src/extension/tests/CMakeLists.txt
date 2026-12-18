@@ -17,7 +17,8 @@ set(OV_EXT_MOCK_KINDS OK OV_NEXT_MINOR OV_PREV_MAJOR OV_PREV_RELEASE ABI_MAJOR A
 
 set(OV_EXT_MOCK_TARGETS)
 
-# The previous release N-1 that mocks/sdk_prev stands for (see mocks/sdk_prev/README.md; placeholder until the real tag exists).
+# The previous release N-1 that the OV_PREV_RELEASE mock stands for (a placeholder until a real released package with the
+# SPI exists, see docs/release_maintenance.md).
 set(OV_EXT_PREV_RELEASE_VERSION_DEFINITIONS OV_EXT_PREV_RELEASE_MAJOR=2026 OV_EXT_PREV_RELEASE_MINOR=3 OV_EXT_PREV_RELEASE_PATCH=0)
 foreach(kind IN LISTS OV_EXT_MOCK_KINDS)
     string(TOLOWER ${kind} kind_lower)
@@ -71,6 +72,33 @@ set_target_properties(${pair_target} PROPERTIES
 list(APPEND OV_EXT_MOCK_TARGETS ${pair_target})
 
 #
+# Sample extension (mocks/sample): the reference extension of this directory, one file and one MODULE like
+# mocks/complex/pair_extension.cpp. It carries ve1::SampleScaleAdd, its GPU provider and two PRE_GPU_TRANSFORMATIONS
+# passes, and it is not installed: the shipped library is a pure framework skeleton (src/extension/src/).
+#
+# As a MODULE it is the library the functional tests load (add_extension(path)); the unit test targets below include the
+# same file, so they see the providers and passes it declares in its anonymous namespace. The same source is also compiled
+# for the SPI 0 snapshot (mocks/sdk_synthetic_v0), which keeps the two-release adaptation mechanism exercised.
+#
+set(SAMPLE_SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/mocks/sample/sample_extension.cpp)
+set(SAMPLE_TARGET ov_ext_sample_extension)
+add_library(${SAMPLE_TARGET} MODULE ${SAMPLE_SOURCE})
+target_link_libraries(${SAMPLE_TARGET} PRIVATE openvino::runtime openvino::runtime::dev)
+# Output name of the shipped library on purpose: the tests of the loading path use a library with the name of the
+# shipped one (the MODULE lives in mocks/, not next to libopenvino, so it is never picked up implicitly).
+#
+# The installed tests live in <ov package>/tests, the libraries in <ov package>/runtime/lib/<arch>; the RPATH below is
+# resolved relative to the test binary, so it works in the build tree (same directory as libopenvino) and in the
+# installed one.
+set(SAMPLE_TARGET_INSTALL_RPATH "$ORIGIN:\$ORIGIN/../../../runtime/lib/intel64_win:\$ORIGIN/../../../runtime/lib/ARM64")
+set_target_properties(${SAMPLE_TARGET} PROPERTIES
+    INSTALL_RPATH "${SAMPLE_TARGET_INSTALL_RPATH}"
+    OUTPUT_NAME openvino_runtime_extension
+    LIBRARY_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/mocks
+    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/mocks)
+list(APPEND OV_EXT_MOCK_TARGETS ${SAMPLE_TARGET})
+
+#
 # Functional tests: consume the extension like any OpenVINO user (IR, plugins) and
 # depend on OpenVINO only. They must not include or compile extension sources.
 #
@@ -94,6 +122,7 @@ target_compile_definitions(${TEST_TARGET} PRIVATE
     ${OV_EXT_PREV_RELEASE_VERSION_DEFINITIONS}
     OV_EXT_LIBRARY_PATH="$<TARGET_FILE:${TARGET_NAME}>"
     OV_EXT_LIBRARY_SONAME="$<TARGET_SONAME_FILE_NAME:${TARGET_NAME}>"
+    OV_EXT_SAMPLE_LIBRARY_PATH="$<TARGET_FILE:${SAMPLE_TARGET}>"
     OV_EXT_DUPLICATE_A_PATH="$<TARGET_FILE:ov_runtime_ext_mock_duplicate_a>"
     OV_EXT_DUPLICATE_B_PATH="$<TARGET_FILE:ov_runtime_ext_mock_duplicate_b>"
     OV_EXT_MOCK_DIR="${CMAKE_CURRENT_BINARY_DIR}/mocks"
@@ -103,75 +132,128 @@ target_compile_definitions(${TEST_TARGET} PRIVATE
 install(TARGETS ${TEST_TARGET} RUNTIME DESTINATION tests COMPONENT tests EXCLUDE_FROM_ALL)
 
 #
-# Developer API test (UT-DEVAPI): uses the developer API header and links the library like a consumer outside this
+# Developer API test (UT-DEVAPI): uses a developer API header and links the library like a consumer outside this
 # repository does (openvino::runtime::extension); it compiles no extension source and does not use the dev API of OpenVINO.
 #
-set(DEVAPI_TEST_TARGET ov_runtime_extension_devapi_tests)
-add_executable(${DEVAPI_TEST_TARGET} ${CMAKE_CURRENT_SOURCE_DIR}/test_dev_api.cpp)
-target_link_libraries(${DEVAPI_TEST_TARGET} PRIVATE gtest_main openvino::runtime::extension)
-target_compile_definitions(${DEVAPI_TEST_TARGET} PRIVATE OV_EXT_LIBRARY_PATH="$<TARGET_FILE:${TARGET_NAME}>")
-install(TARGETS ${DEVAPI_TEST_TARGET} RUNTIME DESTINATION tests COMPONENT tests EXCLUDE_FROM_ALL)
+# PR #30 ships no developer API operation: include/openvino/extension/dev/ holds visibility.hpp (the export macro of the
+# library) and nothing else, so both targets are built only when at least one operation header exists. Otherwise they
+# would have nothing to check and UT-HDR would call add_library() with no source.
+#
+file(GLOB_RECURSE OV_EXT_DEV_API_HEADERS CONFIGURE_DEPENDS ${OV_EXT_ROOT}/include/openvino/extension/dev/*.hpp)
+list(FILTER OV_EXT_DEV_API_HEADERS EXCLUDE REGEX "/visibility\\.hpp$")
+if(OV_EXT_DEV_API_HEADERS)
+    message(STATUS "runtime extension: developer API test built for ${OV_EXT_DEV_API_HEADERS}")
+else()
+    message(STATUS "runtime extension: UT-DEVAPI and UT-HDR are skipped (no developer API operation header)")
+endif()
+if(OV_EXT_DEV_API_HEADERS)
+    set(DEVAPI_TEST_TARGET ov_runtime_extension_devapi_tests)
+    add_executable(${DEVAPI_TEST_TARGET} ${CMAKE_CURRENT_SOURCE_DIR}/test_dev_api.cpp)
+    target_link_libraries(${DEVAPI_TEST_TARGET} PRIVATE gtest_main openvino::runtime::extension)
+    target_compile_definitions(${DEVAPI_TEST_TARGET} PRIVATE OV_EXT_LIBRARY_PATH="$<TARGET_FILE:${TARGET_NAME}>")
+    install(TARGETS ${DEVAPI_TEST_TARGET} RUNTIME DESTINATION tests COMPONENT tests EXCLUDE_FROM_ALL)
+endif()
 
 #
 # Header tests (UT-HDR): every developer API header compiles on its own, with the OpenVINO public headers and the include
-# directory of the developer API only (no src/, no OpenVINO dev API).
+# directory of the developer API only (no src/, no OpenVINO dev API). Skipped along with UT-DEVAPI when there is none.
 #
-file(GLOB_RECURSE OV_EXT_DEV_API_HEADERS CONFIGURE_DEPENDS ${OV_EXT_ROOT}/include/openvino/extension/dev/*.hpp)
-set(OV_EXT_HDR_SOURCES)
-foreach(header IN LISTS OV_EXT_DEV_API_HEADERS)
-    file(RELATIVE_PATH header_rel ${OV_EXT_ROOT}/include ${header})
-    string(MAKE_C_IDENTIFIER ${header_rel} header_id)
-    set(header_source ${CMAKE_CURRENT_BINARY_DIR}/header_tests/${header_id}.cpp)
-    file(WRITE ${header_source} "#include \"${header_rel}\"\n")
-    list(APPEND OV_EXT_HDR_SOURCES ${header_source})
-endforeach()
-add_library(${TARGET_NAME}_header_tests OBJECT ${OV_EXT_HDR_SOURCES})
-target_include_directories(${TARGET_NAME}_header_tests PRIVATE ${OV_EXT_ROOT}/include)
-target_link_libraries(${TARGET_NAME}_header_tests PRIVATE openvino::runtime)
-# Consumer view: the library symbols are imported (OPENVINO_RUNTIME_EXTENSION_EXPORTS is not defined).
+if(OV_EXT_DEV_API_HEADERS)
+    set(OV_EXT_HDR_SOURCES)
+    foreach(header IN LISTS OV_EXT_DEV_API_HEADERS)
+        file(RELATIVE_PATH header_rel ${OV_EXT_ROOT}/include ${header})
+        string(MAKE_C_IDENTIFIER ${header_rel} header_id)
+        set(header_source ${CMAKE_CURRENT_BINARY_DIR}/header_tests/${header_id}.cpp)
+        file(WRITE ${header_source} "#include \"${header_rel}\"\n")
+        list(APPEND OV_EXT_HDR_SOURCES ${header_source})
+    endforeach()
+    add_library(${TARGET_NAME}_header_tests OBJECT ${OV_EXT_HDR_SOURCES})
+    target_include_directories(${TARGET_NAME}_header_tests PRIVATE ${OV_EXT_ROOT}/include)
+    target_link_libraries(${TARGET_NAME}_header_tests PRIVATE openvino::runtime)
+    # Consumer view: the library symbols are imported (OPENVINO_RUNTIME_EXTENSION_EXPORTS is not defined).
+endif()
 
 #
-# Unit tests: white-box tests of the extension implementation (no GPU, no extension library required). They link the
-# OBJECT library with the implementation (the same objects as the shared library) and not the shared library, so that a
-# process contains one copy of the operation, provider and pass code.
+# Unit tests: white-box tests of the extension framework and of the sample extension, no GPU and no extension library
+# required. They link the OBJECT library of the library (the same objects as the shared library, so a process contains
+# one copy of the binder) and compile the single-file sample MODULE source in, so that the providers and passes it
+# declares in its anonymous namespace are visible without changing that file (the mocks/complex pattern).
 #
 set(UNIT_TEST_TARGET ov_runtime_extension_unit_tests)
-add_executable(${UNIT_TEST_TARGET}
-    ${CMAKE_CURRENT_SOURCE_DIR}/test_provider_logic.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/test_spi_binding.cpp)
+# One generated translation unit per test file, the sample source first (see tests/mocks/sample/sample_extension.cpp).
+set(UNIT_TEST_SOURCES)
+foreach(test_source IN ITEMS test_provider_logic.cpp test_spi_binding.cpp)
+    get_filename_component(test_name ${test_source} NAME_WE)
+    set(generated_source ${CMAKE_CURRENT_BINARY_DIR}/${test_name}_sample_under_test.cpp)
+    file(WRITE ${generated_source}
+         "// Generated: tests/mocks/sample/sample_extension.cpp and tests/${test_source}, in one translation unit.\n"
+         "#define OV_EXT_SAMPLE_NO_ENTRY\n"
+         "#include \"${SAMPLE_SOURCE}\"\n"
+         "#include \"${CMAKE_CURRENT_SOURCE_DIR}/${test_source}\"\n")
+    list(APPEND UNIT_TEST_SOURCES ${generated_source})
+endforeach()
+add_executable(${UNIT_TEST_TARGET} ${UNIT_TEST_SOURCES})
 
 target_link_libraries(${UNIT_TEST_TARGET} PRIVATE gtest_main ${OBJS_TARGET})
-add_dependencies(${UNIT_TEST_TARGET} ${TARGET_NAME}_kernels ${TARGET_NAME}_header_tests)
+add_dependencies(${UNIT_TEST_TARGET} ${TARGET_NAME}_kernels ${SAMPLE_TARGET})
+if(TARGET ${TARGET_NAME}_header_tests)
+    add_dependencies(${UNIT_TEST_TARGET} ${TARGET_NAME}_header_tests)
+endif()
 
 install(TARGETS ${UNIT_TEST_TARGET} RUNTIME DESTINATION tests COMPONENT tests EXCLUDE_FROM_ALL)
 
 #
-# N-1 mock (UT-N1): the same extension sources and the same white-box tests, compiled against the frozen SPI of the
-# previous release (mocks/sdk_prev). The snapshot directory comes first in the include path, so the SPI headers are the
-# frozen ones while every other header is still the one of this tree. See mocks/sdk_prev/README.md for the limits.
+# Prev SPI tests: the white-box test compiled against the SPI 0 snapshot (mocks/sdk_synthetic_v0), with the sample
+# extension source compiled against the snapshot as well (the same file, included as a whole). This is the mechanism
+# test of R31-5: with SPI 0 there is no pass slot and a provider that needs ArgKind::INOUT fails fast in validate().
 #
-set(SDK_PREV_INCLUDE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/mocks/sdk_prev/include)
-set(PREV_OBJS_TARGET ${TARGET_NAME}_prev_objs)
-add_library(${PREV_OBJS_TARGET} OBJECT ${OV_EXT_IMPL_SOURCES})
-add_dependencies(${PREV_OBJS_TARGET} ${TARGET_NAME}_kernels)
-target_include_directories(${PREV_OBJS_TARGET} BEFORE PUBLIC ${SDK_PREV_INCLUDE_DIR})
-target_include_directories(${PREV_OBJS_TARGET} PUBLIC
-    ${OV_EXT_ROOT}/include
-    ${OV_EXT_ROOT}/src
-    ${OV_EXT_ROOT}/src/gpu
-    ${OV_EXT_GENERATED_DIR})
-target_link_libraries(${PREV_OBJS_TARGET} PUBLIC openvino::runtime openvino::runtime::dev)
-target_compile_definitions(${PREV_OBJS_TARGET} PUBLIC OPENVINO_RUNTIME_EXTENSION_EXPORTS)
-target_compile_definitions(${PREV_OBJS_TARGET} PRIVATE ${OV_EXT_VERSION_DEFINITION})
-set_target_properties(${PREV_OBJS_TARGET} PROPERTIES
-    POSITION_INDEPENDENT_CODE ON
-    CXX_VISIBILITY_PRESET hidden
-    VISIBILITY_INLINES_HIDDEN ON)
+# The snapshot directory comes first in the include path, so the SPI header is the snapshot one while every other header
+# is still the one of this tree (only the SPI layer is simulated, see mocks/sdk_synthetic_v0/README.md).
+#
+set(SDK_PREV_INCLUDE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/mocks/sdk_synthetic_v0/include)
+if(EXISTS ${SDK_PREV_INCLUDE_DIR}/openvino/runtime/extension/gpu_extension_api.hpp)
+    set(PREV_TEST_TARGET ov_runtime_extension_prev_spi_tests)
+    # One translation unit, the sample source first: its synthetic SPI 0 branch is then visible to the test that follows
+    # (the object and the binder it checks are the ones the sample MODULE would ship).
+    set(PREV_TEST_SOURCE ${CMAKE_CURRENT_BINARY_DIR}/test_prev_spi_sample_under_test.cpp)
+    file(WRITE ${PREV_TEST_SOURCE}
+         "// Generated: tests/mocks/sample/sample_extension.cpp and tests/test_prev_spi.cpp, in one translation unit.\n"
+         "#define OV_EXT_SAMPLE_NO_ENTRY\n"
+         "#include \"${SAMPLE_SOURCE}\"\n"
+         "#include \"${CMAKE_CURRENT_SOURCE_DIR}/test_prev_spi.cpp\"\n")
+    add_executable(${PREV_TEST_TARGET} ${PREV_TEST_SOURCE})
+    # The snapshot comes first, so gpu_extension_api.hpp is the SPI 0 one. src/ is deliberately not on the include path:
+    # the binder of the library is SPI 1 code and is not compiled against the snapshot (R9); the SPI 0 half of the
+    # sample and of the test needs the SPI header only.
+    target_include_directories(${PREV_TEST_TARGET} BEFORE PRIVATE ${SDK_PREV_INCLUDE_DIR})
+    target_link_libraries(${PREV_TEST_TARGET} PRIVATE gtest_main openvino::runtime openvino::runtime::dev)
+    install(TARGETS ${PREV_TEST_TARGET} RUNTIME DESTINATION tests COMPONENT tests EXCLUDE_FROM_ALL)
 
-set(PREV_TEST_TARGET ov_runtime_extension_prev_spi_tests)
-add_executable(${PREV_TEST_TARGET}
-    ${CMAKE_CURRENT_SOURCE_DIR}/test_provider_logic.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/test_spi_binding.cpp)
-target_include_directories(${PREV_TEST_TARGET} BEFORE PRIVATE ${SDK_PREV_INCLUDE_DIR})
-target_link_libraries(${PREV_TEST_TARGET} PRIVATE gtest_main ${PREV_OBJS_TARGET})
-install(TARGETS ${PREV_TEST_TARGET} RUNTIME DESTINATION tests COMPONENT tests EXCLUDE_FROM_ALL)
+    # The extension gates next to the tests they check, with the same layout as the build tree, so that
+    # `ctest -L OV_EXT` in <ov package>/tests/tests runs them unchanged (the CI job job_cxx_unit_tests.yml does that).
+    set(OV_EXT_GATES_INSTALL_DIR tests/tests)
+    # Not ${TARGET_NAME}: the shared library is installed by the runtime_extension component next to libopenvino.
+    install(TARGETS ${SAMPLE_TARGET}
+            RUNTIME DESTINATION ${OV_EXT_GATES_INSTALL_DIR}
+            LIBRARY DESTINATION ${OV_EXT_GATES_INSTALL_DIR}
+            COMPONENT tests EXCLUDE_FROM_ALL)
+    install(TARGETS ${TEST_TARGET} ${UNIT_TEST_TARGET} ${PREV_TEST_TARGET}
+            RUNTIME DESTINATION ${OV_EXT_GATES_INSTALL_DIR} COMPONENT tests EXCLUDE_FROM_ALL)
+    install(DIRECTORY ${OV_EXT_ROOT}/tools DESTINATION ${OV_EXT_GATES_INSTALL_DIR} COMPONENT tests
+            FILES_MATCHING PATTERN "*.py")
+    install(DIRECTORY ${OV_EXT_ROOT}/cmake DESTINATION ${OV_EXT_GATES_INSTALL_DIR} COMPONENT tests
+            FILES_MATCHING PATTERN "*.py")
+    # The registry is the input of check_op_completeness.py and check_exports.py; with it the package is
+    # self-contained: a build that ships an operation must keep the two in step.
+    install(FILES ${OV_EXT_ROOT}/ops.yaml DESTINATION ${OV_EXT_GATES_INSTALL_DIR} COMPONENT tests)
+    # The installed gates check the library of the package (runtime/lib/<arch>), not a copy next to the tests.
+    set(INSTALLED_EXTENSION_LIBRARY "./../../../runtime/lib/${OV_EXT_INSTALL_ARCH_SUBDIR}/${CMAKE_SHARED_LIBRARY_PREFIX}${TARGET_NAME}${CMAKE_SHARED_LIBRARY_SUFFIX}")
+    configure_file(${CMAKE_CURRENT_SOURCE_DIR}/ov_ext_gates.CTestfile.in
+                   ${CMAKE_CURRENT_BINARY_DIR}/tests/CTestTestfile.cmake @ONLY)
+    # A module with the name of the shipped library: the sample extension (see above), installed next to the gates.
+    install(FILES $<TARGET_FILE:${SAMPLE_TARGET}> DESTINATION ${OV_EXT_GATES_INSTALL_DIR} COMPONENT tests)
+    install(FILES ${CMAKE_CURRENT_BINARY_DIR}/tests/CTestTestfile.cmake DESTINATION ${OV_EXT_GATES_INSTALL_DIR}
+            COMPONENT tests)
+else()
+    message(STATUS "prev SPI tests are skipped: mocks/sdk_synthetic_v0 has no gpu_extension_api.hpp")
+endif()

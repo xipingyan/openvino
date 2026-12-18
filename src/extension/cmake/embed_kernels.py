@@ -15,6 +15,9 @@ If --hash-file or --hash-dir is given, the header also defines
 A --hash-dir is hashed recursively: every regular file contributes its path relative to the parent of the directory
 (with '/' separators) and its content, in the sorted order of that path. The result does not depend on the build
 directory, the file system order or the order in which files were created.
+
+No kernel file is a valid input list (a library that ships the framework only, before its first kernel): the header then
+defines sources_hash alone.
 """
 
 import argparse
@@ -64,8 +67,10 @@ def main():
                         help="files whose content is combined into sources_hash (e.g. plugin pass sources)")
     parser.add_argument("--hash-dir", action="append", default=[],
                         help="directory whose files (recursively) are combined into sources_hash")
-    parser.add_argument("inputs", nargs="+")
+    parser.add_argument("inputs", nargs="*")
     args = parser.parse_args()
+    if not args.inputs and not (args.hash_file or args.hash_dir):
+        parser.error("no kernel file and no --hash-file / --hash-dir: nothing to generate")
 
     required = {}
     for item in args.require_symbol:

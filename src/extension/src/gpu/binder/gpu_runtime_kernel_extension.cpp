@@ -7,25 +7,27 @@
 #include <cstring>
 
 #include "embedded_kernels.hpp"
-#include "ve1/registrations.hpp"
 
 namespace ov::op::extension::gpu {
 
-#if OV_GPU_EXTENSION_SPI_VERSION >= 1
-
 using namespace ov::intel_gpu::ext;
 
-bool GpuKernelBinder::bind_kernels(IGpuKernelRegistry& registry, std::string& error) const {
-    return bind_ve1_kernels(registry, error);
+// PR #30 ships the framework only: no operation of the library has a GPU provider or a plugin-side pass yet. An
+// operation added by a later PR binds its provider and pass in this file (see docs/add_new_op.md), and its own sources
+// are then covered by kernels::sources_hash (embed_kernels.py --hash-dir), so no file needs to be listed here.
+
+bool GpuKernelBinder::bind_kernels(IGpuKernelRegistry& /*registry*/, std::string& /*error*/) const {
+    return true;
 }
 
 const char* GpuPassBinder::content_hash() const noexcept {
-    // Every file under src/ feeds sources_hash (see embed_kernels.py --hash-dir), so the passes are covered as well.
+    // Every file under src/ and include/ feeds sources_hash (see embed_kernels.py --hash-dir), so the passes and the
+    // providers of a later release are covered as well; with no kernel the hash still exists and is non-empty.
     return kernels::sources_hash;
 }
 
-bool GpuPassBinder::bind_passes(IGpuPassRegistry& registry, std::string& error) const {
-    return bind_ve1_passes(registry, error);
+bool GpuPassBinder::bind_passes(IGpuPassRegistry& /*registry*/, std::string& /*error*/) const {
+    return true;
 }
 
 const void* GpuRuntimeKernelExtension::query_interface(const char* interface_id) const noexcept {
@@ -40,16 +42,5 @@ const void* GpuRuntimeKernelExtension::query_interface(const char* interface_id)
     }
     return nullptr;
 }
-
-#else
-
-// N-1 (SPI 0): the binder interface and the plugin passes do not exist. The extension reports no capability instead of
-// exposing structs whose layout the plugin of the previous release would misread; a provider that needs them rejects the
-// node in validate(), so an extension built for N-1 offers no GPU acceleration rather than misbehaving.
-const void* GpuRuntimeKernelExtension::query_interface(const char* /*interface_id*/, uint32_t /*version*/) const noexcept {
-    return nullptr;
-}
-
-#endif
 
 }  // namespace ov::op::extension::gpu

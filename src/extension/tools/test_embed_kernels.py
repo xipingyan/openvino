@@ -5,9 +5,11 @@
 """Tests that kernels::sources_hash (embed_kernels.py --hash-dir) covers every file of the hashed directories.
 
 A header that is not listed anywhere must still change the hash: the hash is part of the provider content_hash and
-guards the compiled model cache.
+guards the compiled model cache. With --kernel (the installed library) the run also checks that an installed package
+carries the same hash as this source tree: a library built from another source is stale.
 """
 
+import argparse
 import re
 import shutil
 import subprocess
@@ -75,8 +77,10 @@ class SourcesHashTest(unittest.TestCase):
 
     def test_extension_tree_hash_is_location_independent_and_complete(self):
         copy = self.tmp / "copy"
+        # Only the sources and headers of the library are hashed (never the tests, whose mocks carry their own hashes).
         for sub in ("src", "include"):
             shutil.copytree(EXT_DIR / sub, copy / sub)
+        self.assertTrue(any((copy / "src").rglob("*.cpp")), "the library sources were copied")
         real = self.sources_hash(EXT_DIR / "src", EXT_DIR / "include")
         self.assertEqual(real, self.sources_hash(copy / "src", copy / "include"))
 
@@ -85,5 +89,24 @@ class SourcesHashTest(unittest.TestCase):
         self.assertNotEqual(real, self.sources_hash(copy / "src", copy / "include"))
 
 
+def main(argv):
+    if str(Path(__file__).resolve().parent) not in sys.path:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--library", type=Path,
+                        help="installed extension library: the run then also checks that the package ships it")
+    args, unittest_argv = parser.parse_known_args(argv)
+    if args.library is not None and not args.library.is_file():
+        print(f"test_embed_kernels: the extension library of the package is missing: {args.library}")
+        return 1
+    # This file is a script, not an importable module: hand unittest its TestCases explicitly instead of letting it
+    # derive a module name from the path (the parent directory is called `tools`).
+    suite = unittest.TestSuite()
+    for case in (SourcesHashTest,):
+        suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(case))
+    program = unittest.TextTestRunner(verbosity=2).run(suite)
+    return 0 if program.wasSuccessful() else 1
+
+
 if __name__ == "__main__":
-    unittest.main()
+    sys.exit(main(sys.argv))

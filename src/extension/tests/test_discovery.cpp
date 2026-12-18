@@ -39,7 +39,7 @@ void expect_op_not_loaded(const SerializedModel& ir) {
         message = e.what();
     }
     const auto err = testing::internal::GetCapturedStderr();
-    EXPECT_NE(message.find("ExtScaleAdd"), std::string::npos)
+    EXPECT_NE(message.find("SampleScaleAdd"), std::string::npos)
         << "read_model must fail with the unsupported op error: " << message;
     EXPECT_TRUE(err.empty()) << err;
 }
@@ -48,7 +48,7 @@ void expect_op_not_loaded(const SerializedModel& ir) {
 
 TEST(RuntimeExtensionLoading, EnvironmentDirectoryIsIgnored) {
     TempDir dir;
-    copy_into(extension_library(), dir.path());
+    copy_into(sample_library(), dir.path());
     copy_into(mock_library("ov_next_minor"), dir.path());
     EnvGuard env("OV_RUNTIME_EXTENSIONS_DIR", dir.path().string());
 
@@ -61,7 +61,7 @@ TEST(RuntimeExtensionLoading, CoresAreIndependent) {
     const auto ir = serialize(make_scale_add_model());
     ov::Core with_extension;
     ov::Core without_extension;
-    with_extension.add_extension(extension_library());
+    with_extension.add_extension(sample_library());
 
     EXPECT_NO_THROW(with_extension.read_model(ir.xml, ir.weights()));
     EXPECT_THROW(without_extension.read_model(ir.xml, ir.weights()), ov::Exception);
@@ -98,7 +98,7 @@ TEST(RuntimeExtensionLoading, DefaultDirectoryIsNotScanned) {
             GTEST_SKIP() << "Cannot create " << default_dir << ": " << ec.message();
         }
     }
-    for (const auto& lib : {extension_library(), mock_library("ov_next_minor")}) {
+    for (const auto& lib : {sample_library(), mock_library("ov_next_minor")}) {
         const auto target = default_dir / ("zz_test_" + lib.filename().string());
         fs::copy_file(lib, target, fs::copy_options::overwrite_existing, ec);
         if (ec) {

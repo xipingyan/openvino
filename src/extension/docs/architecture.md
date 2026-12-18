@@ -6,15 +6,16 @@ flowchart LR
         Q[ov_query_runtime_extension] --> E[ov_create_runtime_extensions]
         E --> OPS[OpExtension ve&lt;N&gt; ops]
         E --> KPE[KernelProviderExtension GPU]
-        KPE --> B[IGpuExtensionBinder_v1]
+        KPE --> B[IGpuKernelBinder_v1]
+        KPE --> PB2[IGpuPassBinder_v1]
         B --> P[IGpuKernelProvider]
-        B --> PS[plugin passes]
+        PB2 --> PS[PRE plugin passes]
     end
     subgraph OV[OpenVINO]
         C[ov::Core] -- phase 1 query + pin + phase 2 create --> Q
         C -- get_extensions_for_device --> GPU[GPU plugin]
         GPU --> R[GpuExtensionRegistry]
-        R --> T[TransformationsPipeline PRE/POST]
+        R --> T[TransformationsPipeline PRE]
         R --> PB[ProgramBuilder fallback -> external_op]
         PB --> I[ocl_v2 ExternalImpl stages]
     end
@@ -51,8 +52,8 @@ flowchart LR
   registry binds an extension once per `ov::Core`. A binder that registers a provider id or pass name that is already
   bound (two different extensions, or two different copies of the library) is an error that is reported by the
   compilations that need the extension.
-- Transformations: PRE passes run before the GPU pipeline, POST passes just
-  before `ResolveNameCollisions`. They run only for a compilation that sets
+- Transformations: the passes registered through `IGpuPassBinder_v1::bind_passes()` run at
+  `PRE_GPU_TRANSFORMATIONS` (the only stage) before the GPU pipeline. They run only for a compilation that sets
   `ov::internal::enable_runtime_extension_passes` (`ENABLE_RUNTIME_EXTENSION_PASSES`, default
   `false`), so loading an extension does not change other compilations, even in
   the same `ov::Core`. Operations of a loaded extension compile without it. The
@@ -63,7 +64,7 @@ flowchart LR
   inputs). Built-in factories are looked up first, so a provider registered for
   an OpenVINO op type is never called (known limitation): to run an existing
   op with an extension kernel, rewrite it into a `ve<N>` extension op with a
-  plugin pass (see `FuseScaleAdd`). Extension ops derive directly from
+  plugin pass (the sample extension shows it: `FuseSampleScaleAdd`). Extension ops derive directly from
   `ov::op::Op`: when an op found only through the parent chain of a built-in
   factory also has a provider for its exact type, `ProgramBuilder` throws
   ("derives from built-in operation") instead of silently using the built-in
@@ -79,14 +80,24 @@ flowchart LR
 - Model cache compatibility: models that contain extension operations are
   protected by the provider hash stored in the blob (see above).
   `ENABLE_RUNTIME_EXTENSION_PASSES` is a caching property, so a model compiled with
-  and without the passes is cached separately. The read-only caching property
-  `GPU_EXTENSION_FINGERPRINT` (`GpuExtensionRegistry::fingerprint()`: the provider ids with their content hashes and
-  the pass names) changes the cache key of every GPU model whenever the bound extension logic changes, so a cached model
-  that the passes did not rewrite is recompiled as well. The provider hash covers every source of the extension, pass
-  sources included. The property is empty when no extension is bound, so the cache key of a run without extensions is
-  the one of a build without the extension framework. The cache of a Core that loaded an extension is invalidated once
-  per extension change, for all models of that Core, also for those compiled without the passes (the cache key is
-  computed without the compile properties of the user).
+  and without the passes is cached separately, and until the opt-in is set no extension pass runs at all: loading an
+  extension does not change the cache key of any compilation that does not ask for the passes. When the passes are
+  requested, the pass fingerprint (the extensions' pass content hashes and the pass names, in execution order) is
+  stored as a private field of the exported compiled model and checked on import; a mismatch makes the import fail
+  with a dedicated error, Core removes the cache entry and recompiles. There is no read-only "extension fingerprint"
+  caching property: the fingerprint lives inside the blob, not in the model cache key.
+
+## Two OpenVINO releases from one source
+
+The same `src/extension/` source is built once for master and once for the previous release (N-1), each time against the
+SDK of the release it is meant for (never one binary for two releases). The production sources carry no
+`#if OV_GPU_EXTENSION_SPI_VERSION` at all: the first released SPI already contains `ArgKind::INOUT` and
+`IGpuPassBinder_v1`, so the binder is written against exactly one SPI (`check_purity.py --no-version-ifs`, R9). The
+adaptation mechanism is executed, not documented, by the sample extension: the same
+`tests/mocks/sample/sample_extension.cpp` is compiled against the synthetic SPI 0 snapshot
+(`tests/mocks/sdk_synthetic_v0`) and checked by `ov_runtime_extension_prev_spi_tests` (no pass slot under SPI 0, an
+`INOUT` requirement fails fast in `validate()`). The real N-1 snapshot (`tests/mocks/sdk_prev`) stays empty until the
+first release branch is cut. The SONAME of the library follows the one of `libopenvino`.
 
 ## Lifetime
 
