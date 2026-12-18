@@ -13,7 +13,7 @@ src/extension/
 ├── docs/                  architecture, add_new_op, release_maintenance, upstream_ledger, ops/
 ├── include/openvino/extension/dev/   developer API: visibility.hpp, ops/ve<N>/<op>.hpp (installed, linkable)
 ├── src/
-│   ├── extension_entry.cpp                OPENVINO_CREATE_RUNTIME_EXTENSIONS
+│   ├── extension_entry.cpp                OPENVINO_RUNTIME_EXTENSION_ENTRY
 │   ├── ops/ve<N>/                         op implementations
 │   └── gpu/                               binder/ (framework), ve<N>/ (providers, passes, kernels, registrations.hpp)
 ├── tests/                 handshake, loading, lifecycle, public op, provider logic, GPU
@@ -54,12 +54,14 @@ Extensions are loaded only through `ov::Core::add_extension()`. Nothing is loade
   (e.g. `benchmark_app -extensions <path>`). The library is registered in that
   `ov::Core` object only; other `ov::Core` objects in the process are not affected.
 
-Loading performs an ABI handshake (OpenVINO version, C ABI version, toolchain).
-A mismatch is reported as an `ov::Exception` with the reason.
+Loading performs a two-phase C ABI handshake: `ov_query_runtime_extension` reports the identity of the library
+(OpenVINO version, C ABI version, toolchain), `ov_create_runtime_extensions` returns the extension objects and is only
+called after the first phase passed. A mismatch is reported as an `ov::Exception` with the reason.
 
 The library is a `SHARED` library with a SONAME, installed next to `libopenvino` (component `runtime_extension`, CMake
 package `OpenVINORuntimeExtension`, target `openvino::runtime::extension`, the OpenVINO version must match exactly). It exports
-the one entry point (`ov_create_runtime_extensions`, used by `ov::Core::add_extension(path)`) and the developer API classes
+the two entry points (`ov_query_runtime_extension`, `ov_create_runtime_extensions`, used by `ov::Core::add_extension(path)`)
+and the developer API classes
 `ov::op::extension::ve<N>::*` (headers in `openvino/extension/dev/ops/ve<N>/`, EXPERIMENTAL: guaranteed for the current
 OpenVINO release and N-1 only). Everything else is hidden. Extension operations can be obtained in these ways:
 

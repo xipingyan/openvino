@@ -10,7 +10,11 @@ endif()
 #
 # Protocol mocks: libraries that follow or violate the C ABI handshake (mocks/protocol)
 #
-set(OV_EXT_MOCK_KINDS OK OV_NEXT_MINOR OV_PREV_MAJOR OV_PREV_RELEASE ABI_MAJOR ABI_MINOR TOOLCHAIN SMALL_STRUCT ENTRY_ERROR LEGACY)
+# CONCURRENT, SYMLINK and PINNED are extra well-formed libraries with their own counters, so that the tests of the registry
+# that assert "phase 2 ran exactly once" hold whatever the order of the tests (each starts with create_calls == 0).
+set(OV_EXT_MOCK_KINDS OK OV_NEXT_MINOR OV_PREV_MAJOR OV_PREV_RELEASE ABI_MAJOR ABI_MINOR TOOLCHAIN SMALL_STRUCT
+    PRE_RELEASE_CREATE_ONLY QUERY_ONLY CREATE_FAIL LEGACY CONCURRENT SYMLINK PINNED)
+
 set(OV_EXT_MOCK_TARGETS)
 
 # The previous release N-1 that mocks/sdk_prev stands for (see mocks/sdk_prev/README.md; placeholder until the real tag exists).
@@ -19,12 +23,39 @@ foreach(kind IN LISTS OV_EXT_MOCK_KINDS)
     string(TOLOWER ${kind} kind_lower)
     set(mock_target ov_runtime_ext_mock_${kind_lower})
     add_library(${mock_target} MODULE ${CMAKE_CURRENT_SOURCE_DIR}/mocks/protocol/mock_extension.cpp)
-    target_compile_definitions(${mock_target} PRIVATE MOCK_KIND_${kind} ${OV_EXT_PREV_RELEASE_VERSION_DEFINITIONS})
+    # Every mock reports a distinct extension_name, so that a well-formed library never collides with another one (the
+    # duplicate-name mocks below report the same name on purpose).
+    target_compile_definitions(${mock_target} PRIVATE
+        MOCK_KIND_${kind}
+        MOCK_EXTENSION_NAME="ov_runtime_ext_mock_${kind_lower}"
+        ${OV_EXT_PREV_RELEASE_VERSION_DEFINITIONS})
     target_link_libraries(${mock_target} PRIVATE openvino::runtime openvino::core::dev)
     set_target_properties(${mock_target} PROPERTIES
         LIBRARY_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/mocks
         RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/mocks)
     list(APPEND OV_EXT_MOCK_TARGETS ${mock_target})
+endforeach()
+
+#
+# Duplicate-name mocks: the same extension library built twice as two different files (two different inodes), which is
+# what a Windows installation with two copies of the same DLL in different directories, or a copied library on Linux,
+# looks like. Both report the same extension_name, the registry must refuse the second one (see test_handshake.cpp).
+#
+set(OV_EXT_DUPLICATE_NAME_MOCKS)
+foreach(suffix IN ITEMS a b)
+    set(dup_target ov_runtime_ext_mock_duplicate_${suffix})
+    set(dup_output ov_runtime_ext_mock_duplicate_${suffix})
+    add_library(${dup_target} MODULE ${CMAKE_CURRENT_SOURCE_DIR}/mocks/protocol/mock_extension.cpp)
+    target_compile_definitions(${dup_target} PRIVATE
+        MOCK_KIND_OK
+        MOCK_EXTENSION_NAME="ov_runtime_ext_mock_duplicate")
+    target_link_libraries(${dup_target} PRIVATE openvino::runtime openvino::core::dev)
+    set_target_properties(${dup_target} PROPERTIES
+        OUTPUT_NAME ${dup_output}
+        LIBRARY_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/mocks
+        RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/mocks)
+    list(APPEND OV_EXT_MOCK_TARGETS ${dup_target})
+    list(APPEND OV_EXT_DUPLICATE_NAME_MOCKS ${dup_target})
 endforeach()
 
 #
@@ -63,6 +94,8 @@ target_compile_definitions(${TEST_TARGET} PRIVATE
     ${OV_EXT_PREV_RELEASE_VERSION_DEFINITIONS}
     OV_EXT_LIBRARY_PATH="$<TARGET_FILE:${TARGET_NAME}>"
     OV_EXT_LIBRARY_SONAME="$<TARGET_SONAME_FILE_NAME:${TARGET_NAME}>"
+    OV_EXT_DUPLICATE_A_PATH="$<TARGET_FILE:ov_runtime_ext_mock_duplicate_a>"
+    OV_EXT_DUPLICATE_B_PATH="$<TARGET_FILE:ov_runtime_ext_mock_duplicate_b>"
     OV_EXT_MOCK_DIR="${CMAKE_CURRENT_BINARY_DIR}/mocks"
     OV_EXT_MOCK_PREFIX="${CMAKE_SHARED_MODULE_PREFIX}"
     OV_EXT_MOCK_SUFFIX="${CMAKE_SHARED_MODULE_SUFFIX}")

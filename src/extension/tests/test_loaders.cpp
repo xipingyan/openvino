@@ -3,9 +3,9 @@
 //
 
 // UT-LOADERS: every loader (an application, the GenAI extension loader) registers the runtime extension library
-// through ov::Core::add_extension(path), so the C ABI handshake, the pin and the per-Core deduplication apply once.
-// A loader may have opened the library before (for example by linking against its developer API); the library has no
-// other entry point.
+// through ov::Core::add_extension(path), so the two-phase C ABI handshake, the pin and the registration in the
+// process-wide registry apply once. A loader may have opened the library before (for example by linking against its
+// developer API); the library has no other entry point.
 
 #ifndef _WIN32
 
@@ -14,6 +14,8 @@
 
 #    include <filesystem>
 
+#    include "openvino/core/so_extension.hpp"
+#    include "openvino/util/shared_object.hpp"
 #    include "test_utils.hpp"
 
 using namespace ov_ext_test;
@@ -35,12 +37,29 @@ void expect_scale_add_is_read(ov::Core& core) {
 
 }  // namespace
 
-// The only entry points of the library are the handshake entry (add_extension) and the developer API classes.
+// The only entry points of the library are the two handshake entries (add_extension) and the developer API classes.
 TEST(RuntimeExtensionLoaders, LegacyEntryPointIsNotExported) {
     void* handle = open_library();
     ASSERT_NE(handle, nullptr);
     EXPECT_EQ(dlsym(handle, "create_extensions"), nullptr);
-    EXPECT_NE(dlsym(handle, "ov_create_runtime_extensions"), nullptr);
+    EXPECT_NE(dlsym(handle, OV_RUNTIME_EXTENSION_QUERY_ENTRY_NAME), nullptr);
+    EXPECT_NE(dlsym(handle, OV_RUNTIME_EXTENSION_CREATE_ENTRY_NAME), nullptr);
+}
+
+// Phase 2 of the library runs once per process, however many loaders and cores register it.
+TEST(RuntimeExtensionLoaders, PhaseTwoRunsOnceForEveryLoader) {
+    void* handle = open_library();
+    ASSERT_NE(handle, nullptr);
+    ov::Core first;
+    ASSERT_NO_THROW(first.add_extension(extension_library()));
+    const auto base = ov::util::get_shared_object_base(dlsym(handle, OV_RUNTIME_EXTENSION_QUERY_ENTRY_NAME));
+    ASSERT_NE(base, nullptr);
+    auto exts = ov::detail::load_extensions(extension_library());
+    ASSERT_FALSE(exts.empty());
+    auto so_ext = std::dynamic_pointer_cast<ov::detail::SOExtension>(exts.front());
+    ASSERT_NE(so_ext, nullptr);
+    EXPECT_EQ(so_ext->runtime_module_base(), base)
+        << "the library is registered by its canonical module base, not by a load handle";
 }
 
 // A loader that opens the library by path and another that opens it by SONAME get the same instance.

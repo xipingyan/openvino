@@ -3,14 +3,15 @@
 ```mermaid
 flowchart LR
     subgraph EXT[libopenvino_runtime_extension.so]
-        E[ov_create_runtime_extensions] --> OPS[OpExtension ve&lt;N&gt; ops]
+        Q[ov_query_runtime_extension] --> E[ov_create_runtime_extensions]
+        E --> OPS[OpExtension ve&lt;N&gt; ops]
         E --> KPE[KernelProviderExtension GPU]
         KPE --> B[IGpuExtensionBinder_v1]
         B --> P[IGpuKernelProvider]
         B --> PS[plugin passes]
     end
     subgraph OV[OpenVINO]
-        C[ov::Core] -- handshake + pin --> E
+        C[ov::Core] -- phase 1 query + pin + phase 2 create --> Q
         C -- get_extensions_for_device --> GPU[GPU plugin]
         GPU --> R[GpuExtensionRegistry]
         R --> T[TransformationsPipeline PRE/POST]
@@ -26,11 +27,14 @@ flowchart LR
    directory is scanned and no environment variable selects a library. The
    library is registered in that `ov::Core` object only. A failure is reported
    as an `ov::Exception` from `add_extension`.
-2. `ov_create_runtime_extensions` returns a manifest
-   (`openvino/core/extension_abi.h`, core dev API). The loader validates struct size, C ABI
-   version, toolchain flags, OpenVINO version window and payload, then pins the
-   library (`RTLD_NODELETE`) so objects created by it stay valid for the process
-   lifetime.
+2. `ov_query_runtime_extension` returns an info struct, `ov_create_runtime_extensions`
+   returns the extension objects (`openvino/core/extension_abi.h`, core dev API). The loader
+   validates the frozen prefix of the info, the C ABI version, the toolchain flags, the
+   OpenVINO version, the info/payload size and the extension name/version, then pins the
+   library (`RTLD_NODELETE`) so objects created by it stay valid for the process lifetime.
+   A process-wide registry keyed by the canonical module base runs the second phase once
+   per module, so several `ov::Core` objects share the same extension objects and the same
+   library loaded twice through different paths is refused.
 3. Op extensions are registered in the Core (IR reader, `read_model`). C++ consumers build graphs with the op
    classes of the developer API (`openvino/extension/dev/ops/`, linked against the shared library), Python with
    `NodeFactory`; OpenVINO has no operation factory of its own. Device

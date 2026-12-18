@@ -323,11 +323,16 @@ private:
     Binder m_binder;
 };
 
+std::vector<ov::Extension::Ptr> make_extensions() {
+    return {std::make_shared<ov::OpExtension<ExtPair>>(),
+            std::make_shared<ov::OpExtension<ExtPair2>>(),
+            std::make_shared<ov::OpExtension<ExtHostScale>>(),
+            std::make_shared<PairGpuExtension>()};
+}
+
 }  // namespace
 
-OPENVINO_CREATE_RUNTIME_EXTENSIONS("test_pair_extension",
-                                   "0.0.0",
-                                   std::make_shared<ov::OpExtension<ExtPair>>(),
-                                   std::make_shared<ov::OpExtension<ExtPair2>>(),
-                                   std::make_shared<ov::OpExtension<ExtHostScale>>(),
-                                   std::make_shared<PairGpuExtension>())
+OPENVINO_RUNTIME_EXTENSION_ENTRY("test_pair_extension",
+                                 "0.0.0",
+                                 OV_EXT_CAP_OPS | OV_EXT_CAP_GPU_KERNELS | OV_EXT_CAP_GPU_PASSES,
+                                 make_extensions)

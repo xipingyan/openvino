@@ -183,15 +183,9 @@ CompiledModel Core::compile_model(const std::shared_ptr<const ov::Model>& model,
 }
 
 void Core::add_extension(const std::filesystem::path& library_path) {
-    std::shared_ptr<void> so;
-    try {
-        so = ov::util::load_shared_object(ov::detail::resolve_extension_path(library_path));
-    } catch (const std::runtime_error& e) {
-        OPENVINO_THROW("Cannot add extension. Cannot find entry point to the extension library. This error happened: ",
-                       e.what());
-    }
-    // Runtime extension handshake / validation errors already carry a precise diagnostic and are not wrapped.
-    add_extension(ov::detail::load_extensions(so));
+    // Single loading path shared with every other loader: runtime extension handshake / validation errors already carry
+    // a precise diagnostic and are not wrapped.
+    add_extension(ov::detail::load_extensions(library_path));
 }
 
 void Core::add_extension(const std::string& library_path) {

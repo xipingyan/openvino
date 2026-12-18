@@ -5,7 +5,8 @@
 """UT-5 / R13: the export surface of libopenvino_runtime_extension.
 
 The exported (dynamic, defined) symbols must be exactly:
-  - ov_create_runtime_extensions (create_extensions must not be exported: every loader uses ov::Core::add_extension);
+  - ov_query_runtime_extension and ov_create_runtime_extensions (create_extensions must not be exported: every loader
+    uses ov::Core::add_extension);
   - the developer API: ov::op::extension::ve<N>::* (members, vtable, typeinfo, typeinfo name).
 Every operation of ops.yaml with dev_api != false must export its vtable, typeinfo and typeinfo name.
 The library must have a SONAME, and its NEEDED entries must be libopenvino and system / C++ runtime libraries only (D5).
@@ -21,7 +22,7 @@ from pathlib import Path
 
 EXT_DIR = Path(__file__).resolve().parents[1]
 SKIP_RETURN_CODE = 77
-ENTRY_POINTS = {"ov_create_runtime_extensions"}
+ENTRY_POINTS = {"ov_query_runtime_extension", "ov_create_runtime_extensions"}
 DEV_API_SYMBOL = re.compile(r"^(?:(?:vtable|typeinfo|typeinfo name|VTT|construction vtable) for )?ov::op::extension::ve\d+::")
 ALLOWED_NEEDED = re.compile(r"^(libopenvino\.so[.\d]*|libstdc\+\+\.so[.\d]*|libgcc_s\.so[.\d]*|libc\.so[.\d]*|libm\.so[.\d]*|"
                             r"libpthread\.so[.\d]*|libdl\.so[.\d]*|ld-linux[\w.-]*\.so[.\d]*)$")

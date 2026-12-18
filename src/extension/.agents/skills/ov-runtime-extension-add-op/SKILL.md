@@ -137,7 +137,7 @@ provider hash (cached models with the op), so no file can be forgotten.
 File: EDIT `src/extension/src/extension_entry.cpp`.
 Include the op header and add
 `std::make_shared<ov::OpExtension<ov::op::extension::ve<N>::<Op>>>(),`
-to `OPENVINO_CREATE_RUNTIME_EXTENSIONS(...)`, before the
+to `OPENVINO_RUNTIME_EXTENSION_ENTRY(...)`, before the
 `GpuRuntimeKernelExtension` entry. Meaning: makes the op known to the IR
 frontend and to `NodeFactory`; without it the op
 is not public. `check_op_completeness.py` greps for it.

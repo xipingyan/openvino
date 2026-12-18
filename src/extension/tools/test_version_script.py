@@ -38,6 +38,7 @@ namespace ov::op::extension::gpu { struct Hidden { virtual ~Hidden(); }; Hidden:
 namespace ov::op::extension::kernels { int kernel() { return 4; } }
 namespace ov::op::extension::version_x { struct V { virtual ~V(); }; V::~V() {} int vx() { return 5; } }
 extern "C" int create_extensions() { return 0; }
+extern "C" int ov_query_runtime_extension() { return 0; }
 extern "C" int ov_create_runtime_extensions() { return 0; }
 """
 
@@ -63,6 +64,7 @@ def main() -> int:
 
     errors = []
     required = [
+        "ov_query_runtime_extension",
         "ov_create_runtime_extensions",
         "ov::op::extension::ve1::A::g()",
         "ov::op::extension::ve1::A::f() const",
@@ -77,7 +79,7 @@ def main() -> int:
     ]
     errors += [f"not exported: {s}" for s in required if s not in symbols]
     for s in sorted(symbols):
-        outside = ("ov_create_runtime_extensions",)
+        outside = ("ov_query_runtime_extension", "ov_create_runtime_extensions")
         if s not in outside and "ov::op::extension::ve1::" not in s and "ov::op::extension::ve10::" not in s:
             errors.append(f"exported but must be hidden: {s}")
     for e in errors:

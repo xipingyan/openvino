@@ -50,15 +50,28 @@ void* get_symbol(const std::shared_ptr<void>& shared_object, const char* symbol_
     return proc_addr;
 }
 
-void pin_shared_object(const void* address_in_library) {
+const void* get_shared_object_base(const void* address_in_library) {
     Dl_info info{};
-    if (address_in_library == nullptr || dladdr(address_in_library, &info) == 0 || info.dli_fname == nullptr) {
+    if (address_in_library == nullptr || dladdr(address_in_library, &info) == 0 || info.dli_fbase == nullptr) {
+        throw std::runtime_error("Cannot resolve shared object of an address");
+    }
+    return info.dli_fbase;
+}
+
+const void* pin_shared_object(const void* address_in_library) {
+    Dl_info info{};
+    if (address_in_library == nullptr || dladdr(address_in_library, &info) == 0 || info.dli_fname == nullptr ||
+        info.dli_fbase == nullptr) {
         throw std::runtime_error("Cannot resolve shared object to pin");
     }
     // RTLD_NOLOAD: only take a reference to the already loaded object.
-    // RTLD_NODELETE: the object is never unloaded, even after all dlclose() calls.
+    // RTLD_NODELETE: the object is never unloaded, even after all dlclose() calls (not supported by macOS).
     // The returned handle is intentionally never closed.
-    void* pinned = dlopen(info.dli_fname, RTLD_NOW | RTLD_NOLOAD | RTLD_NODELETE);
+    int flags = RTLD_NOW | RTLD_NOLOAD;
+#ifdef RTLD_NODELETE
+    flags |= RTLD_NODELETE;
+#endif
+    void* pinned = dlopen(info.dli_fname, flags);
     if (pinned == nullptr) {
         std::stringstream ss;
         ss << "Cannot pin shared object " << info.dli_fname;
@@ -67,5 +80,6 @@ void pin_shared_object(const void* address_in_library) {
         }
         throw std::runtime_error(ss.str());
     }
+    return info.dli_fbase;
 }
 }  // namespace ov::util

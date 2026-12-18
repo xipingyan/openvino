@@ -3,12 +3,13 @@
 //
 
 /**
- * @brief Helpers to export a runtime extension library through the C ABI handshake.
+ * @brief Helpers to export a runtime extension library through the two-phase C ABI handshake.
  * @file runtime_extension.hpp
  */
 
 #pragma once
 
+#include <cstring>
 #include <new>
 #include <vector>
 
@@ -25,24 +26,41 @@ struct RuntimeExtensionPayload {
     std::vector<ov::Extension::Ptr> extensions;
 };
 
+/**
+ * @brief Returns the macro expression of the phase 1 `extension_name` field; a wider value type (a string literal
+ * array) is converted to `const char*`, a pointer (`nullptr`, `char*`) is used as is.
+ */
+template <typename T>
+const char* runtime_extension_static_name(T&& value) noexcept {
+    return value;
+}
+
+template <size_t N>
+const char* runtime_extension_static_name(const char (&value)[N]) noexcept {
+    return value;
+}
+
 }  // namespace ov::detail
 
 /**
- * @brief Generates the `ov_create_runtime_extensions` entry point of a runtime extension library.
+ * @brief Generates both entry points of a runtime extension library: `ov_query_runtime_extension` (phase 1) and
+ * `ov_create_runtime_extensions` (phase 2).
  *
- * @param ext_name    Static string with the extension library name.
- * @param ext_version Static string with the extension library version.
- * @param ...         Initializer of std::vector<ov::Extension::Ptr> (a list of extensions or an expression
- *                    returning the vector).
+ * @param ext_name         Static string with the extension library name (a string literal or a `const char*`).
+ * @param ext_version      Static string with the extension library version.
+ * @param capabilities     OV_EXT_CAP_* bitmap of the library, e.g. `OV_EXT_CAP_OPS | OV_EXT_CAP_GPU_PASSES`.
+ * @param make_fn          Function returning std::vector<ov::Extension::Ptr>; called once, in phase 2 only.
  *
  * Usage:
  * @code
- * OPENVINO_CREATE_RUNTIME_EXTENSIONS("my_extension", "1.0.0",
- *     std::make_shared<ov::OpExtension<MyOp>>(),
- *     std::make_shared<MyKernelProvider>())
+ * std::vector<ov::Extension::Ptr> make_extensions() {
+ *     return {std::make_shared<ov::OpExtension<MyOp>>(), std::make_shared<MyKernelProvider>()};
+ * }
+ *
+ * OPENVINO_RUNTIME_EXTENSION_ENTRY("my_extension", "1.0.0", OV_EXT_CAP_OPS | OV_EXT_CAP_GPU_KERNELS, make_extensions)
  * @endcode
  */
-#define OPENVINO_CREATE_RUNTIME_EXTENSIONS(ext_name, ext_version, ...)                                                 \
+#define OPENVINO_RUNTIME_EXTENSION_ENTRY(ext_name, ext_version, capabilities, make_fn)                             \
     extern "C" {                                                                                                       \
     static void* ov_detail_runtime_ext_get(void* payload, size_t index) noexcept {                                     \
         if (!payload) {                                                                                                \
@@ -58,33 +76,61 @@ struct RuntimeExtensionPayload {
         delete static_cast<::ov::detail::RuntimeExtensionPayload*>(payload);                                           \
     }                                                                                                                  \
     }                                                                                                                  \
-    OPENVINO_EXTENSION_C_API int32_t ov_create_runtime_extensions(OvRuntimeExtensionManifest* out_manifest) noexcept;  \
-    OPENVINO_EXTENSION_C_API int32_t ov_create_runtime_extensions(OvRuntimeExtensionManifest* out_manifest) noexcept { \
-        if (!out_manifest) {                                                                                           \
+    OPENVINO_EXTENSION_C_API int32_t ov_query_runtime_extension(OvRuntimeExtensionInfo* info) noexcept;                \
+    OPENVINO_EXTENSION_C_API int32_t ov_query_runtime_extension(OvRuntimeExtensionInfo* info) noexcept {               \
+        /* Phase 1 is pure POD: zero allocation, no C++ object is constructed. */                                      \
+        if (!info) {                                                                                                   \
             return OV_EXT_STATUS_INVALID_ARGUMENT;                                                                     \
         }                                                                                                              \
-        if (out_manifest->struct_size < OV_RUNTIME_EXTENSION_MANIFEST_V1_0_SIZE) {                                     \
+        const uint32_t host_size = info->struct_size;                                                                  \
+        if (host_size < static_cast<uint32_t>(OV_RUNTIME_EXTENSION_INFO_PREFIX_SIZE)) {                                \
+            return OV_EXT_STATUS_STRUCT_SIZE_TOO_SMALL;                                                                \
+        }                                                                                                              \
+        /* Only the bytes the host declared are ever written. */                                                       \
+        std::memset(info, 0, host_size < sizeof(OvRuntimeExtensionInfo) ? host_size : sizeof(OvRuntimeExtensionInfo)); \
+        const uint32_t written = host_size < sizeof(OvRuntimeExtensionInfo)                                            \
+                                     ? host_size                                                                       \
+                                     : static_cast<uint32_t>(sizeof(OvRuntimeExtensionInfo));                          \
+        info->struct_size = written;                                                                                   \
+        info->abi_major = OV_RUNTIME_EXTENSION_ABI_MAJOR;                                                              \
+        info->abi_minor = OV_RUNTIME_EXTENSION_ABI_MINOR;                                                              \
+        if (written < static_cast<uint32_t>(OV_RUNTIME_EXTENSION_INFO_PREFIX_SIZE)) {                                  \
+            return OV_EXT_STATUS_OK;                                                                                   \
+        }                                                                                                              \
+        info->ov_version_major = static_cast<uint32_t>(OPENVINO_VERSION_MAJOR);                                        \
+        info->ov_version_minor = static_cast<uint32_t>(OPENVINO_VERSION_MINOR);                                        \
+        info->ov_version_patch = static_cast<uint32_t>(OPENVINO_VERSION_PATCH);                                        \
+        if (written < static_cast<uint32_t>(OV_RUNTIME_EXTENSION_INFO_V1_0_SIZE)) {                                    \
+            return OV_EXT_STATUS_OK;                                                                                   \
+        }                                                                                                              \
+        info->toolchain_abi_flags = ov_runtime_extension_current_toolchain_flags();                                    \
+        info->compiler_id = ov_runtime_extension_current_compiler_id();                                                \
+        info->capability_flags = static_cast<uint32_t>(capabilities);                                                  \
+        info->reserved = 0u;                                                                                           \
+        info->extension_name = ::ov::detail::runtime_extension_static_name(ext_name);                                  \
+        info->extension_version = ::ov::detail::runtime_extension_static_name(ext_version);                            \
+        return OV_EXT_STATUS_OK;                                                                                       \
+    }                                                                                                                  \
+    OPENVINO_EXTENSION_C_API int32_t ov_create_runtime_extensions(OvRuntimeExtensionPayload* payload) noexcept;        \
+    OPENVINO_EXTENSION_C_API int32_t ov_create_runtime_extensions(OvRuntimeExtensionPayload* payload) noexcept {       \
+        if (!payload) {                                                                                                \
+            return OV_EXT_STATUS_INVALID_ARGUMENT;                                                                     \
+        }                                                                                                              \
+        const uint32_t host_size = payload->struct_size;                                                               \
+        if (host_size < static_cast<uint32_t>(OV_RUNTIME_EXTENSION_PAYLOAD_V1_0_SIZE)) {                               \
             return OV_EXT_STATUS_STRUCT_SIZE_TOO_SMALL;                                                                \
         }                                                                                                              \
         try {                                                                                                          \
-            auto* payload = new ::ov::detail::RuntimeExtensionPayload{std::vector<::ov::Extension::Ptr>{__VA_ARGS__}}; \
+            auto* created = new ::ov::detail::RuntimeExtensionPayload{make_fn()};                                      \
             /* min(host size, own size): fields beyond the size passed by the host are never written */                \
-            out_manifest->struct_size = out_manifest->struct_size < sizeof(OvRuntimeExtensionManifest)                 \
-                                            ? out_manifest->struct_size                                                \
-                                            : static_cast<uint32_t>(sizeof(OvRuntimeExtensionManifest));               \
-            out_manifest->abi_major = OV_RUNTIME_EXTENSION_ABI_MAJOR;                                                  \
-            out_manifest->abi_minor = OV_RUNTIME_EXTENSION_ABI_MINOR;                                                  \
-            out_manifest->ov_version_major = static_cast<uint32_t>(OPENVINO_VERSION_MAJOR);                            \
-            out_manifest->ov_version_minor = static_cast<uint32_t>(OPENVINO_VERSION_MINOR);                            \
-            out_manifest->ov_version_patch = static_cast<uint32_t>(OPENVINO_VERSION_PATCH);                            \
-            out_manifest->toolchain_abi_flags = ov_runtime_extension_current_toolchain_flags();                        \
-            out_manifest->compiler_id = ov_runtime_extension_current_compiler_id();                                    \
-            out_manifest->extension_name = (ext_name);                                                                 \
-            out_manifest->extension_version = (ext_version);                                                           \
-            out_manifest->extension_payload = payload;                                                                 \
-            out_manifest->extension_count = payload->extensions.size();                                                \
-            out_manifest->get_extension = &ov_detail_runtime_ext_get;                                                  \
-            out_manifest->destroy_payload = &ov_detail_runtime_ext_destroy;                                            \
+            const uint32_t own_size = static_cast<uint32_t>(sizeof(OvRuntimeExtensionPayload));                        \
+            const uint32_t written = host_size < own_size ? host_size : own_size;                                      \
+            payload->struct_size = written;                                                                            \
+            payload->reserved = 0u;                                                                                    \
+            payload->extension_payload = created;                                                                      \
+            payload->extension_count = created->extensions.size();                                                     \
+            payload->get_extension = &ov_detail_runtime_ext_get;                                                       \
+            payload->destroy_payload = &ov_detail_runtime_ext_destroy;                                                 \
             return OV_EXT_STATUS_OK;                                                                                   \
         } catch (const std::bad_alloc&) {                                                                              \
             return OV_EXT_STATUS_ALLOC_FAILED;                                                                         \

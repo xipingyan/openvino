@@ -23,8 +23,11 @@ std::vector<ov::Extension::Ptr> make_extensions() {
 
 }  // namespace
 
-// The only entry point of the library (everything else except the developer API classes is hidden, see
-// cmake/version_script.map): ov_create_runtime_extensions, used by ov::Core::add_extension(path). Every loader (an
-// application, the GenAI extension loader) goes through it, so the C ABI handshake, the pin and the per-Core
-// deduplication apply to every load.
-OPENVINO_CREATE_RUNTIME_EXTENSIONS("openvino_runtime_extension", OV_RUNTIME_EXTENSION_VERSION, make_extensions())
+// The only entry points of the library (everything else except the developer API classes is hidden, see
+// cmake/version_script.map): ov_query_runtime_extension and ov_create_runtime_extensions, used by
+// ov::Core::add_extension(path). Every loader (an application, the GenAI extension loader) goes through them, so the
+// two-phase C ABI handshake, the pin and the process-wide registration apply to every load.
+OPENVINO_RUNTIME_EXTENSION_ENTRY("openvino_runtime_extension",
+                                 OV_RUNTIME_EXTENSION_VERSION,
+                                 OV_EXT_CAP_OPS | OV_EXT_CAP_GPU_KERNELS | OV_EXT_CAP_GPU_PASSES,
+                                 make_extensions)

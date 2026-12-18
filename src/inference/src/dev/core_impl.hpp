@@ -253,9 +253,9 @@ private:
     std::shared_ptr<ov::threading::ExecutorManager> m_executor_manager;
     mutable std::unordered_set<std::string> m_opset_names;
     mutable std::vector<Extension::Ptr> m_extensions;
-    // Runtime extension libraries already registered in this core (by library handle) and a counter that changes
-    // whenever extensions are added, so plugins can refresh their extension snapshots.
-    mutable std::unordered_set<const void*> m_loaded_runtime_extension_handles;
+    // Runtime extension libraries already registered in this core (by canonical OS module base) and a counter that
+    // changes whenever extensions are added, so plugins can refresh their extension snapshots.
+    mutable std::unordered_set<const void*> m_loaded_runtime_extension_bases;
     mutable std::atomic<uint64_t> m_extensions_epoch{0};
     std::map<std::string, PluginDescriptor> m_plugin_registry;
 
