@@ -33,8 +33,10 @@
      framework code and does not change).
 7. **Kernels**: `src/gpu/ve1/kernels/ocl/...` (found by the glob in
    `CMakeLists.txt`; sources and headers are globbed too, no list to edit). Name
-   the kernel `KERNEL_NAME`. A kernel source is self-contained (a quoted
-   `#include` fails the build); only OpenCL C is supported.
+   the kernel `KERNEL_NAME`. A kernel source is self-contained after embedding
+   (quoted `#include` directives resolve to the kernel's directory or
+   `kernels/<lang>/include/` and are inlined; an unresolved one fails the
+   build); only OpenCL C is supported.
 8. **GPU tests**: provider logic test + GPU vs reference test (static, dynamic,
    cache round trip with `ov::loaded_from_cache == true`).
 9. Run `tools/check_op_completeness.py` and `tools/check_purity.py --all`, or

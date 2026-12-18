@@ -34,8 +34,8 @@
 // columns are actually populated; any cache column index in [valid_k_windows_cache,
 // NUM_K_WINDOWS_CACHE) is forced to masked_score, same treatment as a local_mask-excluded column --
 // it's still read (cache's physical shape never changes), just never selectable by top-k. Current
-// columns (index >= NUM_K_WINDOWS_CACHE) are never affected. Disabled by default -- not yet wired
-// up at the primitive/op level (a follow-up task).
+// columns (index >= NUM_K_WINDOWS_CACHE) are never affected. Disabled by default (0); the provider
+// (score_softmax_stage() in draft_block_mask_provider.cpp) enables it when the op has a valid_slots input.
 //
 #include <cm/cm.h>
 #include <cm/cmtl.h>

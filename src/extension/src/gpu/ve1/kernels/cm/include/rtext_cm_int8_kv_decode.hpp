@@ -65,7 +65,10 @@ CM_INLINE void int8_decode_by_token(matrix_ref<uint8_t, ROWS, COLS> raw,
 // per-token mean-pooling loop) -- by-channel only, since pooling only ever quantizes K, and K
 // pooling reads one token (one row) at a time.
 template <int N>
-CM_INLINE void int8_decode_by_channel_row(vector_ref<uint8_t, N> raw, vector_ref<half, N> scale, vector_ref<half, N> zp, vector_ref<half, N> out) {
+CM_INLINE void int8_decode_by_channel_row(vector_ref<uint8_t, N> raw,
+                                          vector_ref<half, N> scale,
+                                          vector_ref<half, N> zp,
+                                          vector_ref<half, N> out) {
     out = raw - zp;
     out = cm_mul<half>(out, scale);
 }

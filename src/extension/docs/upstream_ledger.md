@@ -10,12 +10,20 @@ is an independent, extension-agnostic upstream candidate.
 | B1 | GPU program import: `If` / `Loop` body programs are created with the configuration of the outermost imported program instead of a default `ExecutionConfig` | `intel_gpu/graph/serialization/binary_buffer.hpp`, `primitives/{condition,loop}.hpp`, `src/graph/program.cpp` (`program::load`) | `PairExtensionGpu.{If,Loop}BodyModelCacheRoundTrip` | open, no upstream PR yet |
 | B2 | `program::apply_needed_padding`: for `input_layout` / `mutable_data` producers the reorder reads the output port the consumer is connected to and its layout (wrong result for output port >= 1) | `src/graph/program.cpp` | `PairExtensionGpu.SecondOutputFeedsPaddedConvolution` | open, no upstream PR yet |
 | B3 | `RoPE::visit_attributes` misses `cos_sin_ndims` (silently lost on IR round trip) | `src/common/transformations/src/ov_ops/rotary_positional_embeddings.cpp` | `src/common/transformations/tests/ov_ops/rope_attributes_test.cpp` | local |
-| B4 | GPU: `Assign` state layout not synchronized after shape update | `src/plugins/intel_gpu/src/graph/primitive_inst.cpp`, `include/primitive_inst.h` | `src/plugins/intel_gpu/tests/functional/behavior/infer_request.cpp` | local |
 
 FlashVSR IRs contain `RoPE` serialized with `cos_sin_ndims` and therefore depend on B3: on a released
-OpenVINO without B3 the extension loads but such IRs lose that attribute on read. B4 is a GPU state fix
-carried by this branch for streaming models. Both must be upstreamed and released before FlashVSR can run
-on an unmodified OpenVINO release.
+OpenVINO without B3 the extension loads but such IRs lose that attribute on read. B3 must be upstreamed
+and released before FlashVSR can run on an unmodified OpenVINO release. The GPU `Assign` variable layout
+is already synchronized by `update_shape()` on master (#40118), so no upstream PR is needed for it.
+
+`RMS` and `RoPE` (`ov::op::internal`, type version `ie_internal_opset`) are registered in `make_extensions()`
+(`src/extension_entry.cpp`) although the classes live in libopenvino: `ie_internal_opset` is not a core opset, the GPU
+plugin registers no read-side extension, and CPU plugin extensions reach a Core only after the CPU plugin is loaded, so a
+GPU-only Core could not read FlashVSR IRs otherwise. Registering a type that the CPU plugin also registers is harmless
+(the IR frontend keeps the first entry per type); `FlashVsrOpsIr.InternalOpsNeedTheExtensionToBeRead` covers it. The IR
+contract of these two ops (attribute set and serialization) follows OpenVINO internals and is not owned by the
+extension: for `RoPE` it depends on B3 above, and any later change of the internal op's serialization must be
+re-checked against FlashVSR IRs.
 
 ## O — infrastructure (extension SPI)
 
@@ -33,6 +41,23 @@ on an unmodified OpenVINO release.
 | O11 | Registry binding failures are recorded, not thrown: a broken extension does not affect compilations that do not use extensions | `intel_gpu/runtime/extension_registry.*`, `program_builder.cpp`, `transformations_pipeline.cpp`, `graph/external_op.cpp` |
 | O12 | Dev API `ov::read_attributes(const ov::Node&)`: the one canonical attribute type set (`bool`, `int64_t`, `double`, `std::string`, `std::vector` of `int64_t` / `double` / `std::string`); the GPU `external_op` (attribute blob, model cache) uses it, `IGpuKernelProvider::capture_attrs` is removed | `src/inference/dev_api/openvino/runtime/extension/op_attributes.hpp`, `src/inference/src/dev/op_attributes.cpp`, `src/inference/sources.cmake`, `core_impl.cpp`, `intel_gpu/src/plugin/ops/external_op.cpp`, `intel_gpu/src/graph/external_op.cpp` |
 | O13 | `OV_GPU_EXTENSION_SPI_VERSION`: version of the GPU extension SPI, incremented with every SPI change; lets an extension adapt to the SPI of the previous release | `src/inference/dev_api/openvino/runtime/extension/gpu_extension_api.hpp` |
+| O14 | `ArgKind::INOUT` (SPI version 3): an input a kernel also writes in place. The plugin stores the INOUT input indices in `external_op` (hash, compare, serialization), fails the compilation unless the input is produced directly by a `Parameter` / `ReadValue` with the exact element type and every other reader runs before the write, and rejects a host tensor bound to such an input on a discrete GPU | `gpu_extension_api.hpp`, `intel_gpu/primitives/external_op.hpp`, `intel_gpu/src/plugin/ops/external_op.cpp`, `intel_gpu/src/graph/impls/ocl_v2/external_op.cpp`, `intel_gpu/src/plugin/sync_infer_request.cpp`, `intel_gpu/tests/unit/passes/external_op_inout_test.cpp` |
+
+## Forked CM headers
+
+The extension kernels are self-contained and the extension is built against a released OpenVINO, so the plugin-private
+CM headers cannot be included. Two of them are forked into `src/gpu/ve1/kernels/cm/include/`:
+
+| Extension header | Upstream file (`src/plugins/intel_gpu/src/graph/impls/cm/include/`) | Pinned SHA |
+|---|---|---|
+| `rtext_cm_attention_common.hpp` | `cm_attention_common.hpp` | `1abe3a481f` (#38655) |
+| `rtext_cm_sdpa_common.hpp` | `cm_sdpa_common.hpp` | `1abe3a481f` (#38655) |
+
+Each header starts with a provenance block (reason, list of local changes) and a `UPSTREAM-FORK: <path> <sha>
+local-diff=+N/-M` marker. `tools/check_cm_header_drift.py` (ctest `ov_ext_cm_header_drift`) fails when the recorded
+local diff does not match the file, and warns with `git log <sha>..HEAD -- <path>` when the upstream file moved on
+(`--strict` turns the warning into a failure). It is skipped without an OpenVINO git checkout or without the pinned SHA.
+Follow-up: share the common CM headers through the developer package instead of copying them.
 
 ## Released extensions
 

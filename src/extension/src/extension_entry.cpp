@@ -22,18 +22,22 @@
 namespace {
 
 std::vector<ov::Extension::Ptr> make_extensions() {
-    return {
-        std::make_shared<ov::OpExtension<ov::op::extension::ve1::ExtScaleAdd>>(),
-        std::make_shared<ov::OpExtension<ov::op::extension::ve1::BlockSparseAttention>>(),
-        std::make_shared<ov::OpExtension<ov::op::extension::ve1::DraftBlockMask>>(),
-        // IRs exported by the FlashVSR fork use version "extension" (read-only alias)
-        ov::op::extension::make_legacy_alias<ov::op::extension::ve1::BlockSparseAttention>("extension"),
-        ov::op::extension::make_legacy_alias<ov::op::extension::ve1::DraftBlockMask>("extension"),
-        // OpenVINO internal ops serialized in FlashVSR IRs (ie_internal_opset). Upstream only
-        // registers them through the CPU plugin; the classes themselves live in libopenvino.
-        std::make_shared<ov::OpExtension<ov::op::internal::RMS>>(),
-        std::make_shared<ov::OpExtension<ov::op::internal::RoPE>>(),
-        std::make_shared<ov::op::extension::gpu::GpuRuntimeKernelExtension>()};
+    return {std::make_shared<ov::OpExtension<ov::op::extension::ve1::ExtScaleAdd>>(),
+            std::make_shared<ov::OpExtension<ov::op::extension::ve1::BlockSparseAttention>>(),
+            std::make_shared<ov::OpExtension<ov::op::extension::ve1::DraftBlockMask>>(),
+            // IRs exported by the FlashVSR fork use version "extension" (read-only alias)
+            ov::op::extension::make_legacy_alias<ov::op::extension::ve1::BlockSparseAttention>("extension"),
+            ov::op::extension::make_legacy_alias<ov::op::extension::ve1::DraftBlockMask>("extension"),
+            // OpenVINO internal ops serialized in FlashVSR IRs (type version "ie_internal_opset"). They are registered
+            // here on purpose: ie_internal_opset is not a core opset, the GPU plugin registers no read-side extension
+            // for it, and the extensions of the CPU plugin reach a Core only after the CPU plugin is loaded, so a Core
+            // that only uses the GPU could not read these IRs. A duplicate with the CPU plugin is harmless: the IR
+            // frontend keeps the first extension registered for a type. The IR contract of these ops follows OpenVINO
+            // internals (RoPE `cos_sin_ndims` serialization depends on B3, see docs/upstream_ledger.md); the classes
+            // live in libopenvino.
+            std::make_shared<ov::OpExtension<ov::op::internal::RMS>>(),
+            std::make_shared<ov::OpExtension<ov::op::internal::RoPE>>(),
+            std::make_shared<ov::op::extension::gpu::GpuRuntimeKernelExtension>()};
 }
 
 }  // namespace

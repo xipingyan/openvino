@@ -10,10 +10,13 @@
 #include <regex>
 
 #include "openvino/core/except.hpp"
+#include "openvino/core/op_extension.hpp"
 #include "openvino/extension/dev/ops/ve1/block_sparse_attention.hpp"
 #include "openvino/extension/dev/ops/ve1/draft_block_mask.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/runtime/core.hpp"
+#include "ov_ops/rms.hpp"
+#include "ov_ops/rotary_positional_embeddings.hpp"
 #include "test_utils.hpp"
 
 using namespace ov_ext_test;
@@ -205,6 +208,73 @@ TEST(BlockSparseAttentionOp, WriteBackHasNoEvaluate) {
     EXPECT_FALSE(make(true)->has_evaluate());
 }
 
+// Form table: write_to_cache=false allows 4/5/6/7 inputs, write_to_cache=true allows 7/8 inputs
+// (docs/ops/block_sparse_attention.md).
+TEST(BlockSparseAttentionOp, FormTableLegalForms) {
+    const int64_t E = 64;
+    auto q = P(element::f16, {1, 128, 2, E});
+    auto kc = P(element::f16, {1, 128, 2, E});
+    auto vc = P(element::f16, {1, 128, 2, E});
+    auto kn = P(element::f16, {1, 128, 2, E});
+    auto vn = P(element::f16, {1, 128, 2, E});
+    auto mask = P(element::boolean, {1, 2, 1, 2});
+    auto scale = P(element::f16, {});
+    auto write_indices = P(element::i64, {1});
+    // 7 inputs without write_to_cache: dual-source + scale.
+    EXPECT_NO_THROW(BlockSparseAttention(q, kc, vc, kn, vn, mask, scale, 128, 128));
+    // 7 inputs with write_to_cache: dual-source + write_indices (no scale).
+    EXPECT_NO_THROW(BlockSparseAttention(q, kc, vc, kn, vn, mask, write_indices, 128, 128, false, true, false));
+    // 8 inputs with write_to_cache: dual-source + scale + write_indices.
+    EXPECT_NO_THROW(BlockSparseAttention(q, kc, vc, kn, vn, mask, scale, write_indices, 128, 128, false, true, false));
+}
+
+// The public 8-input constructor accepts write_to_cache=false: the two extra inputs (here floating point, like the
+// scale) used to pass validation and were silently ignored.
+TEST(BlockSparseAttentionOp, EightInputsWithoutWriteToCacheAreRejected) {
+    const int64_t E = 64;
+    auto q = P(element::f16, {1, 128, 2, E});
+    auto kc = P(element::f16, {1, 128, 2, E});
+    auto vc = P(element::f16, {1, 128, 2, E});
+    auto kn = P(element::f16, {1, 128, 2, E});
+    auto vn = P(element::f16, {1, 128, 2, E});
+    auto mask = P(element::boolean, {1, 2, 1, 2});
+    expect_validation_error(
+        [&] {
+            BlockSparseAttention(q,
+                                 kc,
+                                 vc,
+                                 kn,
+                                 vn,
+                                 mask,
+                                 P(element::f16, {}),
+                                 P(element::f16, {1}),
+                                 128,
+                                 128,
+                                 false,
+                                 false,
+                                 false);
+        },
+        "unsupported combination of 8 inputs and write_to_cache=false");
+}
+
+// int8 key_cache/value_cache is only defined for the write-back form (the GPU provider rejects it otherwise).
+TEST(BlockSparseAttentionOp, Int8CacheWithoutWriteToCacheIsRejected) {
+    const int64_t E = 64;
+    const auto k_last = BlockSparseAttention::get_packed_cache_last_dim(E, true, false);
+    expect_validation_error(
+        [&] {
+            BlockSparseAttention(P(element::f16, {1, 128, 2, E}),
+                                 P(element::u8, {1, 128, 2, k_last}),
+                                 P(element::u8, {1, 128, 2, k_last}),
+                                 P(element::f16, {1, 128, 2, E}),
+                                 P(element::f16, {1, 128, 2, E}),
+                                 P(element::boolean, {1, 2, 1, 2}),
+                                 128,
+                                 128);
+        },
+        "only supported together with write_to_cache");
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // DraftBlockMask
 // ---------------------------------------------------------------------------------------------------------------
@@ -308,6 +378,30 @@ TEST(DraftBlockMaskOp, MultiSourceInt8ValidSlots) {
     EXPECT_TRUE(cloned->get_key_cache_by_channel());
 }
 
+// Form table: every input count is one form and the attributes must agree with it (docs/ops/draft_block_mask.md).
+TEST(DraftBlockMaskOp, FormTableConstructorsAreConsistent) {
+    auto q = P(element::f16, PartialShape::dynamic(3));
+    auto k = P(element::f16, PartialShape::dynamic(3));
+    auto k_cur = P(element::f16, PartialShape::dynamic(3));
+    auto mask = P(element::boolean, PartialShape::dynamic(2));
+    auto seqlen = P(element::i64, {1});
+    auto topk = P(element::i64, {1});
+    auto valid = P(element::i64, {1});
+    // 3/4 inputs: static seqlen/topk.
+    EXPECT_NO_THROW(DraftBlockMask(q, k, mask, 2, 2, 3));
+    EXPECT_NO_THROW(DraftBlockMask(q, k, k_cur, mask, 2, 2, 3, 1, false));
+    // 5/6 inputs: runtime seqlen/topk (attributes are -1 by construction).
+    EXPECT_NO_THROW(DraftBlockMask(q, k, mask, seqlen, topk, 2));
+    EXPECT_NO_THROW(DraftBlockMask(q, k, k_cur, mask, seqlen, topk, 2, 1, false));
+    // 7 inputs: runtime seqlen/topk plus valid_slots, num_slots must be positive.
+    EXPECT_NO_THROW(DraftBlockMask(q, k, k_cur, mask, seqlen, topk, valid, 2, 3, 1, false));
+    expect_validation_error(
+        [&] {
+            DraftBlockMask(q, k, k_cur, mask, seqlen, topk, valid, 2, 0, 1, false);
+        },
+        "num_slots must be positive");
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // IR round trip through ov::Core with the runtime extension
 // ---------------------------------------------------------------------------------------------------------------
@@ -384,4 +478,179 @@ TEST(FlashVsrOpsIr, LegacyExtensionVersionAlias) {
     const auto resaved = serialize(model);
     EXPECT_NE(resaved.xml.find("type=\"BlockSparseAttention\" version=\"ve1\""), std::string::npos);
     EXPECT_EQ(resaved.xml.find("version=\"extension\""), std::string::npos);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Form table: an IR whose attributes disagree with the input count is rejected on read (no silent reinterpretation)
+// ---------------------------------------------------------------------------------------------------------------
+
+namespace {
+
+void set_attribute(std::string& xml, const std::string& name, const std::string& from, const std::string& to) {
+    const std::string needle = " " + name + "=\"" + from + "\"";
+    const auto pos = xml.find(needle);
+    ASSERT_NE(pos, std::string::npos) << "attribute not found in the IR: " << needle;
+    xml.replace(pos, needle.size(), " " + name + "=\"" + to + "\"");
+}
+
+// Dual-source BlockSparseAttention: 6 inputs, 7 inputs with write_indices, or 8 inputs with scale and write_indices
+// (`with_scale` is only used together with `write_to_cache`).
+std::shared_ptr<ov::Model> make_bsa_model(bool with_scale, bool write_to_cache) {
+    auto q = P(element::f16, PartialShape::dynamic(4));
+    auto kc = P(element::f16, PartialShape::dynamic(4));
+    auto vc = P(element::f16, PartialShape::dynamic(4));
+    auto kn = P(element::f16, PartialShape::dynamic(4));
+    auto vn = P(element::f16, PartialShape::dynamic(4));
+    auto mask = P(element::boolean, PartialShape::dynamic(4));
+    auto scale = P(element::f16, {});
+    auto wi = P(element::i64, {-1});
+    ov::ParameterVector params{q, kc, vc, kn, vn, mask};
+    std::shared_ptr<BlockSparseAttention> bsa;
+    if (with_scale && write_to_cache) {
+        bsa = std::make_shared<BlockSparseAttention>(q, kc, vc, kn, vn, mask, scale, wi, 128, 128, false, true, false);
+        params.push_back(scale);
+        params.push_back(wi);
+    } else if (write_to_cache) {
+        bsa = std::make_shared<BlockSparseAttention>(q, kc, vc, kn, vn, mask, wi, 128, 128, false, true, false);
+        params.push_back(wi);
+    } else {
+        bsa = std::make_shared<BlockSparseAttention>(q, kc, vc, kn, vn, mask, 128, 128);
+    }
+    return std::make_shared<ov::Model>(ov::OutputVector{bsa}, params);
+}
+
+// DraftBlockMask in the 5-input (runtime seqlen/topk) or 7-input (+ valid_slots) form.
+std::shared_ptr<ov::Model> make_dbm_model(bool with_valid_slots) {
+    auto q = P(element::f16, PartialShape::dynamic(3));
+    auto kr = P(element::f16, PartialShape::dynamic(3));
+    auto kcur = P(element::f16, PartialShape::dynamic(3));
+    auto mask = P(element::boolean, PartialShape::dynamic(2));
+    auto seqlen = P(element::i64, {1});
+    auto topk = P(element::i64, {1});
+    auto valid = P(element::i64, {1});
+    std::shared_ptr<DraftBlockMask> dbm;
+    ov::ParameterVector params{q, kr, kcur, mask, seqlen, topk};
+    if (with_valid_slots) {
+        dbm = std::make_shared<DraftBlockMask>(q, kr, kcur, mask, seqlen, topk, valid, 2, 3, 1, false);
+        params.push_back(valid);
+    } else {
+        dbm = std::make_shared<DraftBlockMask>(q, kr, kcur, mask, seqlen, topk, 2, 1, false);
+    }
+    return std::make_shared<ov::Model>(ov::OutputVector{dbm}, params);
+}
+
+void expect_read_rejected(const std::string& xml, const ov::Tensor& weights) {
+    ov::Core core;
+    core.add_extension(extension_library());
+    EXPECT_THROW(core.read_model(xml, weights), ov::Exception);
+}
+
+}  // namespace
+
+TEST(FlashVsrOpsIr, FormTableLegalIrsStillRead) {
+    ov::Core core;
+    core.add_extension(extension_library());
+    for (const auto& model : {make_bsa_model(false, false),
+                              make_bsa_model(false, true),
+                              make_bsa_model(true, true),
+                              make_dbm_model(false),
+                              make_dbm_model(true)}) {
+        const auto ir = serialize(model);
+        EXPECT_NO_THROW(core.read_model(ir.xml, ir.weights()));
+    }
+}
+
+TEST(FlashVsrOpsIr, BlockSparseAttentionWriteToCacheWithoutWriteIndicesIsRejected) {
+    auto ir = serialize(make_bsa_model(false, false));
+    ASSERT_NO_FATAL_FAILURE(set_attribute(ir.xml, "write_to_cache", "false", "true"));
+    expect_read_rejected(ir.xml, ir.weights());
+}
+
+TEST(FlashVsrOpsIr, DraftBlockMaskRuntimeFormsRequireMinusOneSeqlenTopk) {
+    for (const bool with_valid_slots : {false, true}) {
+        for (const char* attr : {"seqlen", "topk"}) {
+            auto ir = serialize(make_dbm_model(with_valid_slots));
+            ASSERT_NO_FATAL_FAILURE(set_attribute(ir.xml, attr, "-1", "4"));
+            expect_read_rejected(ir.xml, ir.weights());
+        }
+    }
+}
+
+TEST(FlashVsrOpsIr, DraftBlockMaskNumSlotsMustMatchValidSlotsForm) {
+    auto without_slots = serialize(make_dbm_model(false));
+    ASSERT_NO_FATAL_FAILURE(set_attribute(without_slots.xml, "num_slots", "0", "3"));
+    expect_read_rejected(without_slots.xml, without_slots.weights());
+
+    auto with_slots = serialize(make_dbm_model(true));
+    ASSERT_NO_FATAL_FAILURE(set_attribute(with_slots.xml, "num_slots", "3", "0"));
+    expect_read_rejected(with_slots.xml, with_slots.weights());
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// OpenVINO internal ops of FlashVSR IRs (RMS / RoPE, type version "ie_internal_opset") are read through the
+// extension: they are not core opset ops, and without a loaded CPU plugin nothing else registers them.
+// ---------------------------------------------------------------------------------------------------------------
+
+namespace {
+
+std::shared_ptr<ov::Model> make_internal_ops_model() {
+    using ov::op::internal::RMS;
+    using ov::op::internal::RoPE;
+    auto x = P(element::f32, {1, 4, 2, 8});
+    auto gamma = P(element::f32, {8});
+    auto cos = P(element::f32, {1, 1, 4, 4});
+    auto sin = P(element::f32, {1, 1, 4, 4});
+    auto rms = std::make_shared<RMS>(x, gamma, 1e-6, element::f32);
+    RoPE::Config config;
+    config.rotary_ndims = 8;
+    config.cos_sin_ndims = 4;
+    auto rope = std::make_shared<RoPE>(ov::OutputVector{rms, cos, sin}, config);
+    return std::make_shared<ov::Model>(ov::OutputVector{rope}, ov::ParameterVector{x, gamma, cos, sin});
+}
+
+void expect_internal_ops_read(ov::Core& core, const SerializedModel& ir) {
+    std::shared_ptr<ov::Model> model;
+    ASSERT_NO_THROW(model = core.read_model(ir.xml, ir.weights()));
+    ASSERT_NE(find_op<ov::op::internal::RMS>(model), nullptr);
+    auto rope = find_op<ov::op::internal::RoPE>(model);
+    ASSERT_NE(rope, nullptr);
+    EXPECT_EQ(rope->get_config().cos_sin_ndims, 4u);  // serialized since B3 (docs/upstream_ledger.md)
+}
+
+}  // namespace
+
+TEST(FlashVsrOpsIr, InternalOpsNeedTheExtensionToBeRead) {
+    const auto ir = serialize(make_internal_ops_model());
+    EXPECT_NE(ir.xml.find("version=\"ie_internal_opset\""), std::string::npos);
+
+    {
+        // A fresh Core without any plugin or extension cannot read ie_internal_opset.
+        ov::Core core;
+        EXPECT_THROW(core.read_model(ir.xml, ir.weights()), ov::Exception);
+    }
+    {
+        ov::Core core;
+        core.add_extension(extension_library());
+        expect_internal_ops_read(core, ir);
+    }
+}
+
+// The CPU plugin registers the same types: a duplicate entry in the same Core must not break reading.
+TEST(FlashVsrOpsIr, DuplicateInternalOpExtensionsAreHarmless) {
+    const auto ir = serialize(make_internal_ops_model());
+    for (const bool duplicates_first : {false, true}) {
+        ov::Core core;
+        const auto add_duplicates = [&] {
+            core.add_extension(std::make_shared<ov::OpExtension<ov::op::internal::RMS>>());
+            core.add_extension(std::make_shared<ov::OpExtension<ov::op::internal::RoPE>>());
+        };
+        if (duplicates_first) {
+            add_duplicates();
+        }
+        core.add_extension(extension_library());
+        if (!duplicates_first) {
+            add_duplicates();
+        }
+        expect_internal_ops_read(core, ir);
+    }
 }

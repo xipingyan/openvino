@@ -8,7 +8,7 @@
 // NUM_HEADS, HEAD_DIM] half. Bandwidth-bound: reads the full windowed Q/K, same order of bytes as
 // the main attention op itself. The same kernel entry point is used for Q, K (single-source), and
 // K-cache/K-cur (dual-source), bound to different input/output buffers and dispatch sizes by the
-// host (see DraftBlockMaskPoolGenerator in draft_block_mask.cpp).
+// host (see pool_stage() in draft_block_mask_provider.cpp).
 //
 // JIT constants: NUM_HEADS, HEAD_DIM, WINDOW_TOKENS, K_CACHE_COMPRESSION (default 0),
 // HAS_OUT_ROW_OFFSET (default 0)
@@ -22,7 +22,7 @@
 // (which only affects how `windowed` is read).
 //
 // K_CACHE_COMPRESSION (0=NONE, 1=BY_TOKEN, 2=BY_CHANNEL -- group size GROUP_SIZE, default 16,
-// matching BlockSparseAttentionCacheWriteGenerator's identical convention): this op's persistent
+// matching cache_write_stage()'s identical convention in block_sparse_attention_provider.cpp): this op's persistent
 // K-cache source may be stored int8-packed (1 byte/element, affine uint8 quantization -- see
 // cm_int8_kv_decode.hpp) to save device memory; Q and K-cur are never quantized (only the
 // persistent K-cache ever is, mirroring BlockSparseAttention's identical cache-only-quantization
@@ -32,7 +32,7 @@
 //
 // When set, `windowed` is the RAW (unwindowed) `[1, Lk_cache, Hkv, HEAD_DIM+4]` int8-packed cache
 // tensor rather than an externally pre-windowed `[Nk, WINDOW_TOKENS, D_full]` view (see
-// ov::op::internal::DraftBlockMask's class doc comment on why int8-cache K no longer goes through
+// ov::op::extension::ve1::DraftBlockMask (draft_block_mask.hpp) on why int8-cache K no longer goes through
 // an external reshape). `windowed` is split into two contiguous regions instead of interleaving a
 // widened per-token entry: region A (`[Lk_cache, Hkv, HEAD_DIM]`, token-major/heads-interleaved --
 // byte-identical addressing to the uncompressed case's own `row_base_elems = w*WINDOW_TOKENS*D_full
@@ -40,7 +40,7 @@
 // holds every token's packed (scale, zero-point) half-pair, immediately after region A -- BY_TOKEN's
 // region B is `[Hkv, Lk_cache]`, head-major and TOKEN-CONTIGUOUS within a head; BY_CHANNEL's region
 // B is `[Hkv, Lk_cache/GROUP_SIZE, HEAD_DIM]`, head-major then GROUP-major then CHANNEL-CONTIGUOUS
-// within a group -- same convention as BlockSparseAttentionCacheWriteGenerator's cache writes,
+// within a group -- same convention as the cache writes of block_sparse_attention_cache_write.cm,
 // which produce this exact buffer (see block_sparse_attention_cache_write.cm and
 // block_sparse_attention_prefill_multisource.cm's identical region-split doc comments). There is no
 // separate k_scale/k_zp parameter; `windowed` carries everything -- only the byte layout within it
@@ -67,7 +67,7 @@
 #endif
 static_assert(K_CACHE_COMPRESSION == 0 || K_CACHE_COMPRESSION == 1 || K_CACHE_COMPRESSION == 2,
               "draft_block_mask_pool.cm implements K_CACHE_COMPRESSION 0 (NONE), 1 (BY_TOKEN), or 2 "
-              "(BY_CHANNEL, group size 16, matching BlockSparseAttentionCacheWriteGenerator's "
+              "(BY_CHANNEL, group size 16, matching block_sparse_attention_cache_write.cm's "
               "identical convention).");
 #ifndef GROUP_SIZE
 #define GROUP_SIZE 16
@@ -77,9 +77,9 @@ static_assert(K_CACHE_COMPRESSION == 0 || K_CACHE_COMPRESSION == 1 || K_CACHE_CO
 #define HAS_OUT_ROW_OFFSET 0
 #endif
 
-// This kernel source is compiled multiple times (Q, K, K-cur -- see DraftBlockMaskPoolGenerator)
+// This kernel source is compiled multiple times (Q, K, K-cur -- see pool_stage())
 // with a different KERNEL_NAME each time, and the resulting entry points are routinely batched
-// into ONE clBuildProgram call by this plugin's kernel-build infrastructure.
+// into ONE clBuildProgram call by the GPU plugin's kernel build.
 namespace KERNEL_NAME {
 
 extern "C" _GENX_MAIN_ void KERNEL_NAME(
@@ -121,7 +121,7 @@ extern "C" _GENX_MAIN_ void KERNEL_NAME(
         vector<uchar, HEAD_DIM> raw_row;
         raw_row.format<int>() = cm_ptr_load<int, HEAD_DIM / 4>((int*)windowed, tok_off * (uint)sizeof(uchar));
         // Packed scale/zero-point for this raw cache token -- written by
-        // BlockSparseAttentionCacheWriteGenerator's cache-write kernel at the identical region-B
+        // block_sparse_attention_cache_write.cm's cache-write kernel at the identical region-B
         // offset (see block_sparse_attention_cache_write.cm).
         half* meta_ptr = (half*)((uchar*)windowed + region_b_off + t * 4);
         half scale = meta_ptr[0];
@@ -148,7 +148,7 @@ extern "C" _GENX_MAIN_ void KERNEL_NAME(
         vector<uchar, HEAD_DIM> raw_row;
         raw_row.format<int>() = cm_ptr_load<int, HEAD_DIM / 4>((int*)windowed, tok_off * (uint)sizeof(uchar));
         // Packed per-channel scale/zero-point, shared across this whole GROUP_SIZE-token group --
-        // written by BlockSparseAttentionCacheWriteGenerator's cache-write kernel at the identical
+        // written by block_sparse_attention_cache_write.cm's cache-write kernel at the identical
         // region-B offset (see block_sparse_attention_cache_write.cm's CACHE_COMPRESSION==2 branch).
         // Re-read only when crossing into a new group (every GROUP_SIZE tokens, WINDOW_TOKENS is
         // always a multiple of GROUP_SIZE -- FlashVSR's own block_s==128 chunking guarantees this),

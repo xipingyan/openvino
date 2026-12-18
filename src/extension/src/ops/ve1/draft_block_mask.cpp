@@ -140,10 +140,23 @@ void DraftBlockMask::validate_and_infer_types() {
     const bool has_valid_slots = input_size == 7;
     const size_t mask_idx = multisource ? 3 : 2;
 
+    // Form table (the single source of truth; DraftBlockMaskProvider::validate() enforces the identical table, see
+    // docs/ops/draft_block_mask.md). Each input count is exactly one form; the attributes must agree with it:
+    //   3/4 inputs (static seqlen/topk)   : seqlen > 0 and topk > 0, num_slots == 0
+    //   5/6 inputs (runtime seqlen/topk)  : seqlen == -1 and topk == -1, num_slots == 0
+    //   7 inputs (runtime + valid_slots)  : seqlen == -1 and topk == -1, num_slots > 0
+    // A mismatch (e.g. 5 inputs with seqlen=4) is an inconsistent IR and is rejected instead of being ignored.
     if (!has_runtime_seqlen_topk) {
         NODE_VALIDATION_CHECK(this, m_seqlen > 0, "seqlen must be positive, got: ", m_seqlen);
         NODE_VALIDATION_CHECK(this, m_topk > 0, "topk must be positive, got: ", m_topk);
     } else {
+        NODE_VALIDATION_CHECK(this,
+                              m_seqlen == -1 && m_topk == -1,
+                              "DraftBlockMask: the runtime seqlen/topk forms (5/6/7 inputs) require the seqlen and "
+                              "topk attributes to be -1, got seqlen=",
+                              m_seqlen,
+                              ", topk=",
+                              m_topk);
         const size_t seqlen_idx = multisource ? 4 : 3;
         const size_t topk_idx = multisource ? 5 : 4;
         input_check(this, seqlen_idx, "seqlen", {0, 1});
@@ -175,6 +188,11 @@ void DraftBlockMask::validate_and_infer_types() {
                           "DraftBlockMask: int8 k_ring_windows is only supported together with "
                           "has_valid_slots() (the 7-input form).");
 
+    NODE_VALIDATION_CHECK(this,
+                          has_valid_slots || m_num_slots == 0,
+                          "DraftBlockMask: num_slots is only meaningful for the 7-input (valid_slots) form and must be "
+                          "0 otherwise, got: ",
+                          m_num_slots);
     if (has_valid_slots) {
         NODE_VALIDATION_CHECK(this, m_num_slots > 0, "num_slots must be positive, got: ", m_num_slots);
         constexpr size_t valid_slots_idx = 6;

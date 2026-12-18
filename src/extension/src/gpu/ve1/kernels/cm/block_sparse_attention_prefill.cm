@@ -27,10 +27,10 @@
 // Causal-only, no attn_mask (matches sdpa_kernel_lsc's own int8 scope). SPARSE_BLOCK_SIZE IS
 // supported here (both 128 and 256) -- see sdpa_kernel_lsc's doc comment for the two-level
 // skip-LOAD/skip-COMPUTE mask split SPARSE_BLOCK_SIZE==128 needs on top of 256's simpler
-// single-mask case. KV_CACHE_COMPRESSION is wired up at the primitive/op level for the dual-source
-// form (BlockSparseAttentionPrefillMultisourceGenerator, see
+// single-mask case. KV_CACHE_COMPRESSION is wired up in the provider for the dual-source
+// form (prefill_multisource_stage() in block_sparse_attention_provider.cpp, see
 // block_sparse_attention_prefill_multisource.cm) -- but the single-source form this kernel serves
-// has no int8 KV-cache support, so BlockSparseAttentionPrefillGenerator never defines this macro
+// has no int8 KV-cache support, so prefill_stage() never defines this macro
 // here, and this kernel always stays dead at KV_CACHE_COMPRESSION=0.
 #include "rtext_cm_sdpa_common.hpp"
 #include "rtext_bsa_attention_layout.hpp"
@@ -46,7 +46,7 @@ namespace KERNEL_NAME {
 // Block-sparsity gate, mirroring pageatten/cm_pa_xe2.hpp's own SPARSE_BLOCK_SIZE convention: 1
 // (default) means "fully dense, no mask args at all" -- a no-op/bypass that leaves the non-sparse
 // ABI (and codegen) completely unchanged. Must equal block_size_q == block_size_kv (enforced by
-// BlockSparseAttentionImplementationManager::validate_impl) and be 128 or 256.
+// BlockSparseAttentionProvider::validate) and be 128 or 256.
 #ifndef SPARSE_BLOCK_SIZE
 #define SPARSE_BLOCK_SIZE 1
 #endif

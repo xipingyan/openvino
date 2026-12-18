@@ -169,7 +169,7 @@ the impl can be rebuilt on cache import); no global mutable state; keep
 geometry/dispatch math in pure functions so it is testable without a GPU.
 
 `ArgBinding` order in `StageSpec::args` **must equal the kernel parameter
-order**. `{ArgKind::INPUT, i}`, `{ArgKind::OUTPUT, i}`,
+order**. `{ArgKind::INPUT, i}`, `{ArgKind::INOUT, i}` (an input also written in place), `{ArgKind::OUTPUT, i}`,
 `{ArgKind::INTERNAL, i}` (index into `internal_buffers`), `{ArgKind::SCALAR, i}`
 (index into `DispatchSpec::scalars`).
 
@@ -217,15 +217,20 @@ out.scalars = {Scalar::make_u32(n)};
 Kernel rules:
 - The kernel function must be named `KERNEL_NAME` (the plugin defines it as a
   unique entry point; the embed script fails the build otherwise, R8).
-- Self-contained: no `#include "..."`; a quoted include fails the build (the
-  embed script does not inline headers).
+- Self-contained after embedding: a quoted `#include "..."` is inlined from the
+  including file's directory or `src/gpu/<ve>/kernels/<lang>/include/` (private
+  headers, `rtext_*.hpp`); an unresolved quoted include fails the build (R8).
+  Do not include plugin-private headers.
 - Tensors are dense, planar (bfyx-like); no padding, no layout reorders to
   handle.
 - Constants (dtype, attributes, tile sizes) are JIT `defines`; format floats
   with the classic locale and enough precision (`format_float`). A different
   define set = a different kernel compile.
 - `gws` must be a multiple of `lws`; guard with `if (i < n)`.
-- Never write to inputs (no in-place mutation in GPU SPI v1).
+- Never write to inputs, except an argument declared `ArgKind::INOUT` (an input the kernel also writes in place,
+  SPI version 3; the plugin enforces a direct `Parameter` / `ReadValue` producer, exact element type, no padding and
+  ordered sibling readers, and rejects host tensors on a discrete GPU). Declare it with `inout_arg_kind()` from
+  `src/gpu/binder/` so that the SPI of the previous release (no `INOUT`) still builds.
 - Different dtype needs `half` pragma (`cl_khr_fp16`) and `validate()` must check
   `device.supports_fp16`.
 - Only OpenCL C kernels are built and tested in this tree. The SPI has

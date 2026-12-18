@@ -2,6 +2,32 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+// UPSTREAM-FORK-BEGIN
+// Forked from src/plugins/intel_gpu/src/graph/impls/cm/include/cm_sdpa_common.hpp
+// at 1abe3a481f (2026-10-20, #38655, the last upstream commit that touched the file when it was copied).
+// Why a fork: extension kernel sources are self-contained and the extension is built as a separate shared
+// object against a released OpenVINO, so the plugin-private header cannot be included (R8).
+//
+// Local changes (everything outside this block):
+//   - includes rtext_cm_attention_common.hpp (the fork of cm_attention_common.hpp) and rtext_cm_int8_kv_decode.hpp;
+//   - sdpa_kernel_lsc is rewritten: it gains the sparse_block_size, KVElemT (half or the int8 affine-quantized
+//     cache with in-kernel decode) and k_by_channel template parameters, and processes CMFLA_KV_BLK kv sub-tiles
+//     per online-softmax update;
+//   - sdpa_kernel_lsc_prefetch gains the has_attn_mask and sparse_block_size template parameters and the sparse
+//     block mask / additive attn_mask handling; sdpa_kernel (non-LSC path) gets small additions;
+//   - added sdpa_accumulate_kv_source_slm, sdpa_accumulate_kv_source_prefetch, sdpa_kernel_lsc_prefetch_2src and
+//     sdpa_kernel_lsc_2src_slm (two KV sources: cache and current chunk).
+// About 70 percent of the file is new code, so an upstream change is not mechanically mergeable; the marker only
+// tells that upstream moved.
+// This file is exempt from clang-format: it keeps the upstream formatting (160 columns) so that the fork stays
+// diffable against upstream.
+// clang-format off
+//
+// tools/check_cm_header_drift.py verifies this marker (ctest ov_ext_cm_header_drift). The diff stat is computed
+// on the file without this block. After an edit or a re-sync, update the list above and the marker below.
+// UPSTREAM-FORK: src/plugins/intel_gpu/src/graph/impls/cm/include/cm_sdpa_common.hpp 1abe3a481f local-diff=+1263/-94
+// UPSTREAM-FORK-END
+
 #include "rtext_cm_attention_common.hpp"
 #include "rtext_cm_int8_kv_decode.hpp"
 

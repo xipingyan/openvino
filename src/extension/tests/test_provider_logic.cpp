@@ -20,9 +20,13 @@
 #include "ops/legacy_alias.hpp"
 #include "ve1/passes/fuse_scale_add.hpp"
 #include "ve1/passes/fuse_scale_add_relu.hpp"
+#include "ve1/providers/block_sparse_attention_provider.hpp"
+#include "ve1/providers/draft_block_mask_provider.hpp"
 #include "ve1/providers/ext_scale_add_provider.hpp"
 
 using namespace ov::intel_gpu::ext;
+using ov::op::extension::gpu::BlockSparseAttentionProvider;
+using ov::op::extension::gpu::DraftBlockMaskProvider;
 using ov::op::extension::gpu::ExtScaleAddProvider;
 using ov::op::extension::ve1::ExtScaleAdd;
 
@@ -210,4 +214,129 @@ TEST(LegacyAliasOpExtension, IsNeitherCopyableNorMovable) {
                   "LegacyAliasOpExtension must be neither copyable nor movable");
     const auto alias = ov::op::extension::make_legacy_alias<ExtScaleAdd>("legacy_v0");
     EXPECT_STREQ(alias->get_type_info().version_id, "legacy_v0");
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// BlockSparseAttention / DraftBlockMask: the provider enforces the same form table as the operation
+// (docs/ops/block_sparse_attention.md, docs/ops/draft_block_mask.md)
+// ---------------------------------------------------------------------------------------------------------------
+
+namespace {
+
+NodeView make_bsa_view(size_t n_inputs, bool write_to_cache, ov::element::Type cache_type = ov::element::f16) {
+    constexpr int64_t E = 64;
+    const int64_t cache_last = cache_type == ov::element::u8 ? E + 4 : E;
+    NodeView v;
+    v.provider_id = "BlockSparseAttention@ve1";
+    v.attrs = {{"causal", false},
+               {"write_to_cache", write_to_cache},
+               {"key_cache_by_channel", false},
+               {"block_size_q", int64_t{128}},
+               {"block_size_kv", int64_t{128}}};
+    const TensorDesc q{ov::element::f16, {1, 256, 2, E}};
+    const TensorDesc cache{cache_type, {1, 256, 2, cache_last}};
+    const TensorDesc cur{ov::element::f16, {1, 256, 2, E}};
+    const TensorDesc mask{ov::element::u8, {1, 2, 2, 4}};
+    if (n_inputs <= 5) {
+        v.inputs = {q,
+                    TensorDesc{ov::element::f16, {1, 256, 2, E}},
+                    TensorDesc{ov::element::f16, {1, 256, 2, E}},
+                    mask};
+    } else {
+        v.inputs = {q, cache, cache, cur, cur, mask};
+    }
+    // Optional trailing inputs: the scale (rank 0) and, for the write-back form, the write_indices (last input).
+    while (v.inputs.size() < n_inputs) {
+        const bool is_last = v.inputs.size() + 1 == n_inputs;
+        v.inputs.push_back(write_to_cache && is_last ? TensorDesc{ov::element::i64, {1}}
+                                                     : TensorDesc{ov::element::f16, {}});
+    }
+    v.outputs = {TensorDesc{ov::element::f16, {1, 256, 2, E}}};
+    v.device.cm_jit_supported = true;
+    v.device.supports_immad = true;
+    return v;
+}
+
+NodeView make_dbm_view(size_t n_inputs, int64_t seqlen, int64_t topk, int64_t num_slots) {
+    const TensorDesc q{ov::element::f16, {4, 128, 4}};
+    const TensorDesc k{ov::element::f16, {4, 128, 4}};
+    const TensorDesc mask{ov::element::u8, {2, 2}};
+    const TensorDesc index{ov::element::i64, {1}};
+    NodeView v;
+    v.provider_id = "DraftBlockMask@ve1";
+    v.attrs = {{"num_heads", int64_t{2}},
+               {"seqlen", seqlen},
+               {"topk", topk},
+               {"batch_size", int64_t{1}},
+               {"num_slots", num_slots},
+               {"key_cache_by_channel", false}};
+    switch (n_inputs) {
+    case 3:
+        v.inputs = {q, k, mask};
+        break;
+    case 4:
+        v.inputs = {q, k, k, mask};
+        break;
+    case 5:
+        v.inputs = {q, k, mask, index, index};
+        break;
+    case 6:
+        v.inputs = {q, k, k, mask, index, index};
+        break;
+    default:
+        v.inputs = {q, k, k, mask, index, index, index};
+        break;
+    }
+    v.outputs = {TensorDesc{ov::element::boolean, {1, 2, 4, 4}}};
+    v.device.cm_jit_supported = true;
+    v.device.supports_immad = true;
+    return v;
+}
+
+}  // namespace
+
+TEST(BlockSparseAttentionProviderLogic, FormTableLegalForms) {
+    BlockSparseAttentionProvider provider;
+    for (const size_t n : {4u, 5u, 6u, 7u}) {
+        EXPECT_TRUE(provider.validate(make_bsa_view(n, false))) << n << " inputs without write_to_cache";
+    }
+    for (const size_t n : {7u, 8u}) {
+        EXPECT_TRUE(provider.validate(make_bsa_view(n, true))) << n << " inputs with write_to_cache";
+    }
+    EXPECT_TRUE(provider.validate(make_bsa_view(7, true, ov::element::u8))) << "int8 cache write-back";
+}
+
+TEST(BlockSparseAttentionProviderLogic, FormTableRejectsInconsistentCombinations) {
+    BlockSparseAttentionProvider provider;
+    EXPECT_FALSE(provider.validate(make_bsa_view(8, false))) << "8 inputs without write_to_cache";
+    for (const size_t n : {4u, 5u, 6u}) {
+        EXPECT_FALSE(provider.validate(make_bsa_view(n, true))) << n << " inputs with write_to_cache";
+    }
+    EXPECT_FALSE(provider.validate(make_bsa_view(6, false, ov::element::u8))) << "int8 cache without write_to_cache";
+    EXPECT_FALSE(provider.validate(make_bsa_view(7, false, ov::element::u8))) << "int8 cache without write_to_cache";
+}
+
+TEST(DraftBlockMaskProviderLogic, FormTableLegalForms) {
+    DraftBlockMaskProvider provider;
+    EXPECT_TRUE(provider.validate(make_dbm_view(3, 2, 2, 0)));
+    EXPECT_TRUE(provider.validate(make_dbm_view(4, 2, 2, 0)));
+    EXPECT_TRUE(provider.validate(make_dbm_view(5, -1, -1, 0)));
+    EXPECT_TRUE(provider.validate(make_dbm_view(6, -1, -1, 0)));
+    EXPECT_TRUE(provider.validate(make_dbm_view(7, -1, -1, 3)));
+}
+
+TEST(DraftBlockMaskProviderLogic, FormTableRejectsInconsistentCombinations) {
+    DraftBlockMaskProvider provider;
+    // Static forms need seqlen > 0 and topk > 0.
+    EXPECT_FALSE(provider.validate(make_dbm_view(3, -1, -1, 0)));
+    EXPECT_FALSE(provider.validate(make_dbm_view(4, -1, -1, 0)));
+    EXPECT_FALSE(provider.validate(make_dbm_view(4, 2, -1, 0)));
+    // Runtime forms need seqlen == -1 and topk == -1 (the inputs carry the values).
+    EXPECT_FALSE(provider.validate(make_dbm_view(5, 4, -1, 0)));
+    EXPECT_FALSE(provider.validate(make_dbm_view(6, -1, 2, 0)));
+    EXPECT_FALSE(provider.validate(make_dbm_view(7, 4, 2, 3)));
+    // num_slots is positive exactly for the 7-input form.
+    EXPECT_FALSE(provider.validate(make_dbm_view(5, -1, -1, 3)));
+    EXPECT_FALSE(provider.validate(make_dbm_view(3, 2, 2, 3)));
+    EXPECT_FALSE(provider.validate(make_dbm_view(7, -1, -1, 0)));
 }

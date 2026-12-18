@@ -23,6 +23,7 @@
 #include "intel_gpu/plugin/remote_tensor.hpp"
 #include "intel_gpu/plugin/usm_host_tensor.hpp"
 #include "intel_gpu/plugin/variable_state.hpp"
+#include "intel_gpu/primitives/external_op.hpp"
 #include "intel_gpu/primitives/kv_cache.hpp"
 #include "intel_gpu/primitives/read_value.hpp"
 #include "intel_gpu/runtime/debug_configuration.hpp"
@@ -35,6 +36,7 @@
 #include "openvino/core/preprocess/input_tensor_info.hpp"
 #include "openvino/core/validation_util.hpp"
 #include "openvino/runtime/make_tensor.hpp"
+#include "program_node.h"
 
 namespace {
 
@@ -160,6 +162,39 @@ cldnn::data_types data_type_for_remote_tensor(ov::element::Type t) {
     default:
         return t;
     }
+}
+
+// True if the network input `input_id` directly feeds an input that a runtime extension kernel writes in place (INOUT).
+bool feeds_inout_input(const cldnn::network& network, const cldnn::primitive_id& input_id) {
+    const auto program = network.get_program();
+    const auto& node = program->get_node(input_id);
+    for (const auto* user : node.get_users()) {
+        const auto ext_op = std::dynamic_pointer_cast<const cldnn::external_op>(user->get_primitive());
+        if (!ext_op) {
+            continue;
+        }
+        for (const auto idx : ext_op->inout_inputs) {
+            if (idx < user->get_dependencies().size() && user->get_dependency(idx).id() == input_id) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// A kernel that writes its INOUT input in place must write the memory of the tensor the caller bound. On a discrete GPU a
+// host tensor is copied to a device buffer, which would silently drop the write: require a remote (device) tensor there.
+void check_inout_input_binding(const cldnn::network& network,
+                               const cldnn::engine& engine,
+                               const cldnn::primitive_id& input_id,
+                               const std::shared_ptr<ov::ITensor>& tensor) {
+    const bool is_discrete = engine.get_device_info().dev_type == cldnn::device_type::discrete_gpu;
+    const bool is_remote = std::dynamic_pointer_cast<ov::IRemoteTensor>(tensor) != nullptr;
+    OPENVINO_ASSERT(!cldnn::external_op::must_reject_host_tensor(is_discrete, is_remote) || !feeds_inout_input(network, input_id),
+                    "[GPU] Input '",
+                    input_id,
+                    "' is written in place by a runtime extension kernel (INOUT) and must be bound to a remote (device) tensor on a discrete GPU: "
+                    "a host tensor is copied to the device and the update would be lost");
 }
 
 }  // namespace
@@ -460,6 +495,7 @@ void SyncInferRequest::enqueue() {
             if (m_identity_beam_idx_inputs.count(internal_name) != 0) {
                 check_identity_beam_idx(user_tensor.ptr, internal_name);
             }
+            check_inout_input_binding(*m_graph->get_network(), m_graph->get_engine(), internal_name, user_tensor.ptr);
             auto events = prepare_input(internal_name, port_idx, port, user_tensor, is_repacked);
             std::move(events.begin(), events.end(), std::back_inserter(dependencies));
         }

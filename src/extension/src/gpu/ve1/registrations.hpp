@@ -27,7 +27,8 @@ inline bool bind_ve1_kernels(ov::intel_gpu::ext::IGpuKernelRegistry& registry) {
     ok &= registry.register_provider(ve1::ExtScaleAdd::get_type_info_static(), std::make_shared<ExtScaleAddProvider>());
     ok &= registry.register_provider(ve1::BlockSparseAttention::get_type_info_static(),
                                      std::make_shared<BlockSparseAttentionProvider>());
-    ok &= registry.register_provider(ve1::DraftBlockMask::get_type_info_static(), std::make_shared<DraftBlockMaskProvider>());
+    ok &= registry.register_provider(ve1::DraftBlockMask::get_type_info_static(),
+                                     std::make_shared<DraftBlockMaskProvider>());
     return ok;
 }
 

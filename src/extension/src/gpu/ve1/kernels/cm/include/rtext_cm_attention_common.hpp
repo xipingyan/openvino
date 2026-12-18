@@ -2,6 +2,27 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+// UPSTREAM-FORK-BEGIN
+// Forked from src/plugins/intel_gpu/src/graph/impls/cm/include/cm_attention_common.hpp
+// at 1abe3a481f (2026-10-20, #38655, the last upstream commit that touched the file when it was copied).
+// Why a fork: extension kernel sources are self-contained and the extension is built as a separate shared
+// object against a released OpenVINO, so the plugin-private header cannot be included (R8).
+//
+// Local changes (everything outside this block):
+//   - the upstream dependency on cm_qq_bias_mask.hpp is dropped (self-contained sources);
+//   - added ugemm_KQ_serialized_step / ugemm_KQ_serialized_steps / ugemm_KQ_serialized (not in upstream);
+//   - added an inline apply_qq_bias_tree_mask with an extra qq_bias_num parameter (older signature than the
+//     upstream cm_qq_bias_mask.hpp one).
+// The two added blocks have no caller inside src/extension yet; they are kept on purpose.
+// This file is exempt from clang-format: it keeps the upstream formatting (160 columns) so that the fork stays
+// diffable against upstream.
+// clang-format off
+//
+// tools/check_cm_header_drift.py verifies this marker (ctest ov_ext_cm_header_drift). The diff stat is computed
+// on the file without this block. After an edit or a re-sync, update the list above and the marker below.
+// UPSTREAM-FORK: src/plugins/intel_gpu/src/graph/impls/cm/include/cm_attention_common.hpp 1abe3a481f local-diff=+60/-2
+// UPSTREAM-FORK-END
+
 #include <cm/cm.h>
 #include <cm/cmtl.h>
 

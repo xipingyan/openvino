@@ -4,9 +4,14 @@
 
 #include "intel_gpu/primitives/external_op.hpp"
 
+#include <set>
+#include <unordered_set>
+
 #include "intel_gpu/plugin/common_utils.hpp"
 #include "intel_gpu/plugin/program_builder.hpp"
 #include "intel_gpu/runtime/extension_registry.hpp"
+#include "openvino/op/parameter.hpp"
+#include "openvino/op/util/read_value_base.hpp"
 #include "openvino/runtime/extension/gpu_extension_api.hpp"
 #include "openvino/runtime/extension/op_attributes.hpp"
 #include "transformations/rt_info/fused_names_attribute.hpp"
@@ -27,6 +32,82 @@ ext::TensorDesc to_tensor_desc(const ov::element::Type& type, const ov::PartialS
         desc.dims.push_back(d.is_static() ? d.get_length() : -1);
     }
     return desc;
+}
+
+// Input indices that any stage of the provider declares ArgKind::INOUT (sorted, unique).
+std::vector<uint32_t> get_inout_inputs(const ext::IGpuKernelProvider& provider, const ext::NodeView& view) {
+    std::set<uint32_t> indices;
+    for (const auto& stage : provider.make_stages(view)) {
+        for (const auto& arg : stage.args) {
+            if (arg.kind == ext::ArgKind::INOUT) {
+                indices.insert(arg.index);
+            }
+        }
+    }
+    return {indices.begin(), indices.end()};
+}
+
+// A kernel writes an INOUT input in place. The write only reaches the caller (and is ordered against the other readers
+// of the data) if the input is the memory of a Parameter / ReadValue itself: a Convert or reorder in between would make
+// the kernel write a temporary copy. Every violation fails the compilation instead of silently losing the write.
+void check_inout_inputs(const std::shared_ptr<ov::Node>& op, const std::vector<uint32_t>& inout_inputs) {
+    if (inout_inputs.empty()) {
+        return;
+    }
+    const std::string name = op->get_friendly_name();
+
+    // Nodes that run before `op` because of a data dependency
+    std::unordered_set<const ov::Node*> ancestors;
+    std::vector<const ov::Node*> pending{op.get()};
+    while (!pending.empty()) {
+        const auto* node = pending.back();
+        pending.pop_back();
+        for (const auto& input : node->input_values()) {
+            if (ancestors.insert(input.get_node()).second) {
+                pending.push_back(input.get_node());
+            }
+        }
+    }
+
+    for (const auto idx : inout_inputs) {
+        OPENVINO_ASSERT(idx < op->get_input_size(), "[GPU] ", name, ": INOUT input index ", idx, " is out of range");
+        const auto source = op->input_value(idx);
+        const auto* producer = source.get_node();
+        OPENVINO_ASSERT(ov::is_type<ov::op::v0::Parameter>(producer) || ov::is_type<ov::op::util::ReadValueBase>(producer),
+                        "[GPU] ",
+                        name,
+                        ": input ",
+                        idx,
+                        " is written in place by the kernel and must be produced directly by a Parameter or a ReadValue, but its producer is ",
+                        producer->get_friendly_name(),
+                        " (",
+                        producer->get_type_name(),
+                        ")");
+        OPENVINO_ASSERT(source.get_element_type() == op->get_input_element_type(idx),
+                        "[GPU] ",
+                        name,
+                        ": input ",
+                        idx,
+                        " is written in place by the kernel and must keep the element type ",
+                        source.get_element_type(),
+                        " of its producer ",
+                        producer->get_friendly_name(),
+                        " (no precision conversion), but the operation sees ",
+                        op->get_input_element_type(idx));
+        for (const auto& target : source.get_target_inputs()) {
+            const auto* consumer = target.get_node();
+            OPENVINO_ASSERT(consumer == op.get() || ancestors.count(consumer) != 0,
+                            "[GPU] ",
+                            name,
+                            ": input ",
+                            idx,
+                            " is written in place by the kernel, but ",
+                            consumer->get_friendly_name(),
+                            " also reads ",
+                            producer->get_friendly_name(),
+                            " and does not run before the write (it must be an ancestor of the operation)");
+        }
+    }
 }
 
 }  // namespace
@@ -60,6 +141,8 @@ void CreateExternalOp(ProgramBuilder& p, const std::shared_ptr<ov::Node>& op, co
     for (auto idx : host_read_inputs) {
         OPENVINO_ASSERT(idx < op->get_input_size(), "[GPU] ", op->get_friendly_name(), ": host read input index ", idx, " is out of range");
     }
+    auto inout_inputs = get_inout_inputs(*provider, view);
+    check_inout_inputs(op, inout_inputs);
 
     std::vector<cldnn::optional_data_type> output_types;
     for (size_t i = 0; i < op->get_output_size(); i++) {
@@ -72,7 +155,8 @@ void CreateExternalOp(ProgramBuilder& p, const std::shared_ptr<ov::Node>& op, co
                             view.attrs,
                             op->get_output_size(),
                             std::move(output_types),
-                            std::move(host_read_inputs));
+                            std::move(host_read_inputs),
+                            std::move(inout_inputs));
     prim.fused_names = ov::getFusedNamesVector(op);
     p.add_primitive(*op, prim);
 }

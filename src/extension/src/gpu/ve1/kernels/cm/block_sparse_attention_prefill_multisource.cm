@@ -16,8 +16,8 @@
 //
 // Query/key_cache/value_cache/key_cur/value_cur/output all use BlockSparseAttention's declared
 // ABI: Q_TRANSPOSE_ORDER/K_TRANSPOSE_ORDER/V_TRANSPOSE_ORDER/OUTPUT_TRANSPOSE_ORDER are always
-// TRANSPOSE_ORDER_SWAPPED (set via jit constants by BlockSparseAttentionPrefillMultisourceGenerator
-// in block_sparse_attention.cpp, mirroring the single-source generator) -- K/V orders apply
+// TRANSPOSE_ORDER_SWAPPED (set via defines by prefill_multisource_stage() in
+// block_sparse_attention_provider.cpp, mirroring prefill_stage()) -- K/V orders apply
 // identically to both the cache and current buffers (both addressed via the same
 // get_seq_pitch_bytes/get_head_byte_offset helpers, just with each source's own kv_len).
 //
@@ -37,7 +37,7 @@
 // cm_sdpa_common.hpp's sdpa_kernel_lsc_2src_slm file-header comment for the full rationale.
 //
 // KV_CACHE_COMPRESSION (default 0=NONE, 1=BY_TOKEN, 2=BY_CHANNEL -- matching
-// BlockSparseAttentionPrefillMultisourceGenerator's own scope): key_cache/value_cache are read as
+// prefill_multisource_stage()'s own scope): key_cache/value_cache are read as
 // int8-packed bytes (1 byte/element, affine uint8 quantization -- see cm_int8_kv_decode.hpp)
 // instead of plain half, decoded to half once per work-group and staged through SLM via
 // sdpa_kernel_lsc_2src_slm (the same sdpa_accumulate_kv_source_slm pipeline

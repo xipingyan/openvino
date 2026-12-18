@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 
+#include "binder/gpu_runtime_kernel_extension.hpp"
 #include "cm_provider_utils.hpp"
 #include "embedded_kernels.hpp"
 
@@ -246,10 +247,11 @@ StageSpec cache_write_stage(const NodeView& view, const Config& c, bool is_key) 
             s.defines.emplace_back("GROUP_SIZE", std::to_string(kByChannelGroupSize));
         }
     }
-    // key_cache / value_cache are bound as inputs and written in place through a non-const pointer.
+    // key_cache / value_cache are written in place: declared INOUT, so that the GPU plugin enforces the conditions
+    // that make the write visible and ordered (a Parameter / ReadValue producer, no conversion, ordered readers).
     s.args = {{ArgKind::INPUT, updates_idx},
               {ArgKind::INPUT, c.write_idx},
-              {ArgKind::INPUT, cache_idx},
+              {inout_arg_kind(), cache_idx},
               {ArgKind::SCALAR, 0},   // tokens_per_group
               {ArgKind::SCALAR, 1},   // n_new
               {ArgKind::SCALAR, 2}};  // lk_cache
@@ -318,6 +320,12 @@ bool BlockSparseAttentionProvider::validate(const NodeView& view) const {
         return false;
     }
     const auto c = get_config(view);
+    // Same form table as BlockSparseAttention::validate_and_infer_types(): 4/5/6/7 inputs without write_to_cache, 7/8
+    // inputs with write_to_cache. An inconsistent IR (e.g. 8 inputs without write_to_cache) is reported as unsupported
+    // instead of running with silently ignored inputs.
+    if (c.write_to_cache ? (n != 7 && n != 8) : n > 7) {
+        return false;
+    }
     const auto& q = view.inputs[0];
     const auto& k = view.inputs[1];
     const auto& v = view.inputs[2];
@@ -361,7 +369,11 @@ bool BlockSparseAttentionProvider::validate(const NodeView& view) const {
     if (c.block_size_q != c.block_size_kv || (c.block_size_q != 128 && c.block_size_q != 256)) {
         return false;
     }
-    // Dense [B, Hq, ...] block_mask only (no broadcast).
+    // GPU-only limit: the kernels index block_mask as a dense [B, Hq, ...] tensor. The operation and its reference
+    // also accept a broadcast mask (Bm in {1, B}, Hm in {1, Hkv, Hq}), so such a node is valid in the model but
+    // unsupported on this device: it is reported as unsupported (query_model) and compilation throws, like the
+    // other device limits above (f16 only, block size 128/256). BlockSparseAttentionGpu.BroadcastBlockMaskIsRejected
+    // pins this; the mask of DraftBlockMask, the producer FlashVSR uses, is always dense.
     if ((is_static_dim(mask, 0) && mask.dims[0] != q.dims[0]) ||
         (is_static_dim(mask, 1) && mask.dims[1] != q.dims[2])) {
         return false;

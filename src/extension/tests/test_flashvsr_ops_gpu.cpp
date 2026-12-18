@@ -16,6 +16,7 @@
 #include "openvino/extension/dev/ops/ve1/block_sparse_attention.hpp"
 #include "openvino/extension/dev/ops/ve1/draft_block_mask.hpp"
 #include "openvino/op/parameter.hpp"
+#include "openvino/op/relu.hpp"
 #include "openvino/runtime/core.hpp"
 #include "openvino/runtime/intel_gpu/properties.hpp"
 #include "openvino/runtime/properties.hpp"
@@ -57,7 +58,6 @@ size_t ceil_div(size_t a, size_t b) {
 class FlashVsrOpsGpu : public ::testing::Test {
 protected:
     void SetUp() override {
-        m_disable = std::make_unique<EnvGuard>("OV_DISABLE_AUTO_RUNTIME_EXTENSIONS", std::string("1"));
         m_core = std::make_unique<ov::Core>();
         bool has_gpu = false;
         for (const auto& d : m_core->get_available_devices()) {
@@ -90,7 +90,6 @@ protected:
         return host;
     }
 
-    std::unique_ptr<EnvGuard> m_disable;
     std::unique_ptr<ov::Core> m_core;
 };
 
@@ -128,12 +127,15 @@ struct BsaCase {
     size_t E = 64;
     size_t block = 128;
     std::vector<uint8_t> mask;  // empty: all ones
+    size_t mask_heads = 0;      // block_mask head dim (Hm), 0: Hq (the only layout the GPU kernels support)
     bool has_scale = false;
     bool dyn_tokens = false;
     std::vector<int32_t> write_indices;  // non-empty: fused cache write-back
     bool compressed = false;
     bool by_channel = false;
     bool causal = false;
+    ov::element::Type data_et = ov::element::f16;  // q, key_cur, value_cur and an uncompressed cache
+    bool relu_cache = false;                       // the caches are produced by a Relu instead of a Parameter
     uint32_t seed = 1;
 };
 
@@ -147,14 +149,15 @@ struct BsaData {
 std::shared_ptr<ov::Model> make_bsa_model(const BsaCase& c) {
     const bool write = !c.write_indices.empty();
     const bool dyn = c.dyn_tokens;
-    auto q = param(ov::element::f16, {static_cast<int64_t>(c.B), dim(dyn, c.Lq), c.Hq, c.E}, "q");
+    const size_t mask_heads = c.mask_heads == 0 ? c.Hq : c.mask_heads;
+    auto q = param(c.data_et, {static_cast<int64_t>(c.B), dim(dyn, c.Lq), c.Hq, c.E}, "q");
     std::shared_ptr<Param> mask;
     ov::ParameterVector params{q};
     std::shared_ptr<ov::Node> op;
     if (!c.multisource) {
         const size_t nqb = ceil_div(c.Lq, c.block);
         const size_t nkb = ceil_div(c.Lk, c.block);
-        mask = param(ov::element::u8, {static_cast<int64_t>(c.B), c.Hq, dim(dyn, nqb), dim(dyn, nkb)}, "mask");
+        mask = param(ov::element::u8, {static_cast<int64_t>(c.B), mask_heads, dim(dyn, nqb), dim(dyn, nkb)}, "mask");
         auto k = param(ov::element::f16, {static_cast<int64_t>(c.B), dim(dyn, c.Lk), c.Hkv, c.E}, "k");
         auto v = param(ov::element::f16, {static_cast<int64_t>(c.B), dim(dyn, c.Lk), c.Hkv, c.E}, "v");
         params.insert(params.end(), {k, v, mask});
@@ -166,17 +169,23 @@ std::shared_ptr<ov::Model> make_bsa_model(const BsaCase& c) {
             op = std::make_shared<BlockSparseAttention>(q, k, v, mask, c.block, c.block, c.causal);
         }
     } else {
-        const auto cache_et = c.compressed ? ov::element::u8 : ov::element::f16;
+        const auto cache_et = c.compressed ? ov::element::u8 : c.data_et;
         const int64_t k_last = BlockSparseAttention::get_packed_cache_last_dim(c.E, c.compressed, c.by_channel);
         const int64_t v_last = BlockSparseAttention::get_packed_cache_last_dim(c.E, c.compressed, false);
         const size_t nqb = ceil_div(c.Lq, c.block);
         const size_t nkb = ceil_div(c.Lk_cache, c.block) + ceil_div(c.Lk_cur, c.block);
-        mask = param(ov::element::u8, {static_cast<int64_t>(c.B), c.Hq, dim(dyn, nqb), dim(dyn, nkb)}, "mask");
+        mask = param(ov::element::u8, {static_cast<int64_t>(c.B), mask_heads, dim(dyn, nqb), dim(dyn, nkb)}, "mask");
         auto kc = param(cache_et, {static_cast<int64_t>(c.B), dim(dyn, c.Lk_cache), c.Hkv, k_last}, "k_cache");
         auto vc = param(cache_et, {static_cast<int64_t>(c.B), dim(dyn, c.Lk_cache), c.Hkv, v_last}, "v_cache");
-        auto kn = param(ov::element::f16, {static_cast<int64_t>(c.B), dim(dyn, c.Lk_cur), c.Hkv, c.E}, "k_cur");
-        auto vn = param(ov::element::f16, {static_cast<int64_t>(c.B), dim(dyn, c.Lk_cur), c.Hkv, c.E}, "v_cur");
+        auto kn = param(c.data_et, {static_cast<int64_t>(c.B), dim(dyn, c.Lk_cur), c.Hkv, c.E}, "k_cur");
+        auto vn = param(c.data_et, {static_cast<int64_t>(c.B), dim(dyn, c.Lk_cur), c.Hkv, c.E}, "v_cur");
         params.insert(params.end(), {kc, vc, kn, vn, mask});
+        // The op input: the Parameter itself, or (relu_cache) an operation between the Parameter and the op.
+        std::shared_ptr<ov::Node> kc_in = kc, vc_in = vc;
+        if (c.relu_cache) {
+            kc_in = std::make_shared<ov::op::v0::Relu>(kc);
+            vc_in = std::make_shared<ov::op::v0::Relu>(vc);
+        }
         std::shared_ptr<Param> s, wi;
         if (c.has_scale) {
             s = param(ov::element::f16, ov::PartialShape{}, "scale");
@@ -187,17 +196,28 @@ std::shared_ptr<ov::Model> make_bsa_model(const BsaCase& c) {
             params.push_back(wi);
         }
         if (write && s) {
-            op = std::make_shared<
-                BlockSparseAttention>(q, kc, vc, kn, vn, mask, s, wi, c.block, c.block, false, true, c.by_channel);
+            op = std::make_shared<BlockSparseAttention>(q,
+                                                        kc_in,
+                                                        vc_in,
+                                                        kn,
+                                                        vn,
+                                                        mask,
+                                                        s,
+                                                        wi,
+                                                        c.block,
+                                                        c.block,
+                                                        false,
+                                                        true,
+                                                        c.by_channel);
         } else if (write) {
             op = std::make_shared<
-                BlockSparseAttention>(q, kc, vc, kn, vn, mask, wi, c.block, c.block, false, true, c.by_channel);
+                BlockSparseAttention>(q, kc_in, vc_in, kn, vn, mask, wi, c.block, c.block, false, true, c.by_channel);
         } else if (s) {
             op = std::make_shared<
-                BlockSparseAttention>(q, kc, vc, kn, vn, mask, s, c.block, c.block, c.causal, c.by_channel);
+                BlockSparseAttention>(q, kc_in, vc_in, kn, vn, mask, s, c.block, c.block, c.causal, c.by_channel);
         } else {
             op = std::make_shared<
-                BlockSparseAttention>(q, kc, vc, kn, vn, mask, c.block, c.block, c.causal, c.by_channel);
+                BlockSparseAttention>(q, kc_in, vc_in, kn, vn, mask, c.block, c.block, c.causal, c.by_channel);
         }
     }
     return std::make_shared<ov::Model>(ov::OutputVector{op}, params);
@@ -574,6 +594,18 @@ TEST_F(BlockSparseAttentionGpu, MultiSourceCausalIsRejected) {
     EXPECT_THROW(compile(make_bsa_model(c)), ov::Exception);
 }
 
+// The op and its reference accept a broadcast block_mask (Bm in {1, B}, Hm in {1, Hkv, Hq}), the GPU kernels only index
+// a dense [B, Hq] mask: the node is reported as unsupported at compile time, so the limit cannot silently change.
+TEST_F(BlockSparseAttentionGpu, BroadcastBlockMaskIsRejected) {
+    for (const bool multisource : {false, true}) {
+        BsaCase c;
+        c.multisource = multisource;
+        c.mask_heads = 1;  // Hm = 1 with Hq = 2
+        EXPECT_NO_THROW(make_bsa_model(c)) << "the op itself accepts a broadcast block_mask";
+        EXPECT_THROW(compile(make_bsa_model(c)), ov::Exception) << "multisource=" << multisource;
+    }
+}
+
 TEST_F(BlockSparseAttentionGpu, SingleSourceDynamicRuntimeScale) {
     BsaCase c;
     c.multisource = false;
@@ -636,6 +668,135 @@ TEST_F(BlockSparseAttentionGpu, MultiSourceCacheWriteInt8DynamicTokens) {
     c.by_channel = true;
     c.dyn_tokens = true;
     run(c);
+}
+
+// Streaming: two consecutive inferences of one infer request share the same device-resident key / value cache tensors.
+// Chunk 1 writes its current key / value into the cache in place, chunk 2 attends over the cache written by chunk 1.
+// The value data is chosen so that chunk 2 depends on what chunk 1 wrote and on the slot it was written to: the initial
+// value cache is -1, chunk 1 writes +1 into slot 2 and +0.5 into slot 0, slot 1 keeps -1.
+TEST_F(BlockSparseAttentionGpu, TwoChunkStreamingKeepsTheWrittenCache) {
+    BsaCase c;
+    c.Lk_cache = 384;  // 3 cache slots of one 128 token block each
+    c.Lk_cur = 256;    // 2 groups, group g is written into slot write_indices[g]
+    c.write_indices = {2, 0};
+    // Block mask per head over [cache slot 0, 1, 2 | current block 0, 1]:
+    // head 0 attends slot 2 and the current block 0, head 1 attends slot 0 and the current block 0.
+    c.mask = {0, 0, 1, 1, 0, 1, 0, 0, 1, 0};
+    const size_t nkb = 5;
+    const size_t group_elems = c.Lk_cur / c.write_indices.size() * c.Hkv * c.E;
+    const auto fill = [&](std::vector<ov::float16>& v, size_t first, float value) {
+        std::fill_n(v.begin() + first, group_elems, ov::float16(value));
+    };
+
+    auto d1 = make_bsa_data(c);
+    std::fill(d1.v.begin(), d1.v.end(), ov::float16(-1.0f));
+    fill(d1.v_cur, 0, 1.0f);
+    fill(d1.v_cur, group_elems, 0.5f);
+    BsaCase c2 = c;
+    c2.seed = 7;
+    auto d2 = make_bsa_data(c2);
+    fill(d2.v_cur, 0, 0.0f);
+    fill(d2.v_cur, group_elems, 0.75f);
+    const std::vector<int32_t> write_chunk1 = c.write_indices, write_chunk2 = {1, 2};
+
+    auto compiled = compile(make_bsa_model(c));
+    auto req = compiled.create_infer_request();
+    const ov::Shape cache_shape{c.B, c.Lk_cache, c.Hkv, c.E}, cur_shape{c.B, c.Lk_cur, c.Hkv, c.E};
+    const auto k_dev = device_tensor(compiled, make_tensor(ov::element::f16, cache_shape, d1.k));
+    const auto v_dev = device_tensor(compiled, make_tensor(ov::element::f16, cache_shape, d1.v));
+    req.set_tensor("k_cache", k_dev);
+    req.set_tensor("v_cache", v_dev);
+
+    // The expected cache content is tracked on the host.
+    auto k_host = d1.k, v_host = d1.v;
+    const auto set_chunk = [&](const BsaData& d, const std::vector<int32_t>& indices) {
+        req.set_tensor("q", make_tensor(ov::element::f16, {c.B, c.Lq, c.Hq, c.E}, d.q));
+        req.set_tensor("k_cur", make_tensor(ov::element::f16, cur_shape, d.k_cur));
+        req.set_tensor("v_cur", make_tensor(ov::element::f16, cur_shape, d.v_cur));
+        req.set_tensor("mask", make_tensor(ov::element::u8, {c.B, c.Hq, ceil_div(c.Lq, c.block), nkb}, d.mask));
+        req.set_tensor("write_indices", make_tensor(ov::element::i32, {indices.size()}, indices));
+    };
+    const auto write_back = [&](const BsaData& d, const std::vector<int32_t>& indices) {
+        for (size_t g = 0; g < indices.size(); g++) {
+            const size_t slot = static_cast<size_t>(indices[g]);
+            std::copy_n(d.k_cur.begin() + g * group_elems, group_elems, k_host.begin() + slot * group_elems);
+            std::copy_n(d.v_cur.begin() + g * group_elems, group_elems, v_host.begin() + slot * group_elems);
+        }
+    };
+    const auto expect_cache = [&](const char* after) {
+        const auto k = to_host(k_dev), v = to_host(v_dev);
+        ASSERT_EQ(k.get_byte_size(), k_host.size() * sizeof(ov::float16));
+        ASSERT_EQ(0, std::memcmp(k.data(), k_host.data(), k.get_byte_size())) << "key cache after " << after;
+        ASSERT_EQ(0, std::memcmp(v.data(), v_host.data(), v.get_byte_size())) << "value cache after " << after;
+    };
+
+    set_chunk(d1, write_chunk1);
+    req.infer();
+    ASSERT_NO_FATAL_FAILURE(expect_close(req.get_output_tensor(0), bsa_reference(c, d1), 2e-2f));
+    write_back(d1, write_chunk1);
+    ASSERT_NO_FATAL_FAILURE(expect_cache("chunk 1"));
+
+    // Chunk 2 reads the cache as written by chunk 1. The result computed from the stale cache differs clearly, so the
+    // comparison below is sensitive to the write of chunk 1.
+    d2.k = k_host;
+    d2.v = v_host;
+    auto stale = d2;
+    stale.k = d1.k;
+    stale.v = d1.v;
+    const auto expected = bsa_reference(c, d2), stale_expected = bsa_reference(c, stale);
+    float max_gap = 0.f;
+    for (size_t i = 0; i < expected.size(); i++) {
+        max_gap = std::max(max_gap, std::abs(static_cast<float>(expected[i]) - static_cast<float>(stale_expected[i])));
+    }
+    ASSERT_GT(max_gap, 0.2f);
+
+    set_chunk(d2, write_chunk2);
+    req.infer();
+    ASSERT_NO_FATAL_FAILURE(expect_close(req.get_output_tensor(0), expected, 2e-2f));
+    write_back(d2, write_chunk2);
+    ASSERT_NO_FATAL_FAILURE(expect_cache("chunk 2"));
+}
+
+// key_cache / value_cache are INOUT arguments of the cache write stages: the GPU plugin fails the compilation when the
+// write would not reach the caller's tensor, instead of silently losing it.
+// An f32 model gets Convert operations to f16 in front of the caches: the kernel would write a temporary copy.
+TEST_F(BlockSparseAttentionGpu, CacheWriteToConvertedCacheIsRejected) {
+    BsaCase c;
+    c.Lk_cache = 384;
+    c.Lk_cur = 256;
+    c.write_indices = {2, 0};
+    c.data_et = ov::element::f32;
+    EXPECT_NO_THROW(make_bsa_model(c));
+    try {
+        compile(make_bsa_model(c));
+        ADD_FAILURE() << "an f32 cache that is converted before the kernel is accepted for the in-place write";
+    } catch (const ov::Exception& e) {
+        EXPECT_NE(std::string(e.what()).find("written in place"), std::string::npos) << e.what();
+    }
+    // The same f32 model without the write-back is fine: the conversion itself is not the problem
+    BsaCase read_only = c;
+    read_only.write_indices.clear();
+    EXPECT_NO_THROW(compile(make_bsa_model(read_only)));
+}
+
+// A cache produced by another operation is a temporary tensor: the write would not reach any Parameter or Variable.
+TEST_F(BlockSparseAttentionGpu, CacheWriteToNonParameterCacheIsRejected) {
+    BsaCase c;
+    c.Lk_cache = 384;
+    c.Lk_cur = 256;
+    c.write_indices = {2, 0};
+    c.relu_cache = true;
+    EXPECT_NO_THROW(make_bsa_model(c));
+    try {
+        compile(make_bsa_model(c));
+        ADD_FAILURE() << "a cache produced by a Relu is accepted for the in-place write";
+    } catch (const ov::Exception& e) {
+        EXPECT_NE(std::string(e.what()).find("written in place"), std::string::npos) << e.what();
+    }
+    // Without the write-back the cache is only read and may come from any operation
+    BsaCase read_only = c;
+    read_only.write_indices.clear();
+    EXPECT_NO_THROW(compile(make_bsa_model(read_only)));
 }
 
 TEST_F(DraftBlockMaskGpu, SingleSourceStatic) {

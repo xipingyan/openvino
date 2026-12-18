@@ -6,16 +6,17 @@
 // aboutSHW/opencl/tests/sdpa_cm/kv_cache_write.cm (renamed from
 // block_sparse_attention_ring_write.cm to track aboutSHW's own "ring"->"cache" terminology
 // rename; the public op's `key_ring`/`value_ring` inputs were likewise later renamed to
-// `key_cache`/`value_cache` -- see ov::op::internal::BlockSparseAttention's class doc comment,
-// core/dev_api/openvino/op/block_sparse_attention.hpp). Copies `updates` (this chunk's own new
-// key_cur/value_cur, one whole `tokens_per_group`-token temporal group at a time) into `cache`
-// (`key_cache`/`value_cache` themselves) at the physical slot given by `write_indices[g]`, in
-// place, as a GPU-side side
-// effect of BlockSparseAttentionImpl's own multi-stage execution -- see
-// BlockSparseAttentionCacheWriteGenerator (block_sparse_attention.cpp, this kernel's C++
-// wrapper) for how it is dispatched strictly after the attention-compute stage via normal kernel
-// event chaining. One compiled/dispatched instance for K, one for V (same source, different
-// buffers/dims), matching the real primitive's `cache_write_k`/`cache_write_v` stages.
+// `key_cache`/`value_cache` -- see ov::op::extension::ve1::BlockSparseAttention in
+// src/extension/include/openvino/extension/dev/ops/ve1/block_sparse_attention.hpp). Copies
+// `updates` (this chunk's own new key_cur/value_cur, one whole `tokens_per_group`-token temporal
+// group at a time) into `cache` (`key_cache`/`value_cache` themselves) at the physical slot given
+// by `write_indices[g]`, in place, as a GPU-side side effect of the op's write_to_cache form --
+// see cache_write_stage() / dispatch_cache_write() in
+// src/extension/src/gpu/ve1/providers/block_sparse_attention_provider.cpp (this kernel's C++
+// wrapper) for how it is dispatched strictly after the attention-compute stage
+// (BlockSparseAttentionProvider::execution_order()). One compiled/dispatched instance for K, one
+// for V (same source, different buffers/dims), matching the provider's
+// `cache_write_k`/`cache_write_v` stages.
 //
 // Modeled on pa_kv_cache_update_ref.cm's "cache buffer is a plain writable pointer argument, no
 // declared op output" pattern, drastically simplified: this kernel only cares about `cache`'s flat
@@ -26,7 +27,7 @@
 // block_sparse_attention_prefill_multisource.cm derives its own per-head pitches from
 // NUM_KV_HEADS/HEAD_SIZE rather than taking a flat width directly), CACHE_COMPRESSION (default
 // 0=NONE/plain half, 1=BY_TOKEN, 2=BY_CHANNEL -- K only, see
-// BlockSparseAttentionCacheWriteGenerator::get_jit_constants(), which never emits
+// cache_write_stage() in block_sparse_attention_provider.cpp, which never emits
 // CACHE_COMPRESSION==2 for the V instance; GROUP_SIZE, default 16, the BY_CHANNEL quantization
 // group size, matching PagedAttention's `is_key_by_channel` convention). Every CACHE_COMPRESSION
 // variant (including plain fp16) additionally takes an `lk_cache` RUNTIME scalar (not a JIT constant
@@ -87,16 +88,16 @@
 #endif
 static_assert(CACHE_COMPRESSION == 0 || CACHE_COMPRESSION == 1 || CACHE_COMPRESSION == 2,
               "block_sparse_attention_cache_write.cm implements CACHE_COMPRESSION 0 (NONE), 1 "
-              "(BY_TOKEN), or 2 (BY_CHANNEL, K only -- see BlockSparseAttentionCacheWriteGenerator, "
+              "(BY_TOKEN), or 2 (BY_CHANNEL, K only -- see cache_write_stage() in block_sparse_attention_provider.cpp, "
               "which never emits CACHE_COMPRESSION==2 for the V instance).");
 #ifndef GROUP_SIZE
 #define GROUP_SIZE 16
 #endif
 
-// This kernel source is compiled twice per BlockSparseAttentionImpl instance (K, V -- see
-// BlockSparseAttentionCacheWriteGenerator's cache_write_k/cache_write_v stages) with a different
+// This kernel source is compiled twice per BlockSparseAttentionProvider node (K, V -- see the
+// provider's cache_write_k/cache_write_v stages) with a different
 // KERNEL_NAME each time, and the two entry points are routinely batched into ONE clBuildProgram
-// call by this plugin's kernel-build infrastructure (same mechanism documented in
+// call by the GPU plugin's kernel build (same mechanism documented in
 // draft_block_mask_pool.cm). CACHE_WRITE_DIM must therefore live inside a namespace scoped to this
 // kernel's own KERNEL_NAME -- otherwise it would be defined at global scope twice across the
 // batched K/V instances and fail to build with a redefinition error.
@@ -137,7 +138,7 @@ extern "C" _GENX_MAIN_ void KERNEL_NAME(
     // passes the check, defeating the guard entirely; division cannot overflow the same way. Relies
     // on `lk_cache` being an exact multiple of `tokens_per_group` (true by construction -- the cache
     // is always sized in whole `tokens_per_group`-token slots) and `tokens_per_group > 0`
-    // (guaranteed by `BlockSparseAttentionCacheWriteGenerator`'s own dispatch sizing), so the floor
+    // (guaranteed by dispatch_cache_write()'s own dispatch sizing), so the floor
     // division below never rejects a legitimately in-range slot.
     if (slot < 0 || (uint)slot >= lk_cache / tokens_per_group) {
         return;
@@ -171,8 +172,8 @@ extern "C" _GENX_MAIN_ void KERNEL_NAME(
     // region B's base offset/per-head stride -- see this file's header comment. A RUNTIME scalar
     // (not a JIT constant): `cache`'s own Parameter dimension can be declared dynamic on the graph
     // (shape-specialized kernel builds would otherwise risk baking in a stale value if this were
-    // read once at kernel-build time instead of fresh on every dispatch -- see
-    // BlockSparseAttentionCacheWriteGenerator's identical rationale for kv_len_cache on the read side).
+    // read once at kernel-build time instead of fresh on every dispatch -- same rationale as the
+    // kv_len_cache scalar of the attention stages on the read side).
     uint32_t lk_cache) {
     uint hkv = cm_group_id(0);
     uint t = cm_group_id(1);
@@ -246,7 +247,7 @@ extern "C" _GENX_MAIN_ void KERNEL_NAME(
 // GWS/LWS: [NUM_KV_HEADS, tokens_per_group/GROUP_SIZE, n_new], LWS=[1,1,1] -- one work item
 // quantizes one whole GROUP_SIZE-token group of one (kv_head, slot). Relies on tokens_per_group
 // always being a multiple of GROUP_SIZE (asserted host-side in
-// BlockSparseAttentionCacheWriteGenerator::get_dispatch_data_func() -- FlashVSR's own block_s==128
+// dispatch_cache_write() in block_sparse_attention_provider.cpp -- FlashVSR's own block_s==128
 // chunking guarantees this), so the destination's own GROUP_SIZE-token range never straddles a
 // write_indices-selected slot boundary either (any multiple of a multiple of GROUP_SIZE is itself a
 // multiple of GROUP_SIZE).

@@ -51,7 +51,7 @@
  * change of the SPI. A runtime extension that supports more than one OpenVINO release selects the code of an older SPI
  * with it (only in the thin adapter layer of the extension, never in operation, provider or pass code).
  */
-#define OV_GPU_EXTENSION_SPI_VERSION 2
+#define OV_GPU_EXTENSION_SPI_VERSION 3
 
 namespace ov::intel_gpu::ext {
 
@@ -168,7 +168,15 @@ struct RuntimeView : NodeView {
 };
 
 /// @brief Kind of a kernel argument.
-enum class ArgKind : uint8_t { INPUT, OUTPUT, INTERNAL, SCALAR };
+/// @details INPUT arguments are read only: a kernel must not write them. INOUT is an input that the kernel also writes
+/// in place (for example a KV cache updated by the operation). Only an argument declared INOUT may be written. The GPU
+/// plugin enforces the conditions that make the write visible and ordered, and fails the compilation otherwise:
+///  - the input is produced directly by a Parameter or a ReadValue, with exactly the element type the operation sees
+///    (no Convert / precision conversion in between) and without padding;
+///  - every other consumer of that producer output is an ancestor of the operation (it runs before the write).
+/// At inference the plugin rejects a host tensor bound to the Parameter on a discrete GPU (the kernel would write a
+/// device copy): use a remote (device) tensor there. Added in SPI version 3.
+enum class ArgKind : uint8_t { INPUT, OUTPUT, INTERNAL, SCALAR, INOUT };
 
 /// @brief Kernel argument binding. `index` is the input / output / internal buffer / scalar index.
 struct ArgBinding {

@@ -220,6 +220,15 @@ bool DraftBlockMaskProvider::validate(const NodeView& view) const {
         return false;
     }
     const auto c = get_config(view);
+    // Same form table as DraftBlockMask::validate_and_infer_types(): 3/4 inputs need seqlen > 0 and topk > 0, the
+    // runtime forms (5/6/7 inputs) need seqlen == -1 and topk == -1, and num_slots > 0 only for the 7-input form. An
+    // inconsistent IR is reported as unsupported instead of having its attributes silently ignored.
+    if (c.runtime_seqlen_topk ? (c.seqlen != -1 || c.topk != -1) : (c.seqlen <= 0 || c.topk <= 0)) {
+        return false;
+    }
+    if (!c.has_valid_slots && c.num_slots != 0) {
+        return false;
+    }
     const auto& q = view.inputs[0];
     const auto& k = view.inputs[1];
     const auto& mask = view.inputs[c.mask_idx];
@@ -279,6 +288,9 @@ std::vector<TensorDesc> DraftBlockMaskProvider::infer_outputs(const NodeView& vi
 }
 
 std::vector<uint32_t> DraftBlockMaskProvider::host_read_inputs(const NodeView& view) const {
+    // valid_slots selects the stage order (execution_order() skips pool_k when there is no valid history), so it
+    // must be read on the host. topk is only a scalar consumed by the kernel; it is listed here because it shares
+    // the same single host read of the inputs.
     const auto c = get_config(view);
     std::vector<uint32_t> idx;
     if (c.runtime_seqlen_topk) {

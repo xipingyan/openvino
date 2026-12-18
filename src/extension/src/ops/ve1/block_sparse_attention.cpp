@@ -270,12 +270,22 @@ void BlockSparseAttention::validate_and_infer_types() {
     // what disambiguates a 7-input write-back op (no scale) from a 7-input no-write-back op (with
     // scale) -- input count alone is deliberately ambiguous between those two cases, same as
     // `has_scale` below already has to be for the no-write-back 6/7 split.
+    //
+    // Form table (the single source of truth; BlockSparseAttentionProvider::validate() enforces the
+    // identical table, see docs/ops/block_sparse_attention.md):
+    //   write_to_cache=false : 4/5 inputs (single-source, optional scale), 6/7 inputs (dual-source, optional scale)
+    //   write_to_cache=true  : 7/8 inputs (dual-source + trailing write_indices, optional scale)
+    // Every other (input count, write_to_cache) combination is rejected instead of silently ignoring inputs.
     const bool multisource = input_size >= 6;
     const bool write = m_write_to_cache;
     NODE_VALIDATION_CHECK(this,
-                          !write || (multisource && input_size >= 7),
-                          "write_to_cache requires the dual-source (cache+cur) form with a trailing "
-                          "write_indices input.");
+                          write ? (input_size == 7 || input_size == 8) : input_size <= 7,
+                          "BlockSparseAttention: unsupported combination of ",
+                          input_size,
+                          " inputs and write_to_cache=",
+                          write ? "true" : "false",
+                          ". Supported forms: 4/5/6/7 inputs without write_to_cache, 7/8 inputs with write_to_cache "
+                          "(dual-source (cache+cur) form with a trailing write_indices input).");
     // Sentinel equal to `input_size` (never matched by `i < input_size` below) when !write.
     const size_t write_idx = write ? input_size - 1 : input_size;
     const size_t effective_size = write ? input_size - 1 : input_size;
@@ -318,8 +328,8 @@ void BlockSparseAttention::validate_and_infer_types() {
     // int8 KV-cache: `key_cache`/`value_cache` may be `u8` instead of floating-point when this is
     // the dual-source write-back form -- the GPU kernel packs a per-(token, kv_head) affine
     // scale/zero-point pair directly into the tail of each `u8` entry's own (enlarged) last
-    // dimension (see BlockSparseAttentionCacheWriteGenerator/BlockSparseAttentionPrefillMultisourceGenerator
-    // in intel_gpu's CM impl), rather than requiring separate scale/zp inputs -- this keeps
+    // dimension (see cache_write_stage() and prefill_multisource_stage() in
+    // block_sparse_attention_provider.cpp), rather than requiring separate scale/zp inputs -- this keeps
     // `key_cache`/`value_cache` as the op's only cache-related inputs, matching
     // PagedAttention's own dtype-driven compression signal (`key_cache`/`value_cache`'s own
     // `element_type`, nothing else) and preserving the single Parameter/RemoteTensor FlashVSR's
@@ -331,6 +341,10 @@ void BlockSparseAttention::validate_and_infer_types() {
     // comment), mirroring PagedAttention's own K-only by-channel convention.
     const bool compressed = multisource && get_input_element_type(1) == element::u8;
     if (compressed) {
+        NODE_VALIDATION_CHECK(this,
+                              write,
+                              "BlockSparseAttention: int8 (u8) key_cache/value_cache is only supported together with "
+                              "write_to_cache (the write-back form).");
         NODE_VALIDATION_CHECK(this,
                               get_input_element_type(2) == element::u8,
                               "BlockSparseAttention expects value_cache to be u8 whenever key_cache "
@@ -400,9 +414,9 @@ std::shared_ptr<ov::Node> BlockSparseAttention::clone_with_new_inputs(const ov::
     check_new_args_count(this, new_args);
     // Unlike the other cases below, 7 inputs is genuinely ambiguous between "dual-source + scale,
     // no write-back" and "dual-source, no scale, + write_indices (write-back)" -- `new_args.size()`
-    // alone cannot disambiguate (see validate_and_infer_types()'s identical observation), so this
-    // one case branches on `m_write_to_cache` directly; `m_write_to_cache` is passed through (not
-    // re-derived) for the 8-input case too, for symmetry.
+    // alone cannot disambiguate (see validate_and_infer_types()'s form table), so this one case
+    // branches on `m_write_to_cache` directly. The 8-input case is only legal with write_to_cache=true
+    // (validate_and_infer_types() rejects it otherwise), and `m_write_to_cache` is passed through.
     switch (new_args.size()) {
     case 8:
         return std::make_shared<BlockSparseAttention>(new_args.at(0),

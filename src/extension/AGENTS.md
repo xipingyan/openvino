@@ -14,7 +14,7 @@ Scope: everything under `src/extension/`. Read [README.md](README.md) and
 | R5 | Shared op helpers (attributes, shape inference) are header-only and depend on `openvino/core/**` only. | `check_purity.py --ext-includes` |
 | R6 | Every op registered in [ops.yaml](ops.yaml) has a header, sources, a public-op test and, if it has a GPU provider, provider logic and GPU tests. | `python3 src/extension/tools/check_op_completeness.py` |
 | R7 | Never change semantics of existing OpenVINO ops or core passes. Use a new `ve<N>` op, a plugin-side pass, or an upstream PR. | review |
-| R8 | Kernel sources handed to the plugin are self-contained (a quoted `#include` fails the build) and name the kernel `KERNEL_NAME`. | `cmake/embed_kernels.py` fails the build |
+| R8 | Kernel sources handed to the plugin are self-contained after embedding and name the kernel `KERNEL_NAME`. Quoted `#include "..."` directives are resolved against the including file's directory, then the `--include-dir` directories (private headers live in `src/gpu/<ve>/kernels/<lang>/include/`, e.g. `rtext_*.hpp`), and inlined once per file; an unresolved quoted include fails the build. System includes (`<cm/cm.h>`) are kept. | `cmake/embed_kernels.py` fails the build; `tools/test_embed_kernels.py` |
 | R9 | No OpenVINO version conditionals (`#if OPENVINO_VERSION...`, `OV_EXT_SDK_AT_LEAST`). The only allowed conditional is on `OV_GPU_EXTENSION_SPI_VERSION`, and only in the adapter layer `src/gpu/binder/`: it keeps one source working with the SPI of master and of the previous release (N-1), each branch commented with the N-1 release and removed when N-1 leaves the window. Operation, provider and pass code never contain it. The SPI of N-1 is frozen in `tests/mocks/sdk_prev` and verified by `ov_runtime_extension_prev_spi_tests`. See skill `ov-runtime-extension-release`. | `check_purity.py --no-version-ifs`, `ctest -R "ov_ext_prev_spi_tests\|ov_ext_spi_snapshot"` |
 | R10 | Providers and passes hold no global mutable state (several `ov::Core` objects may coexist). | review + lifecycle tests |
 | R12 | Developer API headers (`include/openvino/extension/dev/**`) include only OpenVINO public `openvino/**` headers and other developer API headers of the extension; their signatures show only `openvino/**` types. Experimental: guaranteed for the current OpenVINO release and N-1 only. | `check_purity.py --dev-api`, `UT-HDR` |
@@ -57,7 +57,11 @@ plugin-side passes registered through `IGpuPassRegistry`; they run only for a co
 - Passes run only for a compilation with `ov::internal::enable_runtime_extension_passes`: match only what you fully recognize.
 - `internal_buffers()` depends on shapes / attributes only (no host values).
 - Global work size must be a multiple of the local work size.
-- Kernels must not write their inputs: in-place input mutation is not part of the GPU SPI v1.
+- Kernels must not write their inputs, except an argument the stage declares `ArgKind::INOUT` (SPI version 3): only
+  that argument may be written in place. The GPU plugin enforces the conditions at compile time (the input is produced
+  directly by a `Parameter` / `ReadValue` with the exact element type, no padding, and every other reader of it runs
+  before the operation) and rejects a host tensor on a discrete GPU at inference time. On the SPI of the previous
+  release `ArgKind::INOUT` does not exist: use `inout_arg_kind()` of `src/gpu/binder/` (R9), which falls back to `INPUT`.
 
 ## Validation
 

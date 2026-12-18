@@ -100,6 +100,7 @@ std::string sanitize(const std::string& s) {
 ArgumentDescriptor::Types to_arg_type(gpu_ext::ArgKind kind) {
     switch (kind) {
     case gpu_ext::ArgKind::INPUT:
+    case gpu_ext::ArgKind::INOUT:
         return ArgumentDescriptor::Types::INPUT;
     case gpu_ext::ArgKind::OUTPUT:
         return ArgumentDescriptor::Types::OUTPUT;

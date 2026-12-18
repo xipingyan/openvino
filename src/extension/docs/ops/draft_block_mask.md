@@ -18,11 +18,24 @@ softmax over key windows, then keep the top-k entries of each (head, temporal gr
 
 ## Forms (by input count)
 
-| Inputs | Form |
-|---|---|
-| 3 / 5 | `q_windows, k_windows, local_mask [, seqlen, topk]` |
-| 4 / 6 | `q_windows, k_ring_windows, k_cur_windows, local_mask [, seqlen, topk]` (dual source) |
-| 7 | dual source + `valid_slots`: ring windows beyond `valid_slots * Nk_ring / num_slots` are masked |
+Each input count is exactly one form, and the attributes must agree with it. The table is enforced identically by
+`validate_and_infer_types()` and by the GPU provider `validate()`; an inconsistent IR is rejected instead of having its
+attributes silently ignored.
+
+| Inputs | Form | `seqlen` / `topk` | `num_slots` |
+|---|---|---|---|
+| 3 | `q_windows, k_windows, local_mask` | both `> 0` | `0` |
+| 4 | `q_windows, k_ring_windows, k_cur_windows, local_mask` (dual source) | both `> 0` | `0` |
+| 5 | `q_windows, k_windows, local_mask, seqlen, topk` | both `-1` (values come from the inputs) | `0` |
+| 6 | `q_windows, k_ring_windows, k_cur_windows, local_mask, seqlen, topk` (dual source) | both `-1` | `0` |
+| 7 | dual source + `valid_slots`: ring windows beyond `valid_slots * Nk_ring / num_slots` are masked | both `-1` | `> 0` |
+
+Rejected combinations (`NodeValidationFailure` in the operation, unsupported in the provider):
+
+- 3 / 4 inputs with `seqlen <= 0` or `topk <= 0`;
+- 5 / 6 / 7 inputs with `seqlen != -1` or `topk != -1`;
+- `num_slots != 0` unless there are 7 inputs, and `num_slots <= 0` with 7 inputs;
+- a `u8` `k_ring_windows` unless there are 7 inputs.
 
 In the 7-input form `k_ring_windows` may be the raw int8 cache `[1, Lk_cache, Hkv, E(+meta)]` shared with
 `BlockSparseAttention` (same packing, `key_cache_by_channel`).
