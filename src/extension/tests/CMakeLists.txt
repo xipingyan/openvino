@@ -99,6 +99,32 @@ set_target_properties(${SAMPLE_TARGET} PROPERTIES
 list(APPEND OV_EXT_MOCK_TARGETS ${SAMPLE_TARGET})
 
 #
+# Order-sensitive variants of the sample extension: the same source and the same passes, one MODULE with the passes
+# registered P1 -> P2 (ov_ext_sample_a) and one with P2 -> P1 (ov_ext_sample_b). Each reports its own extension_name, so
+# both can be built and loaded in one process (the registry pins a library once and refuses a second library with the
+# same extension_name); only the registration order makes their pass fingerprints differ. The cache test of
+# test_ext_scale_add_gpu.cpp compiles the same model with each of them in a shared cache_dir.
+#
+# The base MODULE keeps the name of the shipped library (openvino_runtime_extension) on purpose: the tests of the loading
+# path use a library with that name. Only the variants have their own names.
+#
+foreach(variant IN ITEMS a b)
+    set(variant_target ov_ext_sample_${variant})
+    add_library(${variant_target} MODULE ${SAMPLE_SOURCE})
+    target_link_libraries(${variant_target} PRIVATE openvino::runtime openvino::runtime::dev)
+    set(variant_definitions OV_EXT_SAMPLE_EXT_NAME="ov_ext_sample_${variant}")
+    if(variant STREQUAL "b")
+        list(APPEND variant_definitions OV_EXT_SAMPLE_REVERSE_PASS_ORDER)
+    endif()
+    target_compile_definitions(${variant_target} PRIVATE ${variant_definitions})
+    set_target_properties(${variant_target} PROPERTIES
+        INSTALL_RPATH "${SAMPLE_TARGET_INSTALL_RPATH}"
+        LIBRARY_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/mocks
+        RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/mocks)
+    list(APPEND OV_EXT_MOCK_TARGETS ${variant_target})
+endforeach()
+
+#
 # Functional tests: consume the extension like any OpenVINO user (IR, plugins) and
 # depend on OpenVINO only. They must not include or compile extension sources.
 #
@@ -123,6 +149,8 @@ target_compile_definitions(${TEST_TARGET} PRIVATE
     OV_EXT_LIBRARY_PATH="$<TARGET_FILE:${TARGET_NAME}>"
     OV_EXT_LIBRARY_SONAME="$<TARGET_SONAME_FILE_NAME:${TARGET_NAME}>"
     OV_EXT_SAMPLE_LIBRARY_PATH="$<TARGET_FILE:${SAMPLE_TARGET}>"
+    OV_EXT_SAMPLE_A_PATH="$<TARGET_FILE:ov_ext_sample_a>"
+    OV_EXT_SAMPLE_B_PATH="$<TARGET_FILE:ov_ext_sample_b>"
     OV_EXT_DUPLICATE_A_PATH="$<TARGET_FILE:ov_runtime_ext_mock_duplicate_a>"
     OV_EXT_DUPLICATE_B_PATH="$<TARGET_FILE:ov_runtime_ext_mock_duplicate_b>"
     OV_EXT_MOCK_DIR="${CMAKE_CURRENT_BINARY_DIR}/mocks"

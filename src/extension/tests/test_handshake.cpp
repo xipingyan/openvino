@@ -70,7 +70,9 @@ int destroy_count(const std::shared_ptr<void>& so) {
 void expect_pinned(const std::filesystem::path& path) {
 #ifndef _WIN32
     void* probe = dlopen(path.c_str(), RTLD_NOLOAD | RTLD_NOW);
-    EXPECT_NE(probe, nullptr) << path << " is not pinned: " << (dlerror() ? dlerror() : "");
+    // dlerror() consumes the error: it must be called once, before it is used.
+    const char* err = dlerror();
+    EXPECT_NE(probe, nullptr) << path << " is not pinned: " << (err ? err : "");
     if (probe != nullptr) {
         dlclose(probe);
     }

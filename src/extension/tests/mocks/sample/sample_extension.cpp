@@ -19,6 +19,15 @@
 //   * against the SPI 0 snapshot sdk_synthetic_v0: compiled into ov_runtime_extension_prev_spi_tests.
 // The only `#if OV_GPU_EXTENSION_SPI_VERSION` of the repository lives in this file, in the synthetic branches marked
 // "synthetic" below; `check_purity.py --no-version-ifs` allows it there and nowhere else.
+//
+// Two compile-time macros build the order-sensitive variants of the pass fingerprint (tests/CMakeLists.txt):
+//   OV_EXT_SAMPLE_EXT_NAME          the extension_name of the MODULE (default "ov_ext_sample_extension");
+//   OV_EXT_SAMPLE_REVERSE_PASS_ORDER  register FuseSampleScaleAddRelu before FuseSampleScaleAdd.
+// Every other byte of the two libraries is identical, so only the registration order distinguishes them.
+
+#ifndef OV_EXT_SAMPLE_EXT_NAME
+#    define OV_EXT_SAMPLE_EXT_NAME "ov_ext_sample_extension"
+#endif
 
 #include <cstring>
 #include <iomanip>
@@ -346,22 +355,30 @@ public:
     bool bind_passes(IGpuPassRegistry& registry, std::string& error) const override {
         using ov::op::extension::pass::FuseSampleScaleAdd;
         using ov::op::extension::pass::FuseSampleScaleAddRelu;
-        // The registration order is the execution order: FuseSampleScaleAddRelu runs right after FuseSampleScaleAdd, so
-        // it also fuses the SampleScaleAdd that pass produces.
-        if (!registry.register_pass(GpuPassDescriptor{"ov_ext_sample.FuseSampleScaleAdd",
-                                                      GpuPassStage::PRE_GPU_TRANSFORMATIONS,
-                                                      [](ov::pass::Manager& manager, const GpuPassContext&) {
-                                                          manager.register_pass<FuseSampleScaleAdd>();
-                                                      }},
-                                    error)) {
+        const GpuPassDescriptor fuse_scale_add{"ov_ext_sample.FuseSampleScaleAdd",
+                                               GpuPassStage::PRE_GPU_TRANSFORMATIONS,
+                                               [](ov::pass::Manager& manager, const GpuPassContext&) {
+                                                   manager.register_pass<FuseSampleScaleAdd>();
+                                               }};
+        const GpuPassDescriptor fuse_scale_add_relu{"ov_ext_sample.FuseSampleScaleAddRelu",
+                                                    GpuPassStage::PRE_GPU_TRANSFORMATIONS,
+                                                    [](ov::pass::Manager& manager, const GpuPassContext&) {
+                                                        manager.register_pass<FuseSampleScaleAddRelu>();
+                                                    }};
+        // The registration order is the execution order. The default order runs FuseSampleScaleAddRelu right after
+        // FuseSampleScaleAdd, so it also fuses the SampleScaleAdd that pass produces. The reverse variant keeps the same
+        // passes with the opposite order: a compilation cached under it must not be served to the default one.
+#if defined(OV_EXT_SAMPLE_REVERSE_PASS_ORDER)
+        if (!registry.register_pass(fuse_scale_add_relu, error)) {
             return false;
         }
-        return registry.register_pass(GpuPassDescriptor{"ov_ext_sample.FuseSampleScaleAddRelu",
-                                                        GpuPassStage::PRE_GPU_TRANSFORMATIONS,
-                                                        [](ov::pass::Manager& manager, const GpuPassContext&) {
-                                                            manager.register_pass<FuseSampleScaleAddRelu>();
-                                                        }},
-                                      error);
+        return registry.register_pass(fuse_scale_add, error);
+#else
+        if (!registry.register_pass(fuse_scale_add, error)) {
+            return false;
+        }
+        return registry.register_pass(fuse_scale_add_relu, error);
+#endif
     }
 };
 
@@ -504,7 +521,7 @@ std::vector<ov::Extension::Ptr> make_sample_extensions() {
 // The entry point exists only in the sample MODULE: the unit tests and the prev SPI test compile this file in as well
 // (one copy of the providers and passes), and the two C entry points would then be defined twice in one executable.
 #if !defined(OV_EXT_SAMPLE_NO_ENTRY)
-OPENVINO_RUNTIME_EXTENSION_ENTRY("ov_ext_sample_extension",
+OPENVINO_RUNTIME_EXTENSION_ENTRY(OV_EXT_SAMPLE_EXT_NAME,
                                  "0.0.0",
                                  OV_EXT_CAP_OPS | OV_EXT_CAP_GPU_KERNELS | OV_EXT_CAP_GPU_PASSES,
                                  make_sample_extensions)

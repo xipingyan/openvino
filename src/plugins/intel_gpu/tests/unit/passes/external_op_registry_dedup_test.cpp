@@ -8,13 +8,30 @@
 
 #include <gtest/gtest.h>
 
+#include <filesystem>
 #include <memory>
+#include <sstream>
 #include <string>
+#include <vector>
 
+#if defined(_WIN32)
+#include <process.h>
+#define ov_gpu_getpid _getpid
+#else
+#include <unistd.h>
+#define ov_gpu_getpid getpid
+#endif
+
+#include "intel_gpu/plugin/compiled_model.hpp"
 #include "intel_gpu/runtime/extension_registry.hpp"
+#include "openvino/op/parameter.hpp"
 #include "openvino/pass/manager.hpp"
+#include "openvino/runtime/core.hpp"
 #include "openvino/runtime/extension/gpu_extension_api.hpp"
 #include "openvino/runtime/extension/kernel_provider_extension.hpp"
+#include "openvino/runtime/internal_properties.hpp"
+#include "openvino/runtime/properties.hpp"
+#include "test_utils.h"
 
 namespace {
 
@@ -121,7 +138,7 @@ private:
 class MockExtension final : public ov::KernelProviderExtension {
 public:
     MockExtension(std::string provider_id, std::string op_name, std::vector<std::string> pass_names, Counters& counters, std::string salt = "")
-        : kernel_binder(std::move(provider_id), std::move(op_name), std::move(salt), counters),
+        : kernel_binder(std::move(provider_id), std::move(op_name), salt, counters),
           pass_binder(std::move(pass_names), "content:" + std::move(salt), counters) {}
     const char* get_target_device() const noexcept override {
         return "GPU";
@@ -142,6 +159,23 @@ public:
     MockPassBinder pass_binder;
     bool provide_kernels = true;
     bool provide_passes = true;
+};
+
+// A cache directory unique to the process that runs the test, removed on every exit path (RAII): two test runs must never
+// share a compiled blob.
+struct TempCacheDir {
+    explicit TempCacheDir(std::string name)
+        : path(std::filesystem::temp_directory_path() / (std::move(name) + "_" + std::to_string(ov_gpu_getpid()))) {
+        std::filesystem::remove_all(path);
+        std::filesystem::create_directories(path);
+    }
+    ~TempCacheDir() {
+        std::error_code ec;
+        std::filesystem::remove_all(path, ec);
+    }
+    TempCacheDir(const TempCacheDir&) = delete;
+    TempCacheDir& operator=(const TempCacheDir&) = delete;
+    std::filesystem::path path;
 };
 
 int run_registered_passes(const GpuExtensionRegistry::Ptr& registry, Counters& counters) {
@@ -371,4 +405,98 @@ TEST(extension_registry, pass_fingerprint_has_no_concatenation_collision) {
     const auto second = GpuExtensionRegistry::create({a_bc});
     ASSERT_TRUE(first && second);
     EXPECT_NE(first->pass_fingerprint(), second->pass_fingerprint());
+}
+
+// F11: a blob exported by a compilation with the extension passes is refused by an import that does not use them, and by
+// an import whose ordered pass set differs (the same passes registered in the opposite order):
+// CompiledModel compares the fingerprint it reads from the blob with the expected one and throws
+// GpuPassFingerprintMismatch before any graph is read. Driven through the plugin import path the Core cache path uses.
+TEST(extension_registry, pass_fingerprint_change_rejects_the_cached_blob) {
+    ov::Core core;
+    bool has_gpu = false;
+    for (const auto& device : core.get_available_devices()) {
+        has_gpu |= device.rfind("GPU", 0) == 0;
+    }
+    if (!has_gpu) {
+        GTEST_SKIP() << "No GPU device available";
+    }
+
+    // A pass-providing extension registered in the process: an in-process mock with a non-empty content hash and one PRE
+    // pass, so that the pass fingerprint of the registry is genuinely non-empty (without a pass there is nothing to tell
+    // one pass set from another and the fingerprint is empty by contract).
+    Counters counters;
+    auto extension = std::make_shared<MockExtension>(
+        "Op@ve1",
+        "Op",
+        std::vector<std::string>{"pass.first.PRE_GPU_TRANSFORMATIONS", "pass.second.PRE_GPU_TRANSFORMATIONS"},
+        counters);
+    core.add_extension(extension);
+
+    TempCacheDir cache_dir("ov_gpu_pass_fp");
+
+    // The mock passes are independent of the plugin's own graph: a model with a single Parameter is enough.
+    auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, 1024});
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{x}, ov::ParameterVector{x});
+    const ov::AnyMap config{ov::cache_dir(cache_dir.path.string()),
+                            ov::hint::inference_precision(ov::element::f32),
+                            ov::internal::enable_runtime_extension_passes(true)};
+
+    ASSERT_NE(GpuExtensionRegistry::create({extension}), nullptr);
+    const std::string registered_fingerprint = GpuExtensionRegistry::create({extension})->pass_fingerprint();
+    ASSERT_FALSE(registered_fingerprint.empty()) << "the mock extension does not make the pass fingerprint non-empty";
+
+    const std::string device = tests::get_engine_gpu_device_name();
+    std::stringstream blob;
+    {
+        auto compiled = core.compile_model(model, device, config);
+        EXPECT_FALSE(compiled.get_property(ov::loaded_from_cache));
+        // The same pass set again: the blob is accepted.
+        auto again = core.compile_model(model, device, config);
+        EXPECT_TRUE(again.get_property(ov::loaded_from_cache));
+        again.export_model(blob);
+    }
+
+    // The import that uses the extension passes: the fingerprint of the blob matches, the model is imported.
+    {
+        std::istringstream in(blob.str());
+        EXPECT_NO_THROW(core.import_model(in, device, config));
+    }
+    // The same blob imported by a compilation that does not use the extension passes: the blob carries the fingerprint of
+    // the pass set that produced it, the expected one is empty, so GpuPassFingerprintMismatch is raised before any graph
+    // is read (a plugin exception, not an internal "no throw" failure).
+    {
+        std::istringstream in(blob.str());
+        try {
+            core.import_model(in, device, ov::AnyMap{ov::hint::inference_precision(ov::element::f32)});
+            ADD_FAILURE() << "a blob of a pass-enabled compilation was imported without the passes";
+        } catch (const ov::intel_gpu::GpuPassFingerprintMismatch&) {
+            // expected
+        } catch (const ov::Exception& e) {
+            ADD_FAILURE() << "expected GpuPassFingerprintMismatch, got: " << e.what();
+        }
+    }
+    // The same blob imported with a pass-providing extension loaded whose passes are registered in the reversed order: the
+    // fingerprint of that ordered pass set differs from the one in the blob, so the cache entry is refused as well.
+    {
+        Counters other_counters;
+        auto reversed = std::make_shared<MockExtension>(
+            "Op@ve1",
+            "Op",
+            std::vector<std::string>{"pass.second.PRE_GPU_TRANSFORMATIONS", "pass.first.PRE_GPU_TRANSFORMATIONS"},
+            other_counters);
+        ASSERT_NE(GpuExtensionRegistry::create({reversed}), nullptr);
+        EXPECT_NE(GpuExtensionRegistry::create({reversed})->pass_fingerprint(), registered_fingerprint);
+        ov::Core other;
+        other.add_extension(reversed);
+        std::istringstream in(blob.str());
+        EXPECT_THROW(other.import_model(in, device, config), ov::intel_gpu::GpuPassFingerprintMismatch);
+    }
+
+    // The fingerprint is a private field of the blob and not a caching property: the compiled file of the pass-enabled
+    // compilation is the only blob in the directory, and the enabled/disabled compilations of the same model share it.
+    size_t files = 0;
+    for (const auto& entry : std::filesystem::recursive_directory_iterator(cache_dir.path)) {
+        files += entry.is_regular_file() ? 1 : 0;
+    }
+    EXPECT_EQ(files, 1u) << "the pass fingerprint entered the cache key";
 }

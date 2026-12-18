@@ -8,10 +8,14 @@
 
 #include <gtest/gtest.h>
 
+#include <cstring>
 #include <type_traits>
+#include <vector>
 
 #include "openvino/core/any.hpp"
 #include "openvino/core/node.hpp"
+#include "openvino/core/type/bfloat16.hpp"
+#include "openvino/core/type/float16.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/multiply.hpp"
@@ -177,6 +181,78 @@ TEST(SampleScaleAddProviderLogic, ContentHashIsAStableLiteral) {
     SampleScaleAddProvider a, b;
     EXPECT_EQ(a.content_hash(), b.content_hash());
     EXPECT_EQ(a.content_hash(), std::string("ov-ext-sample-scale-add-v1"));
+}
+
+//
+// HostValue::as_scalar: the host read path of a half precision scalar (a Constant of f16 / bf16 read on the host).
+//
+
+namespace {
+
+template <typename Elem>
+HostValue make_host_value(ov::element::Type type, const std::vector<Elem>& values) {
+    HostValue v;
+    v.type = type;
+    v.bytes.resize(values.size() * sizeof(Elem));
+    std::memcpy(v.bytes.data(), values.data(), v.bytes.size());
+    return v;
+}
+
+}  // namespace
+
+TEST(HostValueAsScalar, ReadsFp16AsFloatAndAsBothHalves) {
+    const std::vector<ov::float16> values{ov::float16(2.5f), ov::float16(-1.25f), ov::float16(0.0f)};
+    const auto v = make_host_value(ov::element::f16, values);
+
+    EXPECT_FLOAT_EQ(v.as_scalar<float>(0), 2.5f);
+    EXPECT_FLOAT_EQ(v.as_scalar<float>(1), -1.25f);
+    EXPECT_FLOAT_EQ(v.as_scalar<float>(2), 0.0f);
+    // The same type is returned bit-exactly.
+    EXPECT_EQ(v.as_scalar<ov::float16>(0).to_bits(), values[0].to_bits());
+    EXPECT_EQ(v.as_scalar<ov::float16>(1).to_bits(), values[1].to_bits());
+    // Widening to bf16 goes through the value, not through the storage bits.
+    EXPECT_FLOAT_EQ(static_cast<float>(v.as_scalar<ov::bfloat16>(0)), 2.5f);
+    EXPECT_FLOAT_EQ(static_cast<float>(v.as_scalar<ov::bfloat16>(1)), -1.25f);
+    // Out of range element of the same buffer.
+    EXPECT_THROW(v.as_scalar<float>(3), ov::Exception);
+}
+
+TEST(HostValueAsScalar, ReadsBf16AsFloatAndAsBothHalves) {
+    const std::vector<ov::bfloat16> values{ov::bfloat16(3.0f), ov::bfloat16(-0.5f), ov::bfloat16(1.0f)};
+    const auto v = make_host_value(ov::element::bf16, values);
+
+    EXPECT_FLOAT_EQ(v.as_scalar<float>(0), 3.0f);
+    EXPECT_FLOAT_EQ(v.as_scalar<float>(1), -0.5f);
+    EXPECT_FLOAT_EQ(v.as_scalar<float>(2), 1.0f);
+    EXPECT_EQ(v.as_scalar<ov::bfloat16>(0).to_bits(), values[0].to_bits());
+    EXPECT_EQ(v.as_scalar<ov::bfloat16>(1).to_bits(), values[1].to_bits());
+    EXPECT_FLOAT_EQ(static_cast<float>(v.as_scalar<ov::float16>(0)), 3.0f);
+    EXPECT_FLOAT_EQ(static_cast<float>(v.as_scalar<ov::float16>(1)), -0.5f);
+    EXPECT_THROW(v.as_scalar<float>(3), ov::Exception);
+}
+
+// The two throw branches of HostValue::as_scalar: the index is out of range of the buffer, and the element type of the
+// buffer is not one the host read path supports (f64: the storage of the f16 buffer below is two bytes per element, so
+// reading it must never silently succeed either).
+TEST(HostValueAsScalar, OutOfRangeAndUnsupportedElementTypeThrow) {
+    const std::vector<ov::float16> values{ov::float16(1.0f), ov::float16(2.0f)};
+    const auto v = make_host_value(ov::element::f16, values);
+    EXPECT_FLOAT_EQ(v.as_scalar<float>(0), 1.0f);
+    EXPECT_FLOAT_EQ(v.as_scalar<float>(1), 2.0f);
+    // Out of range index of a supported type.
+    EXPECT_THROW(v.as_scalar<float>(2), ov::Exception);
+
+    HostValue wrong;
+    wrong.type = ov::element::f32;  // the bytes below are f16 pairs, the type says f32
+    wrong.bytes = v.bytes;
+    EXPECT_THROW(wrong.as_scalar<float>(1), ov::Exception);
+
+    // f64 is not in the supported type list: the unsupported-element-type branch is taken even though the index is valid.
+    const std::vector<double> doubles{1.5, 2.5};
+    const auto f64 = make_host_value(ov::element::f64, doubles);
+    ASSERT_EQ(f64.bytes.size(), 2u * sizeof(double));
+    EXPECT_THROW(f64.as_scalar<double>(0), ov::Exception);
+    EXPECT_THROW(f64.as_scalar<float>(1), ov::Exception);
 }
 
 //
