@@ -391,8 +391,7 @@ std::vector<ov::Extension::Ptr> try_get_extensions(std::shared_ptr<void>& so) {
         // A plugin that does not export any extension entry point is expected: it simply has no extensions. Any other
         // failure comes from the loading itself (e.g. a runtime extension handshake or validation error) and is
         // reported, never silently reduced to "no extensions".
-        static constexpr const char* no_entry_point = "Cannot add extension. Cannot find entry point";
-        if (std::string{e.what()}.find(no_entry_point) == std::string::npos) {
+        if (std::string{e.what()}.find(ov::detail::kNoExtensionEntryPointPrefix) == std::string::npos) {
             throw;
         }
         return {};

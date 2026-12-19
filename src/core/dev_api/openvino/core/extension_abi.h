@@ -26,8 +26,7 @@
  *
  * Re-entrancy: none of the callbacks (`ov_query_runtime_extension`, `ov_create_runtime_extensions`, `get_extension`,
  * `destroy_payload`) may re-enter OpenVINO extension loading, i.e. call `ov::Core::add_extension` /
- * `load_extensions` / `ov::detail::load_runtime_extensions`: the loader holds a non-recursive mutex and rejects
- * re-entrant calls.
+ * `ov::detail::load_extensions`: the loader holds a non-recursive mutex and rejects re-entrant calls.
  */
 
 #pragma once

@@ -1207,26 +1207,20 @@ std::vector<cldnn::event::ptr> SyncInferRequest::prepare_input(const std::string
     // kernel without copying is accepted. The no-copy branches below carry the same check: it decides on the memory the
     // plugin actually binds there (a device tensor that may be shared after the checks).
     if (m_inout_inputs.count(internal_name) != 0) {
-        if (is_temporary_repacked_input) {
-            check_inout_input_is_not_copied(m_inout_inputs, internal_name);
-        }
-        if (convert_needed) {
-            check_inout_input_is_not_copied(m_inout_inputs, internal_name);
-        }
-        if (is_generic_remote) {
-            check_inout_input_is_not_copied(m_inout_inputs, internal_name);
-        } else if (!is_remote_tensor_impl) {
+        // Whether the tensor handed to this function reaches the kernel through a copy.
+        bool would_copy = is_temporary_repacked_input || convert_needed || is_generic_remote;
+        if (!is_generic_remote && !is_remote_tensor_impl) {
             // Host / USM tensor bound directly only when it lands in USM host memory: any other allocation is copied.
             const auto mem_type = engine.detect_usm_allocation_type(user_tensor->data());
             if (is_usm_host_tensor) {
-                if (element_type == ::data_type_for_remote_tensor(element_type) &&
-                    usm_host_ptr->get_impl()->get_original_memory()->get_allocation_type() != cldnn::allocation_type::usm_host) {
-                    check_inout_input_is_not_copied(m_inout_inputs, internal_name);
-                }
-            } else if (element_type != ::data_type_for_remote_tensor(element_type) ||
-                       mem_type != cldnn::allocation_type::usm_host) {
-                check_inout_input_is_not_copied(m_inout_inputs, internal_name);
+                would_copy |= element_type == ::data_type_for_remote_tensor(element_type) &&
+                              usm_host_ptr->get_impl()->get_original_memory()->get_allocation_type() != cldnn::allocation_type::usm_host;
+            } else {
+                would_copy |= element_type != ::data_type_for_remote_tensor(element_type) || mem_type != cldnn::allocation_type::usm_host;
             }
+        }
+        if (would_copy) {
+            check_inout_input_is_not_copied(m_inout_inputs, internal_name);
         }
     }
 

@@ -227,14 +227,13 @@ TEST(extension_registry, failing_binder_leaves_no_partial_residue) {
 
     std::string error;
     EXPECT_EQ(GpuExtensionRegistry::create({a, b}, &error), nullptr);
-    EXPECT_NE(error.find("OpB@ve1"), std::string::npos) << error;
-    EXPECT_NE(error.find("OpA@ve1"), std::string::npos) << error;
+    EXPECT_NE(error.find("injected kernel binding failure"), std::string::npos) << error;
 
     // Without the failing extension the same set binds, so the rejection above is not a false positive.
     auto healthy = GpuExtensionRegistry::create({b});
     ASSERT_NE(healthy, nullptr);
     EXPECT_NE(healthy->find_provider(std::string("OpB@ve1")), nullptr);
-    EXPECT_NE(healthy->find_provider(std::string("OpA@ve1")), nullptr) << "a rejected extension must not be bound";
+    EXPECT_EQ(healthy->find_provider(std::string("OpA@ve1")), nullptr) << "a rejected extension must not be bound";
 }
 
 // R30-7: a pass binder that fails after registering a pass discards that pass and the kernels of the same extension.
@@ -461,8 +460,9 @@ TEST(extension_registry, pass_fingerprint_change_rejects_the_cached_blob) {
         std::istringstream in(blob.str());
         EXPECT_NO_THROW(core.import_model(in, device, config));
     }
-    // The same blob imported by a compilation that does not use the extension passes: the blob carries the fingerprint of
-    // the pass set that produced it, the expected one is empty, so import_model rejects it before any graph is read.
+    // The same blob imported by a compilation that does not use the extension passes: the blob uses layout version 3
+    // (with pass fingerprint), whereas the default config expects version 2, so import_model rejects it before any graph
+    // is read.
     // Note: ov::Plugin wraps plugin exceptions into ov::Exception across the plugin boundary.
     {
         std::istringstream in(blob.str());
@@ -471,8 +471,7 @@ TEST(extension_registry, pass_fingerprint_change_rejects_the_cached_blob) {
             ADD_FAILURE() << "a blob of a pass-enabled compilation was imported without the passes";
         } catch (const ov::Exception& e) {
             const std::string msg = e.what();
-            EXPECT_NE(msg.find("pass fingerprint"), std::string::npos) << msg;
-            EXPECT_NE(msg.find("expected ''"), std::string::npos) << msg;
+            EXPECT_NE(msg.find("Unsupported compatibility descriptor version 3"), std::string::npos) << msg;
         }
     }
     // The same blob imported with a pass-providing extension loaded whose passes are registered in the reversed order: the
@@ -508,4 +507,128 @@ TEST(extension_registry, pass_fingerprint_change_rejects_the_cached_blob) {
         files += entry.is_regular_file() ? 1 : 0;
     }
     EXPECT_EQ(files, 1u) << "the pass fingerprint entered the cache key";
+}
+
+namespace {
+
+// Serialized blob prefix written by CompiledModel::export_model(): ov::CacheMode, then the magic-guarded compatibility
+// descriptor and, only for a version 3 blob, the pass fingerprint. Returns the descriptor layout version, and through
+// `pass_fingerprint` the fingerprint that follows the descriptor (left untouched if the blob has none).
+uint32_t read_blob_header(const std::string& blob, std::string* pass_fingerprint = nullptr) {
+    std::istringstream in(blob);
+    ov::CacheMode cache_mode = ov::CacheMode::OPTIMIZE_SPEED;
+    in.read(reinterpret_cast<char*>(&cache_mode), sizeof(cache_mode));
+    EXPECT_TRUE(in.good()) << "the blob does not start with the cache mode";
+    uint64_t magic = 0;
+    in.read(reinterpret_cast<char*>(&magic), sizeof(magic));
+    EXPECT_EQ(magic, ov::intel_gpu::CompiledModel::runtime_requirements_magic) << "the blob has no compatibility descriptor";
+    uint32_t version = 0;
+    in.read(reinterpret_cast<char*>(&version), sizeof(version));
+    EXPECT_TRUE(in.good());
+    size_t descriptor_size = 0;
+    in.read(reinterpret_cast<char*>(&descriptor_size), sizeof(descriptor_size));
+    std::string descriptor(descriptor_size, '\0');
+    in.read(descriptor.data(), static_cast<std::streamsize>(descriptor_size));
+    EXPECT_TRUE(in.good()) << "the blob ends inside the compatibility descriptor";
+    if (version != ov::intel_gpu::CompiledModel::runtime_requirements_version && pass_fingerprint != nullptr) {
+        size_t fingerprint_size = 0;
+        in.read(reinterpret_cast<char*>(&fingerprint_size), sizeof(fingerprint_size));
+        std::string fingerprint(fingerprint_size, '\0');
+        in.read(fingerprint.data(), static_cast<std::streamsize>(fingerprint_size));
+        EXPECT_TRUE(in.good()) << "the blob ends inside the pass fingerprint";
+        *pass_fingerprint = fingerprint;
+    }
+    return version;
+}
+
+}  // namespace
+
+// The pass fingerprint must not invalidate the blobs of the models that do not use the extension passes: such a
+// compilation keeps writing a v2 blob (the layout every build imports unchanged), while a pass-enabled compilation
+// writes a v3 blob carrying the fingerprint of its pass set, which the imports are checked against.
+TEST(extension_registry, blob_version_follows_the_extension_passes) {
+    ov::Core core;
+    bool has_gpu = false;
+    for (const auto& device : core.get_available_devices()) {
+        has_gpu |= device.rfind("GPU", 0) == 0;
+    }
+    if (!has_gpu) {
+        GTEST_SKIP() << "No GPU device available";
+    }
+
+    Counters counters;
+    auto extension = std::make_shared<MockExtension>(
+        "Op@ve1",
+        "Op",
+        std::vector<std::string>{"pass.first.PRE_GPU_TRANSFORMATIONS"},
+        counters);
+    core.add_extension(extension);
+    const auto registry = GpuExtensionRegistry::create({extension});
+    ASSERT_NE(registry, nullptr);
+    const std::string registered_fingerprint = registry->pass_fingerprint();
+    ASSERT_FALSE(registered_fingerprint.empty()) << "the mock extension does not make the pass fingerprint non-empty";
+
+    const std::string device = tests::get_engine_gpu_device_name();
+    auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, 1024});
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{x}, ov::ParameterVector{x});
+    const ov::AnyMap default_config{ov::hint::inference_precision(ov::element::f32)};
+    const ov::AnyMap passes_config{ov::hint::inference_precision(ov::element::f32),
+                                   ov::internal::enable_runtime_extension_passes(true)};
+
+    // A default compilation exports a v2 blob: no fingerprint field, so the blob keeps the pre-existing layout.
+    std::stringstream default_blob;
+    {
+        auto compiled = core.compile_model(model, device, default_config);
+        EXPECT_FALSE(compiled.get_property(ov::loaded_from_cache));
+        compiled.export_model(default_blob);
+    }
+    std::string default_fingerprint;
+    EXPECT_EQ(read_blob_header(default_blob.str(), &default_fingerprint),
+              ov::intel_gpu::CompiledModel::runtime_requirements_version);
+    EXPECT_EQ(default_fingerprint, "") << "the default blob carries a pass fingerprint";
+
+    // A pass-enabled compilation exports a v3 blob carrying the fingerprint of the compiled pass set.
+    std::stringstream passes_blob;
+    {
+        auto compiled = core.compile_model(model, device, passes_config);
+        EXPECT_FALSE(compiled.get_property(ov::loaded_from_cache));
+        compiled.export_model(passes_blob);
+    }
+    std::string passes_fingerprint;
+    EXPECT_EQ(read_blob_header(passes_blob.str(), &passes_fingerprint),
+              ov::intel_gpu::CompiledModel::runtime_requirements_version_with_pass_fingerprint);
+    EXPECT_EQ(passes_fingerprint, registered_fingerprint);
+
+    // The v2 blob is imported by a default compilation (as before the fingerprint existed) ...
+    {
+        std::istringstream in(default_blob.str());
+        EXPECT_NO_THROW(core.import_model(in, device, default_config));
+    }
+    // ... while the pass-enabled import expects the v3 layout: a v2 blob was not optimized by its passes.
+    {
+        std::istringstream in(default_blob.str());
+        try {
+            core.import_model(in, device, passes_config);
+            ADD_FAILURE() << "a v2 blob was imported by a compilation with the extension passes";
+        } catch (const ov::Exception& e) {
+            const std::string msg = e.what();
+            EXPECT_NE(msg.find("Unsupported compatibility descriptor version 2"), std::string::npos) << msg;
+        }
+    }
+    // The v3 blob is rejected by a default compilation: it was optimized by the extension passes.
+    {
+        std::istringstream in(passes_blob.str());
+        try {
+            core.import_model(in, device, default_config);
+            ADD_FAILURE() << "a v3 blob was imported by a compilation without the extension passes";
+        } catch (const ov::Exception& e) {
+            const std::string msg = e.what();
+            EXPECT_NE(msg.find("Unsupported compatibility descriptor version 3"), std::string::npos) << msg;
+        }
+    }
+    // The matching pass-enabled import accepts the v3 blob once its fingerprint is verified.
+    {
+        std::istringstream in(passes_blob.str());
+        EXPECT_NO_THROW(core.import_model(in, device, passes_config));
+    }
 }

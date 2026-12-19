@@ -34,8 +34,6 @@ private:
     /// @brief Returns the registry snapshot and, through `error`, the reason the snapshot is incomplete (empty on
     /// success); both are read under the same lock.
     std::shared_ptr<const GpuExtensionRegistry> get_extension_registry(std::string* error = nullptr) const;
-    std::string get_extension_registry_error() const;
-    void throw_if_extension_registry_failed() const;
     ExecutionConfig get_config_for_device(const std::string& device_id) const;
 
     std::map<std::string, std::shared_ptr<RemoteContextImpl>> get_default_contexts() const;

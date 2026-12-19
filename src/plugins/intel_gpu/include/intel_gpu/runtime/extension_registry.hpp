@@ -49,10 +49,6 @@ public:
     /// @brief Registers passes for `stage` into an existing manager. Returns true if any pass was registered.
     bool register_passes(ext::GpuPassStage stage, ov::pass::Manager& manager, const ext::GpuPassContext& ctx) const;
 
-    bool has_providers() const {
-        return !m_by_type.empty();
-    }
-
     bool has_passes() const {
         return !m_passes.empty();
     }

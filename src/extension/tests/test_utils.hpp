@@ -23,18 +23,25 @@
 
 namespace ov_ext_test {
 
+inline std::filesystem::path path_from_env_or(const char* env_name, const char* fallback) {
+    if (const char* env = std::getenv(env_name); env != nullptr && *env != '\0') {
+        return std::filesystem::path(env);
+    }
+    return std::filesystem::path(fallback);
+}
+
 inline std::filesystem::path extension_library() {
-    return std::filesystem::path(OV_EXT_LIBRARY_PATH);
+    return path_from_env_or("OV_EXT_LIBRARY_PATH", OV_EXT_LIBRARY_PATH);
 }
 
 /// The sample extension (tests/mocks/sample/sample_extension.cpp): the operation, providers and passes the functional
 /// tests use. It is a test artifact, not the shipped library.
 inline std::filesystem::path sample_library() {
-    return std::filesystem::path(OV_EXT_SAMPLE_LIBRARY_PATH);
+    return path_from_env_or("OV_EXT_SAMPLE_LIBRARY_PATH", OV_EXT_SAMPLE_LIBRARY_PATH);
 }
 
 inline std::filesystem::path mock_library(const std::string& kind_lower) {
-    return std::filesystem::path(OV_EXT_MOCK_DIR) /
+    return path_from_env_or("OV_EXT_MOCK_DIR", OV_EXT_MOCK_DIR) /
            (std::string(OV_EXT_MOCK_PREFIX) + "ov_runtime_ext_mock_" + kind_lower + OV_EXT_MOCK_SUFFIX);
 }
 

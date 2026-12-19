@@ -72,12 +72,6 @@ constexpr const char* kPreReleaseAbiMessage =
     "Cannot load runtime extension: library was built against a pre-release runtime-extension ABI; rebuild against the "
     "current OpenVINO SDK";
 
-/**
- * @brief Prefix of the error of the last resort when a library exports neither runtime extension nor legacy entry
- * points. Callers that treat a non-extension library as benign (a plugin loaded by ov::Core) match on this prefix.
- */
-constexpr const char* kNoExtensionEntryPointPrefix = "Cannot add extension. Cannot find entry point";
-
 }  // namespace
 
 void ov::detail::validate_runtime_extension_info(const OvRuntimeExtensionInfo& info,
@@ -284,7 +278,8 @@ std::vector<ov::Extension::Ptr> RuntimeExtensionLibraryRegistry::load(const std:
     // Phase 2: create the extension objects. The module is pinned, so a failure is cached forever.
     const auto create = reinterpret_cast<ov_create_runtime_extensions_fn>(create_symbol);
     // Caches the error under the pinned module base (it is never retried) and throws it.
-    const auto fail = [&](const std::string& message) -> void {
+    const auto fail = [&](const std::string& what) -> void {
+        const std::string message = "Runtime extension '" + name + "' " + what;
         m_libraries.emplace(base, std::make_pair(std::vector<ov::Extension::Ptr>{}, message));
         OPENVINO_THROW(message);
     };
@@ -293,24 +288,22 @@ std::vector<ov::Extension::Ptr> RuntimeExtensionLibraryRegistry::load(const std:
     payload.struct_size = static_cast<uint32_t>(sizeof(payload));
     const int32_t create_status = create(&payload);
     if (create_status != OV_EXT_STATUS_OK) {
-        fail("Runtime extension '" + name + "' create entry point failed with status " +
-             std::to_string(create_status));
+        fail("create entry point failed with status " + std::to_string(create_status));
     }
     // Everything the library declared is bounded here; only the fields inside the declared size are read.
     if (payload.struct_size < OV_RUNTIME_EXTENSION_PAYLOAD_V1_0_SIZE) {
-        fail("Runtime extension '" + name + "' returned a payload that is too small: " +
-             std::to_string(payload.struct_size) + " < " + std::to_string(OV_RUNTIME_EXTENSION_PAYLOAD_V1_0_SIZE));
+        fail("returned a payload that is too small: " + std::to_string(payload.struct_size) +
+             " < " + std::to_string(OV_RUNTIME_EXTENSION_PAYLOAD_V1_0_SIZE));
     }
     if (payload.struct_size > sizeof(OvRuntimeExtensionPayload)) {
-        fail("Runtime extension '" + name + "' returned a payload of " + std::to_string(payload.struct_size) +
+        fail("returned a payload of " + std::to_string(payload.struct_size) +
              " bytes, larger than the host OvRuntimeExtensionPayload size " +
              std::to_string(sizeof(OvRuntimeExtensionPayload)) +
              ": the library was built against a newer ABI minor version than this OpenVINO supports");
     }
     // A payload without a destroy callback cannot be released: taking it over would leak it inside the library.
     if (payload.extension_payload != nullptr && payload.destroy_payload == nullptr) {
-        fail("Runtime extension '" + name +
-             "' returned a payload without a destroy callback: the payload could never be released");
+        fail("returned a payload without a destroy callback: the payload could never be released");
     }
 
     // The owner releases the payload through destroy_payload: it is destroyed when the last extension object is released
@@ -328,17 +321,16 @@ std::vector<ov::Extension::Ptr> RuntimeExtensionLibraryRegistry::load(const std:
     }
 
     if (payload.reserved != 0) {
-        fail("Runtime extension '" + name + "' returned a non-zero reserved payload field");
+        fail("returned a non-zero reserved payload field");
     }
     // Bound checked before anything is allocated or iterated.
     if (payload.extension_count > OV_RUNTIME_EXTENSION_MAX_COUNT) {
-        fail("Runtime extension '" + name + "' returned " + std::to_string(payload.extension_count) +
-             " extensions, more than the supported maximum of " +
-             std::to_string(OV_RUNTIME_EXTENSION_MAX_COUNT));
+        fail("returned " + std::to_string(payload.extension_count) +
+             " extensions, more than the supported maximum of " + std::to_string(OV_RUNTIME_EXTENSION_MAX_COUNT));
     }
 
     if (payload.extension_count > 0 && (payload.extension_payload == nullptr || payload.get_extension == nullptr)) {
-        fail("Runtime extension '" + name + "' returned an incomplete payload");
+        fail("returned an incomplete payload");
     }
 
     std::vector<ov::Extension::Ptr> so_extensions;
@@ -346,7 +338,7 @@ std::vector<ov::Extension::Ptr> RuntimeExtensionLibraryRegistry::load(const std:
     for (size_t i = 0; i < payload.extension_count; ++i) {
         auto* raw = static_cast<ov::Extension*>(payload.get_extension(payload.extension_payload, i));
         if (raw == nullptr) {
-            fail("Runtime extension '" + name + "' returned a null extension at index " + std::to_string(i));
+            fail("returned a null extension at index " + std::to_string(i));
         }
         ov::Extension::Ptr aliased(payload_owner, raw);
         so_extensions.emplace_back(std::make_shared<ov::detail::SOExtension>(aliased, so));
@@ -362,36 +354,15 @@ RuntimeExtensionLibraryRegistry& runtime_extension_registry() {
     return *registry;
 }
 
-}  // namespace
-
-std::vector<ov::Extension::Ptr> ov::detail::load_runtime_extensions(std::shared_ptr<void>& so) {
-    OPENVINO_ASSERT(so != nullptr, "Cannot load runtime extensions from a null library handle");
-    // Both symbols are resolved here, where the runtime extension entry points are known to be required.
-    void* query_symbol = find_entry(so, OV_RUNTIME_EXTENSION_QUERY_ENTRY_NAME);
-    void* create_symbol = find_entry(so, OV_RUNTIME_EXTENSION_CREATE_ENTRY_NAME);
-    OPENVINO_ASSERT(query_symbol != nullptr && create_symbol != nullptr,
-                    "Library exports an incomplete set of runtime extension entry points ('",
-                    OV_RUNTIME_EXTENSION_QUERY_ENTRY_NAME,
-                    "': ",
-                    query_symbol != nullptr ? "found" : "missing",
-                    ", '",
-                    OV_RUNTIME_EXTENSION_CREATE_ENTRY_NAME,
-                    "': ",
-                    create_symbol != nullptr ? "found" : "missing",
-                    ")");
-    return runtime_extension_registry().load(so, query_symbol, create_symbol);
-}
-
-namespace {
-
 /**
- * @brief A runtime extension library that exports only one of the two entry points, or neither (0).
+ * @brief A runtime extension library that exports both of the two phase entry points, or neither (they are checked
+ * together). A library that exports only one of them is a broken runtime extension library.
  */
 enum class EntryPointState {
-    NONE = 0,
-    PRE_RELEASE_CREATE_ONLY = 1,
-    QUERY_ONLY = 2,
-    TWO_PHASE = 3
+    NONE,
+    PRE_RELEASE_CREATE_ONLY,
+    QUERY_ONLY,
+    TWO_PHASE
 };
 
 /**
@@ -407,8 +378,12 @@ RuntimeExtensionEntryPoints detect_entry_points(const std::shared_ptr<void>& so)
     RuntimeExtensionEntryPoints entries;
     entries.query_symbol = find_entry(so, OV_RUNTIME_EXTENSION_QUERY_ENTRY_NAME);
     entries.create_symbol = find_entry(so, OV_RUNTIME_EXTENSION_CREATE_ENTRY_NAME);
-    entries.state = static_cast<EntryPointState>((entries.query_symbol != nullptr ? 2 : 0) |
-                                                 (entries.create_symbol != nullptr ? 1 : 0));
+    if (entries.query_symbol != nullptr) {
+        entries.state = entries.create_symbol != nullptr ? EntryPointState::TWO_PHASE : EntryPointState::QUERY_ONLY;
+    } else {
+        entries.state =
+            entries.create_symbol != nullptr ? EntryPointState::PRE_RELEASE_CREATE_ONLY : EntryPointState::NONE;
+    }
     return entries;
 }
 

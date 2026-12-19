@@ -286,7 +286,7 @@ TEST(extension_registry, binding_failure_returns_no_registry_and_an_error) {
                         {std::make_shared<TestExtension>(), std::make_shared<TestExtension>()},
                         &error));
     EXPECT_EQ(registry, nullptr);
-    EXPECT_NE(error.find(kProviderId), std::string::npos) << error;
+    EXPECT_NE(error.find("DenseIoCopy"), std::string::npos) << error;
 
     error.clear();
     const auto healthy = ov::intel_gpu::GpuExtensionRegistry::create({std::make_shared<TestExtension>()}, &error);

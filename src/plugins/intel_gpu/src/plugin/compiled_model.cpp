@@ -107,12 +107,16 @@ CompiledModel::CompiledModel(cldnn::BinaryInputBuffer& ib,
                        "(blob produced by an incompatible OpenVINO version).");
     }
 
-    // Unknown descriptor version => on-disk contract we can't parse safely.
+    // Unknown descriptor version => on-disk contract we can't parse safely. Version 3 marks a blob compiled with the
+    // extension passes, so it is also rejected when those passes are not enabled (the graph was optimized by them).
+    const bool pass_fingerprint_in_blob = m_config.get_enable_runtime_extension_passes();
+    const uint32_t expected_requirements_version =
+        pass_fingerprint_in_blob ? runtime_requirements_version_with_pass_fingerprint : runtime_requirements_version;
     uint32_t requirements_version = 0;
     ib >> requirements_version;
-    if (requirements_version != runtime_requirements_version) {
+    if (requirements_version != expected_requirements_version) {
         OPENVINO_THROW("[GPU] Unsupported compatibility descriptor version ", requirements_version,
-                       " in compiled blob (expected ", runtime_requirements_version, ").");
+                       " in compiled blob (expected ", expected_requirements_version, ").");
     }
     ib >> m_runtime_requirements;
 
@@ -127,12 +131,12 @@ CompiledModel::CompiledModel(cldnn::BinaryInputBuffer& ib,
     }
 
     // The pass fingerprint is a private field of the blob (not part of the requirements descriptor): a model optimized by
-    // one set of extension passes is never imported by a run whose pass set differs.
-    ib >> m_pass_fingerprint;
-    {
+    // one set of extension passes is never imported by a run whose pass set differs. It is present only in version 3
+    // blobs, i.e. when the extension passes are enabled (see the version check above).
+    if (pass_fingerprint_in_blob) {
+        ib >> m_pass_fingerprint;
         const auto& ext_registry = m_config.get_extension_registry();
-        const std::string expected_fingerprint =
-            (m_config.get_enable_runtime_extension_passes() && ext_registry) ? ext_registry->pass_fingerprint() : std::string{};
+        const std::string expected_fingerprint = ext_registry ? ext_registry->pass_fingerprint() : std::string{};
         if (m_pass_fingerprint != expected_fingerprint) {
             throw GpuPassFingerprintMismatch(m_pass_fingerprint, expected_fingerprint);
         }
@@ -240,7 +244,7 @@ std::shared_ptr<ov::IAsyncInferRequest> CompiledModel::create_infer_request() co
 //     [ ov::CacheMode ]
 //     [ compatibility-descriptor block:
 //           [ uint64 magic ][ uint32 descriptor layout version ][ descriptor string ] ]
-//     [ pass fingerprint: runtime extension passes that optimized the model (empty if they were not enabled) ]
+//     [ pass fingerprint: only in version 3 blobs, i.e. when the extension passes are enabled ]
 //     [ inputs:  count + per-input  records ]
 //     [ outputs: count + per-output records ]
 //     [ ov::intel_gpu::Graph ]
@@ -259,14 +263,19 @@ void CompiledModel::export_model(std::ostream& model) const {
 
     ob << cldnn::make_data(&cache_mode, sizeof(ov::CacheMode));
 
-    // Compatibility-descriptor block (see blob format above).
+    // Compatibility-descriptor block (see blob format above). The version announces the pass fingerprint that follows
+    // the descriptor; without the extension passes the blob stays a v2 blob, which every build imports unchanged.
+    const bool write_pass_fingerprint = m_config.get_enable_runtime_extension_passes();
     const uint64_t requirements_magic = runtime_requirements_magic;
     ob << requirements_magic;
-    const uint32_t requirements_version = runtime_requirements_version;
+    const uint32_t requirements_version =
+        write_pass_fingerprint ? runtime_requirements_version_with_pass_fingerprint : runtime_requirements_version;
     ob << requirements_version;
     ob << m_runtime_requirements;
     // Private field of the blob, right after the descriptor (see the import side).
-    ob << m_pass_fingerprint;
+    if (write_pass_fingerprint) {
+        ob << m_pass_fingerprint;
+    }
 
     // Inputs
     {

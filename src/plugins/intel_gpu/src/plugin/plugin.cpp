@@ -316,18 +316,6 @@ std::shared_ptr<const GpuExtensionRegistry> Plugin::get_extension_registry(std::
     return m_extension_registry;
 }
 
-void Plugin::throw_if_extension_registry_failed() const {
-    const std::string error = get_extension_registry_error();
-    OPENVINO_ASSERT(error.empty(), "[GPU] Runtime extension binding failed: ", error);
-}
-
-std::string Plugin::get_extension_registry_error() const {
-    // Builds the snapshot first, so that a failure is recorded even if nothing asked for the registry before.
-    get_extension_registry();
-    std::lock_guard<std::mutex> lock(m_extension_registry_mutex);
-    return m_extension_registry_error;
-}
-
 ExecutionConfig Plugin::get_config_for_device(const std::string& device_id) const {
     ExecutionConfig config = m_configs_map.at(device_id);
     std::string extension_registry_error;

@@ -12,6 +12,12 @@
 namespace ov {
 namespace detail {
 
+/**
+ * @brief Prefix of the error of the last resort when a library exports neither runtime extension nor legacy entry
+ * points. Callers that treat a non-extension library as benign (a plugin loaded by ov::Core) match on this prefix.
+ */
+inline constexpr const char* kNoExtensionEntryPointPrefix = "Cannot add extension. Cannot find entry point";
+
 class OPENVINO_API SOExtension : public Extension {
 public:
     virtual ~SOExtension() override;
@@ -57,14 +63,6 @@ OPENVINO_API void validate_runtime_extension_info(const OvRuntimeExtensionInfo& 
  * `ov_create_runtime_extensions` are executed at most once per process and module, and the library is pinned for the
  * process lifetime (never unloaded).
  * @throws ov::Exception if the entry points are incomplete or the handshake fails.
- */
-OPENVINO_API std::vector<Extension::Ptr> load_runtime_extensions(std::shared_ptr<void>& so);
-
-/**
- * @brief Loads extensions from a library. Runtime extension libraries go through the two-phase handshake and any
- * failure is reported; otherwise the legacy `create_extensions` entry is used.
- * @throws ov::Exception with e.g. "Cannot find entry point to the extension library" if the library exports neither
- * the runtime extension entry points nor `create_extensions`.
  */
 OPENVINO_API std::vector<Extension::Ptr> load_extensions(std::shared_ptr<void>& so);
 

@@ -267,7 +267,6 @@ TEST(RuntimeExtensionHandshake, IncompleteEntryPointsAreRejectedWithATargetedDia
         EXPECT_NE(msg.find(OV_RUNTIME_EXTENSION_CREATE_ENTRY_NAME), std::string::npos) << msg;
         EXPECT_EQ(msg.find("Cannot find entry point"), std::string::npos) << msg;
     }
-    EXPECT_THROW(ov::detail::load_runtime_extensions(query_only), ov::Exception);
     EXPECT_THROW(ov::detail::load_extensions(query_only), ov::Exception);
 }
 
@@ -284,7 +283,7 @@ TEST(RuntimeExtensionHandshake, PhaseOneFailuresNeverCallCreate) {
             const auto path = mock_library(kind);
             auto so = ov::util::load_shared_object(path);
             const int destroyed_before = destroy_count(so);
-            EXPECT_THROW(ov::detail::load_runtime_extensions(so), ov::Exception);
+            EXPECT_THROW(ov::detail::load_extensions(so), ov::Exception);
             EXPECT_EQ(create_calls(so), 0u) << "phase 2 must never run after a phase 1 failure";
             EXPECT_EQ(destroy_count(so), destroyed_before);
             // load_extensions() must not fall back to the legacy entry point for a runtime extension library.
@@ -339,8 +338,7 @@ TEST(RuntimeExtensionHandshake, PrevReleaseInfoMatchesOnlyAPrevReleaseHost) {
 
 TEST(RuntimeExtensionHandshake, LegacyEntryFallback) {
     auto so = ov::util::load_shared_object(mock_library("legacy"));
-    // Only the legacy create_extensions entry point: the runtime extension path refuses it, the legacy loader takes it.
-    EXPECT_THROW(ov::detail::load_runtime_extensions(so), ov::Exception);
+    // Only the legacy create_extensions entry point: it is taken as a legacy library, never as a runtime extension.
     std::vector<ov::Extension::Ptr> exts;
     EXPECT_NO_THROW(exts = ov::detail::load_extensions(so));
     EXPECT_EQ(exts.size(), 1u);
@@ -419,12 +417,12 @@ TEST(RuntimeExtensionRegistry, ConcurrentLoadsCreateOnce) {
 
 TEST(RuntimeExtensionRegistry, FailureAfterThePinIsCachedAndNeverRetried) {
     auto so = ov::util::load_shared_object(mock_library("create_fail"));
-    EXPECT_THROW(ov::detail::load_runtime_extensions(so), ov::Exception);
+    EXPECT_THROW(ov::detail::load_extensions(so), ov::Exception);
     EXPECT_EQ(create_calls(so), 1u);
 
     // Every later load of the same (pinned) module reports the cached error without calling phase 2 again.
     for (int i = 0; i < 3; ++i) {
-        EXPECT_THROW(ov::detail::load_runtime_extensions(so), ov::Exception);
+        EXPECT_THROW(ov::detail::load_extensions(so), ov::Exception);
         ov::Core core;
         EXPECT_THROW(core.add_extension(mock_library("create_fail")), ov::Exception);
     }

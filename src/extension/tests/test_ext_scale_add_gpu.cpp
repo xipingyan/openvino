@@ -624,7 +624,7 @@ TEST_F(SampleScaleAddGpu, PassFingerprintVariantCacheIsNotShared) {
     CacheSnapshot first;
     {
         ov::Core core_a;
-        core_a.add_extension(std::filesystem::path(OV_EXT_SAMPLE_A_PATH));
+        core_a.add_extension(ov_ext_test::path_from_env_or("OV_EXT_SAMPLE_A_PATH", OV_EXT_SAMPLE_A_PATH));
         auto compiled_a = core_a.compile_model(model, "GPU", config);
         EXPECT_FALSE(compiled_a.get_property(ov::loaded_from_cache));
         EXPECT_EQ(count_layer_type(compiled_a, "SampleScaleAdd"), 1u);
@@ -636,7 +636,7 @@ TEST_F(SampleScaleAddGpu, PassFingerprintVariantCacheIsNotShared) {
     CacheSnapshot second;
     {
         ov::Core core_b;
-        core_b.add_extension(std::filesystem::path(OV_EXT_SAMPLE_B_PATH));
+        core_b.add_extension(ov_ext_test::path_from_env_or("OV_EXT_SAMPLE_B_PATH", OV_EXT_SAMPLE_B_PATH));
         auto compiled_b = core_b.compile_model(model, "GPU", config);
         // The ordered pass set of B is another pass set: the blob written by A is not imported.
         EXPECT_FALSE(compiled_b.get_property(ov::loaded_from_cache))
@@ -657,7 +657,7 @@ TEST_F(SampleScaleAddGpu, PassFingerprintVariantCacheIsNotShared) {
 
         // The same variant, a fresh Core: its own blob is the current content of the file, so it is imported.
         ov::Core core_b_again;
-        core_b_again.add_extension(std::filesystem::path(OV_EXT_SAMPLE_B_PATH));
+        core_b_again.add_extension(ov_ext_test::path_from_env_or("OV_EXT_SAMPLE_B_PATH", OV_EXT_SAMPLE_B_PATH));
         auto compiled_b_again = core_b_again.compile_model(model, "GPU", config);
         EXPECT_TRUE(compiled_b_again.get_property(ov::loaded_from_cache))
             << "the blob right after the compilation of B must be the blob of B";
@@ -668,7 +668,7 @@ TEST_F(SampleScaleAddGpu, PassFingerprintVariantCacheIsNotShared) {
     // Variant A again: the file now carries the fingerprint of B, so A's blob was overwritten - the mismatch makes A
     // recompile instead of importing B's blob.
     ov::Core core_a_again;
-    core_a_again.add_extension(std::filesystem::path(OV_EXT_SAMPLE_A_PATH));
+    core_a_again.add_extension(ov_ext_test::path_from_env_or("OV_EXT_SAMPLE_A_PATH", OV_EXT_SAMPLE_A_PATH));
     auto compiled_a_again = core_a_again.compile_model(model, "GPU", config);
     EXPECT_FALSE(compiled_a_again.get_property(ov::loaded_from_cache))
         << "a model optimized by P2 -> P1 was served for a run that registers P1 -> P2";
@@ -682,7 +682,7 @@ TEST_F(SampleScaleAddGpu, PassFingerprintVariantCacheIsNotShared) {
 
     // And A's own blob now serves A.
     ov::Core core_a_once_more;
-    core_a_once_more.add_extension(std::filesystem::path(OV_EXT_SAMPLE_A_PATH));
+    core_a_once_more.add_extension(ov_ext_test::path_from_env_or("OV_EXT_SAMPLE_A_PATH", OV_EXT_SAMPLE_A_PATH));
     auto compiled_a_once_more = core_a_once_more.compile_model(model, "GPU", config);
     EXPECT_TRUE(compiled_a_once_more.get_property(ov::loaded_from_cache));
 }
