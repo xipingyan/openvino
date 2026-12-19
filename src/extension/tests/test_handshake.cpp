@@ -2,9 +2,18 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-// UT-1: C ABI handshake and version window.
+// UT-1: two-phase C ABI handshake, phase 1 validation and the process-wide runtime extension library registry.
 
 #include <gtest/gtest.h>
+
+#include <atomic>
+#include <string>
+#include <thread>
+#include <vector>
+
+#ifndef _WIN32
+#    include <dlfcn.h>
+#endif
 
 #include "openvino/core/except.hpp"
 #include "openvino/core/so_extension.hpp"
@@ -17,198 +26,298 @@ namespace {
 
 using ov_ext_test::mock_library;
 
-OvRuntimeExtensionManifest make_valid_manifest() {
-    static int dummy = 0;
-    OvRuntimeExtensionManifest m{};
-    m.struct_size = sizeof(m);
-    m.abi_major = OV_RUNTIME_EXTENSION_ABI_MAJOR;
-    m.abi_minor = OV_RUNTIME_EXTENSION_ABI_MINOR;
-    m.ov_version_major = OPENVINO_VERSION_MAJOR;
-    m.ov_version_minor = OPENVINO_VERSION_MINOR;
-    m.ov_version_patch = OPENVINO_VERSION_PATCH;
-    m.toolchain_abi_flags = ov_runtime_extension_current_toolchain_flags();
-    m.extension_name = "test";
-    m.extension_version = "0";
-    m.extension_payload = &dummy;
-    m.extension_count = 0;
-    return m;
+constexpr const char* kPreReleaseAbiMessage = "pre-release runtime-extension ABI";
+
+OvRuntimeExtensionInfo make_valid_info() {
+    OvRuntimeExtensionInfo info{};
+    info.struct_size = sizeof(info);
+    info.abi_major = OV_RUNTIME_EXTENSION_ABI_MAJOR;
+    info.abi_minor = OV_RUNTIME_EXTENSION_ABI_MINOR;
+    info.ov_version_major = OPENVINO_VERSION_MAJOR;
+    info.ov_version_minor = OPENVINO_VERSION_MINOR;
+    info.ov_version_patch = OPENVINO_VERSION_PATCH;
+    info.toolchain_abi_flags = ov_runtime_extension_current_toolchain_flags();
+    info.capability_flags = OV_EXT_CAP_OPS;
+    info.extension_name = "test";
+    info.extension_version = "0";
+    return info;
 }
 
-void validate(const OvRuntimeExtensionManifest& m, uint32_t prev_major = 0, uint32_t prev_minor = 0) {
-    ov::detail::validate_runtime_extension_manifest(m,
-                                                    OV_RUNTIME_EXTENSION_ABI_MAJOR,
-                                                    OV_RUNTIME_EXTENSION_ABI_MINOR,
-                                                    OPENVINO_VERSION_MAJOR,
-                                                    OPENVINO_VERSION_MINOR,
-                                                    prev_major,
-                                                    prev_minor,
-                                                    ov_runtime_extension_current_toolchain_flags());
+void validate(const OvRuntimeExtensionInfo& info, uint32_t host_major = OPENVINO_VERSION_MAJOR) {
+    ov::detail::validate_runtime_extension_info(info,
+                                                OV_RUNTIME_EXTENSION_ABI_MAJOR,
+                                                OV_RUNTIME_EXTENSION_ABI_MINOR,
+                                                host_major,
+                                                OPENVINO_VERSION_MINOR,
+                                                ov_runtime_extension_current_toolchain_flags());
+}
+
+/// A symbol of the mock library, e.g. its phase 2 call counter.
+template <typename Fn>
+Fn mock_function(const std::shared_ptr<void>& so, const char* name) {
+    return reinterpret_cast<Fn>(ov::util::get_symbol(so, name));
+}
+
+uint32_t create_calls(const std::shared_ptr<void>& so) {
+    return mock_function<uint32_t (*)()>(so, "ov_runtime_ext_mock_create_calls")();
 }
 
 int destroy_count(const std::shared_ptr<void>& so) {
-    using Fn = int (*)();
-    return reinterpret_cast<Fn>(ov::util::get_symbol(so, "ov_runtime_ext_mock_destroy_count"))();
+    return mock_function<int (*)()>(so, "ov_runtime_ext_mock_destroy_count")();
+}
+
+/// Asserts that the library at path is already loaded and pinned (no handle is needed to keep it loaded).
+void expect_pinned(const std::filesystem::path& path) {
+#ifndef _WIN32
+    void* probe = dlopen(path.c_str(), RTLD_NOLOAD | RTLD_NOW);
+    // dlerror() consumes the error: it must be called once, before it is used.
+    const char* err = dlerror();
+    EXPECT_NE(probe, nullptr) << path << " is not pinned: " << (err ? err : "");
+    if (probe != nullptr) {
+        dlclose(probe);
+    }
+#else
+    (void)path;
+#endif
+}
+
+/// Asserts that no reference to the library at path is held any more, i.e. it is not pinned.
+void expect_not_pinned(const std::filesystem::path& path) {
+#ifndef _WIN32
+    void* probe = dlopen(path.c_str(), RTLD_NOLOAD | RTLD_NOW);
+    EXPECT_EQ(probe, nullptr) << path << " is pinned, but it was never accepted";
+    if (probe != nullptr) {
+        dlclose(probe);
+    }
+#else
+    (void)path;
+#endif
 }
 
 }  // namespace
 
 TEST(RuntimeExtensionHandshake, ValidateCurrentVersion) {
-    EXPECT_NO_THROW(validate(make_valid_manifest()));
-}
-
-TEST(RuntimeExtensionHandshake, ValidatePrevReleaseWindowOnlyWhenEnabled) {
-    auto m = make_valid_manifest();
-    m.ov_version_minor = OPENVINO_VERSION_MINOR + 7;  // pretend the extension was built for another release
-    EXPECT_THROW(validate(m), ov::Exception);         // window disabled by default
-    EXPECT_NO_THROW(validate(m, OPENVINO_VERSION_MAJOR, OPENVINO_VERSION_MINOR + 7));
+    EXPECT_NO_THROW(validate(make_valid_info()));
 }
 
 TEST(RuntimeExtensionHandshake, ValidateRejectsOtherVersions) {
-    auto older = make_valid_manifest();
+    auto older = make_valid_info();
     older.ov_version_major -= 2;
-    EXPECT_THROW(validate(older, OPENVINO_VERSION_MAJOR - 1, 0), ov::Exception);
-    auto newer = make_valid_manifest();
-    newer.ov_version_major += 1;
-    EXPECT_THROW(validate(newer, OPENVINO_VERSION_MAJOR - 1, 0), ov::Exception);
+    EXPECT_THROW(validate(older, OPENVINO_VERSION_MAJOR - 1), ov::Exception);
+    auto newer = make_valid_info();
+    newer.ov_version_minor += 7;  // pretend the extension was built for another release
+    EXPECT_THROW(validate(newer), ov::Exception);
+    try {
+        validate(newer);
+        FAIL() << "an extension built for another release must be rejected";
+    } catch (const ov::Exception& e) {
+        const std::string msg = e.what();
+        EXPECT_NE(msg.find("was built for OpenVINO"), std::string::npos) << msg;
+        EXPECT_NE(msg.find("Rebuild the extension"), std::string::npos) << msg;
+    }
 }
 
 TEST(RuntimeExtensionHandshake, ValidateRejectsAbiAndToolchainMismatch) {
-    auto abi_major = make_valid_manifest();
+    auto abi_major = make_valid_info();
     abi_major.abi_major += 1;
     EXPECT_THROW(validate(abi_major), ov::Exception);
-    auto abi_minor = make_valid_manifest();
+    auto abi_minor = make_valid_info();
     abi_minor.abi_minor += 1;
     EXPECT_THROW(validate(abi_minor), ov::Exception);
-    auto toolchain = make_valid_manifest();
+    auto toolchain = make_valid_info();
     toolchain.toolchain_abi_flags ^= OV_EXT_TOOLCHAIN_CXX11_ABI_MASK;
     EXPECT_THROW(validate(toolchain), ov::Exception);
+    try {
+        validate(toolchain);
+        FAIL() << "an extension built with an incompatible toolchain must be rejected";
+    } catch (const ov::Exception& e) {
+        const std::string msg = e.what();
+        EXPECT_NE(msg.find("incompatible C++ toolchain"), std::string::npos) << msg;
+        EXPECT_NE(msg.find("test"), std::string::npos) << msg;
+    }
+    try {
+        validate(abi_major);
+        FAIL() << "an extension built against another ABI major must be rejected";
+    } catch (const ov::Exception& e) {
+        const std::string msg = e.what();
+        EXPECT_NE(msg.find("is not supported by OpenVINO C ABI"), std::string::npos) << msg;
+    }
 }
 
 TEST(RuntimeExtensionHandshake, ValidateDoesNotReadPointersOfOtherAbiMajor) {
     // A different ABI major may change the layout: the string pointers must not be dereferenced before the check.
-    auto m = make_valid_manifest();
-    m.abi_major += 1;
-    m.extension_name = reinterpret_cast<const char*>(0x10);
-    m.extension_version = reinterpret_cast<const char*>(0x10);
-    EXPECT_THROW(validate(m), ov::Exception);
+    auto info = make_valid_info();
+    info.abi_major += 1;
+    info.extension_name = reinterpret_cast<const char*>(0x10);
+    info.extension_version = reinterpret_cast<const char*>(0x10);
+    EXPECT_THROW(validate(info), ov::Exception);
 }
 
-TEST(RuntimeExtensionHandshake, ManifestSizeOfAbi1_0IsFrozen) {
-    // New fields are appended after destroy_payload by later minor versions; the ABI 1.0 size must not follow them.
-    constexpr size_t kSizeOfV1_0 =
-        offsetof(OvRuntimeExtensionManifest, destroy_payload) + sizeof(ov_runtime_extension_destroy_fn);
-    EXPECT_EQ(OV_RUNTIME_EXTENSION_MANIFEST_V1_0_SIZE, kSizeOfV1_0);
-    EXPECT_LE(OV_RUNTIME_EXTENSION_MANIFEST_V1_0_SIZE, sizeof(OvRuntimeExtensionManifest));
+TEST(RuntimeExtensionHandshake, ValidateRejectsMissingOrEmptyIdentity) {
+    auto small = make_valid_info();
+    small.struct_size = 16;
+    EXPECT_THROW(validate(small), ov::Exception);
+    try {
+        validate(small);
+        FAIL() << "an info smaller than the frozen prefix must be rejected";
+    } catch (const ov::Exception& e) {
+        EXPECT_NE(std::string(e.what()).find("is too small"), std::string::npos) << e.what();
+    }
+    auto prefix_only = make_valid_info();
+    prefix_only.struct_size = OV_RUNTIME_EXTENSION_INFO_PREFIX_SIZE;
+    try {
+        validate(prefix_only);
+        FAIL() << "the name/version are beyond the declared size";
+    } catch (const ov::Exception& e) {
+        const std::string msg = e.what();
+        EXPECT_NE(msg.find("is too small for ABI"), std::string::npos) << msg;
+    }
+    auto no_name = make_valid_info();
+    no_name.extension_name = nullptr;
+    EXPECT_THROW(validate(no_name), ov::Exception);
+    auto empty_version = make_valid_info();
+    empty_version.extension_version = "";
+    EXPECT_THROW(validate(empty_version), ov::Exception);
+    try {
+        validate(empty_version);
+        FAIL() << "an empty version must be rejected";
+    } catch (const ov::Exception& e) {
+        EXPECT_NE(std::string(e.what()).find("empty name or version"), std::string::npos) << e.what();
+    }
 }
 
-// The entry point generated by OPENVINO_CREATE_RUNTIME_EXTENSIONS writes back min(host size, own size) and never
-// accepts a manifest smaller than ABI 1.0 (the "pair" test library is built with the macro).
-TEST(RuntimeExtensionHandshake, GeneratedEntryPointHonoursTheHostManifestSize) {
+TEST(RuntimeExtensionHandshake, Abi1_0SizesAreFrozen) {
+    // New fields are appended after the ABI 1.0 ones; the frozen prefix and the ABI 1.0 sizes must not follow them.
+    EXPECT_EQ(OV_RUNTIME_EXTENSION_INFO_PREFIX_SIZE, 24u);
+    EXPECT_EQ(OV_RUNTIME_EXTENSION_INFO_PREFIX_SIZE, offsetof(OvRuntimeExtensionInfo, ov_version_patch) + 4u);
+    EXPECT_EQ(OV_RUNTIME_EXTENSION_INFO_V1_0_SIZE, sizeof(OvRuntimeExtensionInfo));
+    EXPECT_EQ(OV_RUNTIME_EXTENSION_PAYLOAD_V1_0_SIZE,
+              offsetof(OvRuntimeExtensionPayload, destroy_payload) + sizeof(ov_runtime_extension_destroy_fn));
+    EXPECT_LE(OV_RUNTIME_EXTENSION_PAYLOAD_V1_0_SIZE, sizeof(OvRuntimeExtensionPayload));
+}
+
+// The entry points generated by OPENVINO_RUNTIME_EXTENSION_ENTRY (the "pair" test library is built with the macro).
+TEST(RuntimeExtensionHandshake, GeneratedQueryHonoursTheHostInfoSize) {
     auto so = ov::util::load_shared_object(mock_library("pair"));
-    auto entry =
-        reinterpret_cast<ov_create_runtime_extensions_fn>(ov::util::get_symbol(so, OV_RUNTIME_EXTENSION_ENTRY_NAME));
+    auto query = mock_function<ov_query_runtime_extension_fn>(so, OV_RUNTIME_EXTENSION_QUERY_ENTRY_NAME);
+
+    const auto call = [&](uint32_t host_size, uint32_t& written, OvRuntimeExtensionInfo& info) {
+        info = {};
+        info.struct_size = host_size;
+        const auto status = query(&info);
+        written = info.struct_size;
+        return status;
+    };
+
+    uint32_t written = 0;
+    OvRuntimeExtensionInfo info{};
+    EXPECT_EQ(call(OV_RUNTIME_EXTENSION_INFO_PREFIX_SIZE, written, info), OV_EXT_STATUS_OK);
+    EXPECT_EQ(written, OV_RUNTIME_EXTENSION_INFO_PREFIX_SIZE);
+    EXPECT_EQ(info.abi_major, OV_RUNTIME_EXTENSION_ABI_MAJOR);
+    EXPECT_EQ(call(static_cast<uint32_t>(sizeof(OvRuntimeExtensionInfo)) + 64, written, info), OV_EXT_STATUS_OK);
+    EXPECT_EQ(written, sizeof(OvRuntimeExtensionInfo));
+    EXPECT_STREQ(info.extension_name, "test_pair_extension");
+    EXPECT_EQ(call(OV_RUNTIME_EXTENSION_INFO_PREFIX_SIZE - 1, written, info), OV_EXT_STATUS_STRUCT_SIZE_TOO_SMALL);
+}
+
+TEST(RuntimeExtensionHandshake, GeneratedCreateHonoursTheHostPayloadSize) {
+    auto so = ov::util::load_shared_object(mock_library("pair"));
+    auto create = mock_function<ov_create_runtime_extensions_fn>(so, OV_RUNTIME_EXTENSION_CREATE_ENTRY_NAME);
 
     const auto call = [&](uint32_t host_size, uint32_t& written) {
-        OvRuntimeExtensionManifest m{};
-        m.struct_size = host_size;
-        const auto status = entry(&m);
-        written = m.struct_size;
-        if (status == OV_EXT_STATUS_OK) {
-            m.destroy_payload(m.extension_payload);
+        OvRuntimeExtensionPayload payload{};
+        payload.struct_size = host_size;
+        const auto status = create(&payload);
+        written = payload.struct_size;
+        if (status == OV_EXT_STATUS_OK && payload.destroy_payload) {
+            payload.destroy_payload(payload.extension_payload);
         }
         return status;
     };
 
     uint32_t written = 0;
-    EXPECT_EQ(call(OV_RUNTIME_EXTENSION_MANIFEST_V1_0_SIZE, written), OV_EXT_STATUS_OK);
-    EXPECT_EQ(written, OV_RUNTIME_EXTENSION_MANIFEST_V1_0_SIZE);
-    EXPECT_EQ(call(static_cast<uint32_t>(sizeof(OvRuntimeExtensionManifest)) + 64, written), OV_EXT_STATUS_OK);
-    EXPECT_EQ(written, sizeof(OvRuntimeExtensionManifest));
-    EXPECT_EQ(call(OV_RUNTIME_EXTENSION_MANIFEST_V1_0_SIZE - 1, written), OV_EXT_STATUS_STRUCT_SIZE_TOO_SMALL);
+    EXPECT_EQ(call(OV_RUNTIME_EXTENSION_PAYLOAD_V1_0_SIZE, written), OV_EXT_STATUS_OK);
+    EXPECT_EQ(written, OV_RUNTIME_EXTENSION_PAYLOAD_V1_0_SIZE);
+    EXPECT_EQ(call(static_cast<uint32_t>(sizeof(OvRuntimeExtensionPayload)) + 64, written), OV_EXT_STATUS_OK);
+    EXPECT_EQ(written, sizeof(OvRuntimeExtensionPayload));
+    EXPECT_EQ(call(OV_RUNTIME_EXTENSION_PAYLOAD_V1_0_SIZE - 1, written), OV_EXT_STATUS_STRUCT_SIZE_TOO_SMALL);
 }
 
-TEST(RuntimeExtensionHandshake, ValidateRejectsIncompletePayload) {
-    auto m = make_valid_manifest();
-    m.extension_count = 1;  // but no get_extension / destroy_payload
-    EXPECT_THROW(validate(m), ov::Exception);
-    auto small = make_valid_manifest();
-    small.struct_size = 16;
-    EXPECT_THROW(validate(small), ov::Exception);
-}
-
-TEST(RuntimeExtensionHandshake, MockOkLoadsAndDestroysPayloadOnce) {
-    auto so = ov::util::load_shared_object(mock_library("ok"));
-    ASSERT_TRUE(ov::detail::has_runtime_extension_entry(so));
-    const int before = destroy_count(so);
-    {
-        auto exts = ov::detail::load_runtime_extensions(so);
-        EXPECT_EQ(exts.size(), 1u);
+TEST(RuntimeExtensionHandshake, IncompleteEntryPointsAreRejectedWithATargetedDiagnostic) {
+    auto pre_release = ov::util::load_shared_object(mock_library("pre_release_create_only"));
+    EXPECT_TRUE(ov::detail::has_runtime_extension_entry(pre_release));
+    try {
+        ov::detail::load_extensions(pre_release);
+        FAIL() << "a create-only library must be rejected";
+    } catch (const ov::Exception& e) {
+        const std::string msg = e.what();
+        EXPECT_NE(msg.find(kPreReleaseAbiMessage), std::string::npos) << msg;
+        EXPECT_EQ(msg.find("Cannot find entry point"), std::string::npos) << msg;
     }
-    EXPECT_EQ(destroy_count(so), before + 1);
+    // Never pinned, never created, so no extension can be created twice later.
+    EXPECT_EQ(create_calls(pre_release), 0u);
+
+    auto query_only = ov::util::load_shared_object(mock_library("query_only"));
+    EXPECT_TRUE(ov::detail::has_runtime_extension_entry(query_only));
+    EXPECT_THROW(ov::detail::load_runtime_extensions(query_only), ov::Exception);
+    EXPECT_THROW(ov::detail::load_extensions(query_only), ov::Exception);
 }
 
-TEST(RuntimeExtensionHandshake, MockFailuresAreReportedAndPayloadIsReleased) {
-    for (const auto* kind :
-         {"ov_next_minor", "ov_prev_major", "ov_prev_release", "abi_major", "abi_minor", "toolchain"}) {
+TEST(RuntimeExtensionHandshake, PhaseOneFailuresNeverCallCreate) {
+    for (const auto* kind : {"ov_next_minor",
+                             "ov_prev_major",
+                             "ov_prev_release",
+                             "abi_major",
+                             "abi_minor",
+                             "toolchain",
+                             "small_struct"}) {
         SCOPED_TRACE(kind);
-        auto so = ov::util::load_shared_object(mock_library(kind));
-        const int before = destroy_count(so);
-        EXPECT_THROW(ov::detail::load_runtime_extensions(so), ov::Exception);
-        EXPECT_EQ(destroy_count(so), before + 1) << "payload must be destroyed when the handshake fails";
-        // load_extensions() must not fall back to the legacy entry point for a runtime extension library.
-        EXPECT_THROW(ov::detail::load_extensions(so), ov::Exception);
-    }
-}
-
-TEST(RuntimeExtensionHandshake, MockSmallStructAndEntryErrorNeverTouchPayload) {
-    for (const auto* kind : {"small_struct", "entry_error"}) {
-        SCOPED_TRACE(kind);
-        auto so = ov::util::load_shared_object(mock_library(kind));
-        const int before = destroy_count(so);
-        EXPECT_THROW(ov::detail::load_runtime_extensions(so), ov::Exception);
-        EXPECT_EQ(destroy_count(so), before);
+        {
+            const auto path = mock_library(kind);
+            auto so = ov::util::load_shared_object(path);
+            const int destroyed_before = destroy_count(so);
+            EXPECT_THROW(ov::detail::load_runtime_extensions(so), ov::Exception);
+            EXPECT_EQ(create_calls(so), 0u) << "phase 2 must never run after a phase 1 failure";
+            EXPECT_EQ(destroy_count(so), destroyed_before);
+            // load_extensions() must not fall back to the legacy entry point for a runtime extension library.
+            EXPECT_THROW(ov::detail::load_extensions(so), ov::Exception);
+        }
+        // No handle is left: a library rejected in phase 1 must be unloaded, never pinned.
+        expect_not_pinned(mock_library(kind));
     }
 }
 
 // N1-d: the library built for the previous release (N-1) and the one built for this release are never mixed: the
-// version window is closed by default, whichever release is the host.
+// version window is closed, whichever release is the host.
 namespace {
 
-/// A manifest read from a mock library; the library stays loaded until the destructor releases the payload.
-struct LoadedManifest {
-    explicit LoadedManifest(const char* mock_kind) : so(ov::util::load_shared_object(mock_library(mock_kind))) {
-        auto entry = reinterpret_cast<ov_create_runtime_extensions_fn>(
-            ov::util::get_symbol(so, OV_RUNTIME_EXTENSION_ENTRY_NAME));
-        manifest.struct_size = sizeof(manifest);
-        EXPECT_EQ(entry(&manifest), OV_EXT_STATUS_OK);
-    }
-    ~LoadedManifest() {
-        if (manifest.destroy_payload) {
-            manifest.destroy_payload(manifest.extension_payload);
-        }
+/// The phase 1 result of a mock library; the library stays loaded until the destructor.
+struct LoadedInfo {
+    explicit LoadedInfo(const char* mock_kind) : so(ov::util::load_shared_object(mock_library(mock_kind))) {
+        auto query = mock_function<ov_query_runtime_extension_fn>(so, OV_RUNTIME_EXTENSION_QUERY_ENTRY_NAME);
+        info.struct_size = sizeof(info);
+        EXPECT_EQ(query(&info), OV_EXT_STATUS_OK);
     }
     std::shared_ptr<void> so;
-    OvRuntimeExtensionManifest manifest{};
+    OvRuntimeExtensionInfo info{};
 };
 
-void validate_as_host(const OvRuntimeExtensionManifest& m, uint32_t host_major, uint32_t host_minor) {
-    ov::detail::validate_runtime_extension_manifest(m,
-                                                    OV_RUNTIME_EXTENSION_ABI_MAJOR,
-                                                    OV_RUNTIME_EXTENSION_ABI_MINOR,
-                                                    host_major,
-                                                    host_minor,
-                                                    0,
-                                                    0,
-                                                    ov_runtime_extension_current_toolchain_flags());
+void validate_as_host(const OvRuntimeExtensionInfo& info, uint32_t host_major, uint32_t host_minor) {
+    ov::detail::validate_runtime_extension_info(info,
+                                                OV_RUNTIME_EXTENSION_ABI_MAJOR,
+                                                OV_RUNTIME_EXTENSION_ABI_MINOR,
+                                                host_major,
+                                                host_minor,
+                                                ov_runtime_extension_current_toolchain_flags());
 }
 
 }  // namespace
 
-TEST(RuntimeExtensionHandshake, PrevReleaseManifestMatchesOnlyAPrevReleaseHost) {
-    LoadedManifest prev_library("ov_prev_release");
-    LoadedManifest current_library("ok");
-    const auto& prev = prev_library.manifest;
-    const auto& current = current_library.manifest;
+TEST(RuntimeExtensionHandshake, PrevReleaseInfoMatchesOnlyAPrevReleaseHost) {
+    LoadedInfo prev_library("ov_prev_release");
+    LoadedInfo current_library("ok");
+    const auto& prev = prev_library.info;
+    const auto& current = current_library.info;
     EXPECT_EQ(prev.ov_version_major, static_cast<uint32_t>(OV_EXT_PREV_RELEASE_MAJOR));
     EXPECT_EQ(prev.ov_version_minor, static_cast<uint32_t>(OV_EXT_PREV_RELEASE_MINOR));
 
@@ -245,4 +354,146 @@ TEST(RuntimeExtensionHandshake, RealExtensionDuplicateLoadIsIdempotent) {
     ov::Core core;
     EXPECT_NO_THROW(core.add_extension(ov_ext_test::extension_library()));
     EXPECT_NO_THROW(core.add_extension(ov_ext_test::extension_library()));
+}
+
+//
+// Process-wide RuntimeExtensionLibraryRegistry: phase 2 runs once per module, a failure after the pin is cached, and a
+// module that failed before the pin is not pinned and is retried.
+//
+
+TEST(RuntimeExtensionRegistry, PhaseTwoRunsOncePerModuleAcrossLoadsAndCores) {
+    ov::Core core1;
+    ov::Core core2;
+    core1.add_extension(mock_library("ok"));
+    const auto calls_after_first = create_calls(ov::util::load_shared_object(mock_library("ok")));
+    EXPECT_EQ(calls_after_first, 1u);
+
+    // A second Core, the same Core again and a direct loader get the same objects without a second phase 2.
+    EXPECT_NO_THROW(core2.add_extension(mock_library("ok")));
+    EXPECT_NO_THROW(core1.add_extension(mock_library("ok")));
+    auto exts = ov::detail::load_extensions(mock_library("ok"));
+    EXPECT_EQ(exts.size(), 1u);
+    EXPECT_EQ(create_calls(ov::util::load_shared_object(mock_library("ok"))), calls_after_first);
+
+    // The extension objects carry the canonical module base of the library, whatever path was used.
+    auto so_ext = std::dynamic_pointer_cast<ov::detail::SOExtension>(exts.front());
+    ASSERT_NE(so_ext, nullptr);
+    ASSERT_NE(so_ext->runtime_module_base(), nullptr);
+    EXPECT_EQ(so_ext->runtime_module_base(),
+              ov::util::get_shared_object_base(
+                  ov::util::get_symbol(ov::util::load_shared_object(mock_library("ok")),
+                                       OV_RUNTIME_EXTENSION_QUERY_ENTRY_NAME)));
+}
+
+TEST(RuntimeExtensionRegistry, ConcurrentLoadsCreateOnce) {
+    // A library of its own, so that phase 2 has not run yet whatever the order of the tests.
+    const auto path = mock_library("concurrent");
+    const auto calls_before = create_calls(ov::util::load_shared_object(path));
+    EXPECT_EQ(calls_before, 0u);
+    std::atomic<int> successes{0};
+    std::vector<std::thread> threads;
+    for (int i = 0; i < 8; ++i) {
+        threads.emplace_back([&]() {
+            try {
+                ov::Core core;
+                core.add_extension(path);
+                ++successes;
+            } catch (...) {
+            }
+        });
+    }
+    for (auto& t : threads) {
+        t.join();
+    }
+    EXPECT_EQ(successes.load(), 8);
+    EXPECT_EQ(create_calls(ov::util::load_shared_object(path)), 1u) << "concurrent loads must create the extensions once";
+}
+
+TEST(RuntimeExtensionRegistry, FailureAfterThePinIsCachedAndNeverRetried) {
+    auto so = ov::util::load_shared_object(mock_library("create_fail"));
+    EXPECT_THROW(ov::detail::load_runtime_extensions(so), ov::Exception);
+    EXPECT_EQ(create_calls(so), 1u);
+
+    // Every later load of the same (pinned) module reports the cached error without calling phase 2 again.
+    for (int i = 0; i < 3; ++i) {
+        EXPECT_THROW(ov::detail::load_runtime_extensions(so), ov::Exception);
+        ov::Core core;
+        EXPECT_THROW(core.add_extension(mock_library("create_fail")), ov::Exception);
+    }
+    EXPECT_EQ(create_calls(so), 1u);
+    EXPECT_EQ(mock_function<uint32_t (*)()>(so, "ov_runtime_ext_mock_create_calls_after_failure")(), 0u);
+}
+
+TEST(RuntimeExtensionRegistry, SameExtensionFromTwoCopiesIsRefusedBeforeThePin) {
+    // Two files with the same content (two different inodes) that report the same extension_name.
+    const std::filesystem::path first{OV_EXT_DUPLICATE_A_PATH};
+    const std::filesystem::path second{OV_EXT_DUPLICATE_B_PATH};
+    ASSERT_NE(first, second);
+    ov::Core core;
+    ASSERT_NO_THROW(core.add_extension(first));
+    {
+        auto second_so = ov::util::load_shared_object(second);
+        EXPECT_EQ(create_calls(second_so), 0u);
+        try {
+            core.add_extension(second);
+            FAIL() << "the second copy of the same extension must be refused";
+        } catch (const ov::Exception& e) {
+            const std::string msg = e.what();
+            EXPECT_NE(msg.find("ov_runtime_ext_mock_duplicate"), std::string::npos) << msg;
+            EXPECT_NE(msg.find("same name was already loaded from another path"), std::string::npos) << msg;
+        }
+        // Refused before the pin: phase 2 never ran and the refusal is not cached, so it repeats identically.
+        EXPECT_EQ(create_calls(second_so), 0u);
+    }
+    // Every handle of the refused copy is released here: it must not be pinned (while the accepted one is).
+    expect_not_pinned(second);
+    expect_pinned(first);
+    EXPECT_THROW(core.add_extension(second), ov::Exception);
+    expect_not_pinned(second);
+}
+
+#ifndef _WIN32
+TEST(RuntimeExtensionRegistry, SameFileBySymlinkIsTheSameModule) {
+    // A library of its own, so that phase 2 has not run yet whatever the order of the tests.
+    const auto path = ov_ext_test::mock_library("symlink");
+    ov_ext_test::TempDir dir;
+    const std::filesystem::path link = dir.path() / "link_to_mock.so";
+    std::error_code ec;
+    std::filesystem::create_symlink(path, link, ec);
+    if (ec) {
+        GTEST_SKIP() << "symbolic links are not supported: " << ec.message();
+    }
+    const auto calls_before = create_calls(ov::util::load_shared_object(path));
+    EXPECT_EQ(calls_before, 0u);
+
+    // The symlink is loaded directly, without weakly_canonical (the loader of a path resolves it, this one does not):
+    // the registry must still recognize the module by its base.
+    auto so = ov::util::load_shared_object(link);
+    auto from_link = ov::detail::load_extensions(so);
+    EXPECT_EQ(from_link.size(), 1u);
+    EXPECT_EQ(create_calls(so), 1u);
+
+    // The real path resolves to the same module and gets the same extensions without a second phase 2.
+    auto from_path = ov::detail::load_extensions(path);
+    EXPECT_EQ(from_path.size(), 1u);
+    EXPECT_EQ(from_path.front(), from_link.front());
+    EXPECT_EQ(create_calls(ov::util::load_shared_object(path)), 1u);
+
+    // A Core sees the same registry.
+    ov::Core core;
+    EXPECT_NO_THROW(core.add_extension(link));
+    EXPECT_EQ(create_calls(ov::util::load_shared_object(path)), 1u);
+}
+#endif
+
+TEST(RuntimeExtensionRegistry, LoadedModuleStaysPinnedAfterHandlesReleased) {
+    // A library of its own, so that phase 2 has not run yet whatever the order of the tests.
+    const auto path = mock_library("pinned");
+    {
+        auto so = ov::util::load_shared_object(path);
+        EXPECT_EQ(ov::detail::load_extensions(so).size(), 1u);
+        EXPECT_EQ(create_calls(so), 1u);
+    }
+    // The only handle of the test is released: the accepted library must be pinned for the process lifetime.
+    expect_pinned(path);
 }

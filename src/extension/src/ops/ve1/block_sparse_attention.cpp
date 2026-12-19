@@ -24,21 +24,6 @@ namespace {
 constexpr int64_t kByTokenMetaWidth = 4;
 constexpr int64_t kByChannelGroupSize = 16;
 
-// Validates input rank. Dynamic rank always passes.
-void input_check(const ov::Node* node,
-                 size_t idx,
-                 std::string_view input_name,
-                 std::initializer_list<ov::Rank> allowed_ranks) {
-    const auto& rank = node->get_input_partial_shape(idx).rank();
-    NODE_VALIDATION_CHECK(node,
-                          rank.is_dynamic() || ov::util::is_rank_compatible_any_of(rank, allowed_ranks),
-                          "Rank of `",
-                          input_name,
-                          "` input is not compatible with the expected rank, got: ",
-                          rank,
-                          ".");
-}
-
 template <typename T>
 void evaluate_block_sparse_attention(const T* query,
                                      const T* key,
@@ -140,6 +125,10 @@ void evaluate_block_sparse_attention_multisource(const T* query,
 
 namespace ov::op::extension::ve1 {
 
+// ---------------------------------------------------------------------------------------------------
+// BlockSparseAttention (read only)
+// ---------------------------------------------------------------------------------------------------
+
 BlockSparseAttention::BlockSparseAttention(const Output<Node>& query,
                                            const Output<Node>& key,
                                            const Output<Node>& value,
@@ -206,91 +195,30 @@ BlockSparseAttention::BlockSparseAttention(const Output<Node>& query,
     constructor_validate_and_infer_types();
 }
 
-BlockSparseAttention::BlockSparseAttention(const Output<Node>& query,
-                                           const Output<Node>& key_cache,
-                                           const Output<Node>& value_cache,
-                                           const Output<Node>& key_cur,
-                                           const Output<Node>& value_cur,
-                                           const Output<Node>& block_mask,
-                                           const Output<Node>& write_indices,
-                                           int64_t block_size_q,
-                                           int64_t block_size_kv,
-                                           bool causal,
-                                           bool write_to_cache,
-                                           bool key_cache_by_channel)
-    : Op({query, key_cache, value_cache, key_cur, value_cur, block_mask, write_indices}),
-      m_causal(causal),
-      m_block_size_q(block_size_q),
-      m_block_size_kv(block_size_kv),
-      m_write_to_cache(write_to_cache),
-      m_key_cache_by_channel(key_cache_by_channel) {
-    constructor_validate_and_infer_types();
-}
-
-BlockSparseAttention::BlockSparseAttention(const Output<Node>& query,
-                                           const Output<Node>& key_cache,
-                                           const Output<Node>& value_cache,
-                                           const Output<Node>& key_cur,
-                                           const Output<Node>& value_cur,
-                                           const Output<Node>& block_mask,
-                                           const Output<Node>& scale,
-                                           const Output<Node>& write_indices,
-                                           int64_t block_size_q,
-                                           int64_t block_size_kv,
-                                           bool causal,
-                                           bool write_to_cache,
-                                           bool key_cache_by_channel)
-    : Op({query, key_cache, value_cache, key_cur, value_cur, block_mask, scale, write_indices}),
-      m_causal(causal),
-      m_block_size_q(block_size_q),
-      m_block_size_kv(block_size_kv),
-      m_write_to_cache(write_to_cache),
-      m_key_cache_by_channel(key_cache_by_channel) {
-    constructor_validate_and_infer_types();
-}
-
 void BlockSparseAttention::validate_and_infer_types() {
     OV_OP_SCOPE(BlockSparseAttention_validate_and_infer_types);
 
+    // Fixed arity (R31-6): the input count alone identifies the form, there is no
+    // `write_to_cache` attribute to disambiguate a 7-input node any more -- the cache write-back form
+    // is the separate BlockSparseAttentionWithCacheWrite op.
     const auto& input_size = get_input_size();
     NODE_VALIDATION_CHECK(this,
-                          input_size == 4 || input_size == 5 || input_size == 6 || input_size == 7 || input_size == 8,
-                          "BlockSparseAttention expects 4, 5, 6, 7, or 8 inputs, but it has ",
-                          input_size);
+                          input_size == kSingleSourceInputs || input_size == kSingleSourceInputsWithScale ||
+                              input_size == kDualSourceInputs || input_size == kDualSourceInputsWithScale,
+                          "BlockSparseAttention expects 4 or 5 inputs (single source: query, key, value, block_mask"
+                          "(, scale)) or 6 or 7 inputs (dual source: query, key_cache, value_cache, key_cur, "
+                          "value_cur, block_mask(, scale)), but it has ",
+                          input_size,
+                          ". The cache write-back form is BlockSparseAttentionWithCacheWrite.");
     NODE_VALIDATION_CHECK(this, m_block_size_q > 0, "block_size_q must be positive, got: ", m_block_size_q);
     NODE_VALIDATION_CHECK(this, m_block_size_kv > 0, "block_size_kv must be positive, got: ", m_block_size_kv);
 
-    // Dual-source layout: [query, key_cache, value_cache, key_cur, value_cur, block_mask(, scale)]
-    // (6/7 inputs), optionally followed by a trailing `write_indices` input (7/8 inputs total) --
-    // see the dual-source constructors' doc comments. Unlike an earlier revision of this design,
-    // there is no separate `cache_k`/`cache_v` input: the write-back target IS `key_cache`/
-    // `value_cache` (mirroring PagedAttention's own `key_cache`/`value_cache`, which likewise serve
-    // as both the attention read source and the in-place write target -- see the class doc comment).
-    // `m_write_to_cache` (set directly by the constructor used, not inferred from input count) is
-    // what disambiguates a 7-input write-back op (no scale) from a 7-input no-write-back op (with
-    // scale) -- input count alone is deliberately ambiguous between those two cases, same as
-    // `has_scale` below already has to be for the no-write-back 6/7 split.
-    //
-    // Form table (the single source of truth; BlockSparseAttentionProvider::validate() enforces the
-    // identical table, see docs/ops/block_sparse_attention.md):
-    //   write_to_cache=false : 4/5 inputs (single-source, optional scale), 6/7 inputs (dual-source, optional scale)
-    //   write_to_cache=true  : 7/8 inputs (dual-source + trailing write_indices, optional scale)
-    // Every other (input count, write_to_cache) combination is rejected instead of silently ignoring inputs.
-    const bool multisource = input_size >= 6;
-    const bool write = m_write_to_cache;
-    NODE_VALIDATION_CHECK(this,
-                          write ? (input_size == 7 || input_size == 8) : input_size <= 7,
-                          "BlockSparseAttention: unsupported combination of ",
-                          input_size,
-                          " inputs and write_to_cache=",
-                          write ? "true" : "false",
-                          ". Supported forms: 4/5/6/7 inputs without write_to_cache, 7/8 inputs with write_to_cache "
-                          "(dual-source (cache+cur) form with a trailing write_indices input).");
-    // Sentinel equal to `input_size` (never matched by `i < input_size` below) when !write.
-    const size_t write_idx = write ? input_size - 1 : input_size;
-    const size_t effective_size = write ? input_size - 1 : input_size;
+    // Dual-source read-only layout: [query, key_cache, value_cache, key_cur, value_cur, block_mask(, scale)].
+    // key_cache / value_cache serve only as the attention read source here; the in-place write-back is the
+    // BlockSparseAttentionWithCacheWrite op.
+    const bool multisource = is_multisource();
     const size_t mask_idx = multisource ? 5 : 3;
-    const bool has_scale = effective_size == 5 || effective_size == 7;
+    const bool scale_input = has_scale();
     const size_t scale_idx = multisource ? 6 : 4;
 
     input_check(this, 0, "query", {4});
@@ -304,16 +232,8 @@ void BlockSparseAttention::validate_and_infer_types() {
         input_check(this, 2, "value", {4});
     }
     input_check(this, mask_idx, "block_mask", {4});
-    if (has_scale) {
+    if (scale_input) {
         input_check(this, scale_idx, "scale", {0});
-    }
-    if (write) {
-        input_check(this, write_idx, "write_indices", {1});
-        const auto& write_indices_type = get_input_element_type(write_idx);
-        NODE_VALIDATION_CHECK(
-            this,
-            write_indices_type.is_dynamic() || write_indices_type == element::i32 || write_indices_type == element::i64,
-            "BlockSparseAttention expects an i32 or i64 write_indices element type.");
     }
 
     // `element::u8` is accepted alongside `element::boolean`: plugins (e.g. intel_gpu's
@@ -325,26 +245,14 @@ void BlockSparseAttention::validate_and_infer_types() {
                           mask_type.is_dynamic() || mask_type == element::boolean || mask_type == element::u8,
                           "BlockSparseAttention expects a boolean (or u8) block_mask element type.");
 
-    // int8 KV-cache: `key_cache`/`value_cache` may be `u8` instead of floating-point when this is
-    // the dual-source write-back form -- the GPU kernel packs a per-(token, kv_head) affine
-    // scale/zero-point pair directly into the tail of each `u8` entry's own (enlarged) last
-    // dimension (see cache_write_stage() and prefill_multisource_stage() in
-    // block_sparse_attention_provider.cpp), rather than requiring separate scale/zp inputs -- this keeps
-    // `key_cache`/`value_cache` as the op's only cache-related inputs, matching
-    // PagedAttention's own dtype-driven compression signal (`key_cache`/`value_cache`'s own
-    // `element_type`, nothing else) and preserving the single Parameter/RemoteTensor FlashVSR's
-    // cache manager already binds per cache tensor. Compressed-or-not is detected purely from dtype
-    // (`key_cache`/`value_cache` are compressed together (both `u8`) or not at all); which affine
-    // quantization GRANULARITY applies, BY_TOKEN vs BY_CHANNEL, is a separate attribute
-    // (`m_key_cache_by_channel`/`get_key_cache_by_channel()`) since dtype alone cannot express it --
-    // `value_cache` always stays BY_TOKEN when compressed (see `get_key_cache_by_channel()`'s doc
-    // comment), mirroring PagedAttention's own K-only by-channel convention.
+    // int8 KV-cache: `key_cache`/`value_cache` may be `u8` instead of floating-point when this is the
+    // dual-source form; the GPU kernel packs a per-(token, kv_head) affine scale/zero-point pair
+    // directly into the tail of each `u8` entry's own (enlarged) last dimension. Compressed-or-not is
+    // detected purely from dtype; the affine quantization GRANULARITY (BY_TOKEN vs BY_CHANNEL) is the
+    // `key_cache_by_channel` attribute, since dtype alone cannot express it -- `value_cache` always
+    // stays BY_TOKEN when compressed.
     const bool compressed = multisource && get_input_element_type(1) == element::u8;
     if (compressed) {
-        NODE_VALIDATION_CHECK(this,
-                              write,
-                              "BlockSparseAttention: int8 (u8) key_cache/value_cache is only supported together with "
-                              "write_to_cache (the write-back form).");
         NODE_VALIDATION_CHECK(this,
                               get_input_element_type(2) == element::u8,
                               "BlockSparseAttention expects value_cache to be u8 whenever key_cache "
@@ -353,9 +261,9 @@ void BlockSparseAttention::validate_and_infer_types() {
 
     auto out_type = get_input_element_type(0);
     for (size_t i = 1; i < input_size; ++i) {
-        if (i == mask_idx || i == write_idx || (compressed && (i == 1 || i == 2))) {
-            continue;  // block_mask is boolean, write_indices is i32/i64, key_cache/value_cache are
-                       // u8 when compressed -- all excluded from the merged compute (float) dtype.
+        if (i == mask_idx || (compressed && (i == 1 || i == 2))) {
+            continue;  // block_mask is boolean, key_cache/value_cache are u8 when compressed --
+                       // excluded from the merged compute (float) dtype.
         }
         NODE_VALIDATION_CHECK(this,
                               element::Type::merge(out_type, out_type, get_input_element_type(i)),
@@ -365,14 +273,11 @@ void BlockSparseAttention::validate_and_infer_types() {
                           out_type.is_real() || out_type.is_dynamic(),
                           "The element type of query/key/value/scale must be floating-point.");
 
-    auto input_shapes = ov::util::get_node_input_partial_shapes(*this);
+    auto input_shapes = node_input_partial_shapes(*this);
     if (compressed) {
         // key_cache/value_cache's own last dimension is wider than its logical E/Ev (room for the
-        // packed scale/zp metadata -- see the compression doc comment above); shape_infer()
-        // cross-validates key_cache/value_cache's last dim against query's E, so it must see the
-        // LOGICAL width here, not the physical (packed) one. This is the inverse of
-        // get_packed_cache_last_dim() (logical -> physical); see that function's doc comment and
-        // kByTokenMetaWidth/kByChannelGroupSize's doc comment above for the packing formula itself.
+        // packed scale/zp metadata); shape_infer() cross-validates their last dim against query's E,
+        // so it must see the LOGICAL width here. This is the inverse of get_packed_cache_last_dim().
         for (size_t idx : {static_cast<size_t>(1), static_cast<size_t>(2)}) {
             auto& shape = input_shapes[idx];
             if (shape.rank().is_static() && shape.rank().get_length() == 4 && shape[3].is_static()) {
@@ -404,7 +309,6 @@ bool BlockSparseAttention::visit_attributes(AttributeVisitor& visitor) {
     visitor.on_attribute("causal", m_causal);
     visitor.on_attribute("block_size_q", m_block_size_q);
     visitor.on_attribute("block_size_kv", m_block_size_kv);
-    visitor.on_attribute("write_to_cache", m_write_to_cache);
     visitor.on_attribute("key_cache_by_channel", m_key_cache_by_channel);
     return true;
 }
@@ -412,41 +316,9 @@ bool BlockSparseAttention::visit_attributes(AttributeVisitor& visitor) {
 std::shared_ptr<ov::Node> BlockSparseAttention::clone_with_new_inputs(const ov::OutputVector& new_args) const {
     OV_OP_SCOPE(BlockSparseAttention_clone_with_new_inputs);
     check_new_args_count(this, new_args);
-    // Unlike the other cases below, 7 inputs is genuinely ambiguous between "dual-source + scale,
-    // no write-back" and "dual-source, no scale, + write_indices (write-back)" -- `new_args.size()`
-    // alone cannot disambiguate (see validate_and_infer_types()'s form table), so this one case
-    // branches on `m_write_to_cache` directly. The 8-input case is only legal with write_to_cache=true
-    // (validate_and_infer_types() rejects it otherwise), and `m_write_to_cache` is passed through.
+    // The input count alone identifies the form (see validate_and_infer_types()).
     switch (new_args.size()) {
-    case 8:
-        return std::make_shared<BlockSparseAttention>(new_args.at(0),
-                                                      new_args.at(1),
-                                                      new_args.at(2),
-                                                      new_args.at(3),
-                                                      new_args.at(4),
-                                                      new_args.at(5),
-                                                      new_args.at(6),
-                                                      new_args.at(7),
-                                                      m_block_size_q,
-                                                      m_block_size_kv,
-                                                      m_causal,
-                                                      m_write_to_cache,
-                                                      m_key_cache_by_channel);
-    case 7:
-        if (m_write_to_cache) {
-            return std::make_shared<BlockSparseAttention>(new_args.at(0),
-                                                          new_args.at(1),
-                                                          new_args.at(2),
-                                                          new_args.at(3),
-                                                          new_args.at(4),
-                                                          new_args.at(5),
-                                                          new_args.at(6),
-                                                          m_block_size_q,
-                                                          m_block_size_kv,
-                                                          m_causal,
-                                                          m_write_to_cache,
-                                                          m_key_cache_by_channel);
-        }
+    case kDualSourceInputsWithScale:
         return std::make_shared<BlockSparseAttention>(new_args.at(0),
                                                       new_args.at(1),
                                                       new_args.at(2),
@@ -458,7 +330,7 @@ std::shared_ptr<ov::Node> BlockSparseAttention::clone_with_new_inputs(const ov::
                                                       m_block_size_kv,
                                                       m_causal,
                                                       m_key_cache_by_channel);
-    case 6:
+    case kDualSourceInputs:
         return std::make_shared<BlockSparseAttention>(new_args.at(0),
                                                       new_args.at(1),
                                                       new_args.at(2),
@@ -469,7 +341,7 @@ std::shared_ptr<ov::Node> BlockSparseAttention::clone_with_new_inputs(const ov::
                                                       m_block_size_kv,
                                                       m_causal,
                                                       m_key_cache_by_channel);
-    case 5:
+    case kSingleSourceInputsWithScale:
         return std::make_shared<BlockSparseAttention>(new_args.at(0),
                                                       new_args.at(1),
                                                       new_args.at(2),
@@ -492,15 +364,9 @@ std::shared_ptr<ov::Node> BlockSparseAttention::clone_with_new_inputs(const ov::
 bool BlockSparseAttention::has_evaluate() const {
     OV_OP_SCOPE(BlockSparseAttention_has_evaluate);
     // No CPU reference for the int8-cache (key_cache/value_cache are u8, packed with embedded
-    // scale/zp -- not a layout evaluate()'s plain per-type dispatch can interpret) -- see this op's
-    // class-level evaluate() doc comment: correctness for the compressed case is verified at the
-    // functional/E2E GPU level instead, same as the write-back side effect already is.
-    if (get_input_size() >= 6 && get_input_element_type(1) == element::u8) {
-        return false;
-    }
-    // evaluate() never performs the cache write-back: reporting it as available would let a reference
-    // execution (e.g. a CPU fallback) silently leave key_cache / value_cache stale. Fail explicitly instead.
-    if (m_write_to_cache) {
+    // scale/zp -- not a layout evaluate()'s plain per-type dispatch can interpret): correctness for
+    // the compressed case is verified at the functional GPU level instead.
+    if (is_multisource() && get_input_element_type(1) == element::u8) {
         return false;
     }
     switch (get_input_element_type(0)) {
@@ -601,18 +467,14 @@ bool dispatch_evaluate(const ov::TensorVector& inputs,
 bool BlockSparseAttention::evaluate(ov::TensorVector& outputs, const ov::TensorVector& inputs) const {
     OV_OP_SCOPE(BlockSparseAttention_evaluate);
     const auto input_size = inputs.size();
-    OPENVINO_ASSERT((input_size == 4 || input_size == 5 || input_size == 6 || input_size == 7 || input_size == 8) &&
-                    outputs.size() == 1);
+    OPENVINO_ASSERT((input_size == kSingleSourceInputs || input_size == kSingleSourceInputsWithScale ||
+                     input_size == kDualSourceInputs || input_size == kDualSourceInputsWithScale) &&
+                        outputs.size() == 1,
+                    "BlockSparseAttention::evaluate: unexpected input count");
 
-    // Mirrors validate_and_infer_types()'s own derivation. evaluate() never reads write_indices --
-    // it only needs has_scale/mask_idx/scale_idx to correctly land on `scale` (not the trailing
-    // write-back input) when both are present (see this op's has_evaluate()/evaluate() class-level
-    // doc comment: this never performs the cache write-back itself).
-    const bool multisource = input_size >= 6;
-    const bool write = m_write_to_cache;
-    const size_t effective_size = write ? input_size - 1 : input_size;
+    const bool multisource = input_size >= kDualSourceInputs;
     const size_t mask_idx = multisource ? 5 : 3;
-    const bool has_scale = effective_size == 5 || effective_size == 7;
+    const bool scale_input = input_size == kSingleSourceInputsWithScale || input_size == kDualSourceInputsWithScale;
     const size_t scale_idx = multisource ? 6 : 4;
     const size_t block_size_q = static_cast<size_t>(m_block_size_q);
     const size_t block_size_kv = static_cast<size_t>(m_block_size_kv);
@@ -623,7 +485,7 @@ bool BlockSparseAttention::evaluate(ov::TensorVector& outputs, const ov::TensorV
                                                                                 outputs,
                                                                                 multisource,
                                                                                 mask_idx,
-                                                                                has_scale,
+                                                                                scale_input,
                                                                                 scale_idx,
                                                                                 block_size_q,
                                                                                 block_size_kv,
@@ -633,7 +495,7 @@ bool BlockSparseAttention::evaluate(ov::TensorVector& outputs, const ov::TensorV
                                                                                 outputs,
                                                                                 multisource,
                                                                                 mask_idx,
-                                                                                has_scale,
+                                                                                scale_input,
                                                                                 scale_idx,
                                                                                 block_size_q,
                                                                                 block_size_kv,
@@ -643,7 +505,7 @@ bool BlockSparseAttention::evaluate(ov::TensorVector& outputs, const ov::TensorV
                                                                                  outputs,
                                                                                  multisource,
                                                                                  mask_idx,
-                                                                                 has_scale,
+                                                                                 scale_input,
                                                                                  scale_idx,
                                                                                  block_size_q,
                                                                                  block_size_kv,

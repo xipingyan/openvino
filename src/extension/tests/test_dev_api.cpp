@@ -3,7 +3,7 @@
 //
 
 // UT-DEVAPI: the way a consumer outside this repository (the GenAI extension) uses the library: only the developer API
-// header and the exported library are used, no extension source is compiled. The test depends on the public OpenVINO
+// headers and the exported library are used, no extension source is compiled. The test depends on the public OpenVINO
 // API only.
 
 #include <gtest/gtest.h>
@@ -11,67 +11,150 @@
 #include <algorithm>
 #include <cstring>
 #include <sstream>
+#include <string>
+#include <vector>
 
 #include "openvino/core/model.hpp"
-#include "openvino/extension/dev/ops/ve1/ext_scale_add.hpp"
+#include "openvino/extension/dev/ops/ve1/block_sparse_attention.hpp"
+#include "openvino/extension/dev/ops/ve1/block_sparse_attention_cache_write.hpp"
+#include "openvino/extension/dev/ops/ve1/draft_block_mask.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/pass/serialize.hpp"
 #include "openvino/runtime/core.hpp"
 
 namespace {
 
-using ov::op::extension::ve1::ExtScaleAdd;
+using ov::op::extension::ve1::BlockSparseAttention;
+using ov::op::extension::ve1::BlockSparseAttentionWithCacheWrite;
+using ov::op::extension::ve1::DraftBlockMask;
 
-std::shared_ptr<ov::Model> make_model(float alpha, float beta, bool relu) {
-    auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{2, 3, 4});
-    auto y = std::make_shared<ExtScaleAdd>(x, alpha, beta, relu);
-    return std::make_shared<ov::Model>(ov::OutputVector{y}, ov::ParameterVector{x});
+std::shared_ptr<ov::op::v0::Parameter> P(ov::element::Type et, ov::PartialShape shape) {
+    return std::make_shared<ov::op::v0::Parameter>(et, std::move(shape));
 }
 
-bool has_gpu(ov::Core& core) {
-    for (const auto& d : core.get_available_devices()) {
-        if (d.rfind("GPU", 0) == 0) {
-            return true;
+// Single-source BlockSparseAttention: 4 inputs.
+std::shared_ptr<ov::Model> make_bsa_model(size_t* extra_params = nullptr) {
+    auto q = P(ov::element::f16, {1, 256, 8, 64});
+    auto k = P(ov::element::f16, {1, 256, 2, 64});
+    auto v = P(ov::element::f16, {1, 256, 2, 64});
+    auto mask = P(ov::element::boolean, {1, 1, 2, 2});
+    auto bsa = std::make_shared<BlockSparseAttention>(q, k, v, mask, 128, 128, false);
+    if (extra_params) {
+        *extra_params = 4;
+    }
+    return std::make_shared<ov::Model>(ov::OutputVector{bsa}, ov::ParameterVector{q, k, v, mask});
+}
+
+// Dual-source write-back form: 7 inputs (INOUT key_cache / value_cache).
+std::shared_ptr<ov::Model> make_bsa_cache_write_model() {
+    auto q = P(ov::element::f16, {1, 4, 8, 64});
+    auto kc = P(ov::element::f16, {1, 256, 2, 64});
+    auto vc = P(ov::element::f16, {1, 256, 2, 64});
+    auto kcur = P(ov::element::f16, {1, 4, 2, 64});
+    auto vcur = P(ov::element::f16, {1, 4, 2, 64});
+    auto mask = P(ov::element::boolean, {1, 1, 1, 3});
+    auto idx = P(ov::element::i32, {4});
+    auto op = std::make_shared<BlockSparseAttentionWithCacheWrite>(q, kc, vc, kcur, vcur, mask, idx, 128, 128);
+    return std::make_shared<ov::Model>(ov::OutputVector{op}, ov::ParameterVector{q, kc, vc, kcur, vcur, mask, idx});
+}
+
+template <class T>
+std::shared_ptr<T> find_op(const std::shared_ptr<ov::Model>& model) {
+    for (const auto& node : model->get_ordered_ops()) {
+        if (auto typed = ov::as_type_ptr<T>(node)) {
+            return typed;
         }
     }
-    return false;
+    return nullptr;
 }
 
 }  // namespace
 
 TEST(RuntimeExtensionDevApi, ConstructAndInspect) {
-    auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, 8});
-    auto op = std::make_shared<ExtScaleAdd>(x, 2.0f, 0.5f, true);
+    auto q = P(ov::element::f16, {1, 256, 8, 64});
+    auto k = P(ov::element::f16, {1, 256, 2, 64});
+    auto v = P(ov::element::f16, {1, 256, 2, 64});
+    auto mask = P(ov::element::boolean, {1, 1, 2, 2});
+    auto op = std::make_shared<BlockSparseAttention>(q, k, v, mask, 128, 128, true);
 
-    EXPECT_EQ(std::string(op->get_type_info().name), "ExtScaleAdd");
+    EXPECT_EQ(std::string(op->get_type_info().name), "BlockSparseAttention");
     EXPECT_EQ(std::string(op->get_type_info().version_id), "ve1");
-    EXPECT_EQ(op->get_output_element_type(0), ov::element::f32);
-    EXPECT_EQ(op->get_output_partial_shape(0), (ov::PartialShape{1, 8}));
-    EXPECT_FLOAT_EQ(op->get_alpha(), 2.0f);
-    EXPECT_FLOAT_EQ(op->get_beta(), 0.5f);
-    EXPECT_TRUE(op->get_relu());
+    EXPECT_EQ(op->get_input_size(), 4u);
+    EXPECT_EQ(op->get_output_size(), 1u);
+    EXPECT_EQ(op->get_output_element_type(0), ov::element::f16);
+    EXPECT_EQ(op->get_output_partial_shape(0), (ov::PartialShape{1, 256, 8, 64}));
+    EXPECT_EQ(op->get_block_size_q(), 128);
+    EXPECT_EQ(op->get_block_size_kv(), 128);
+    EXPECT_TRUE(op->get_causal());
+    EXPECT_FALSE(op->is_multisource());
+    EXPECT_FALSE(op->has_scale());
+    // Reference evaluation of the plain form is available (no device needed).
+    EXPECT_TRUE(op->has_evaluate());
+}
+
+// The write-back form is its own class with a fixed arity, so a consumer never overloads the input count (R31-6).
+TEST(RuntimeExtensionDevApi, CacheWriteFormIsASeparateClass) {
+    auto q = P(ov::element::f16, {1, 4, 8, 64});
+    auto kc = P(ov::element::f16, {1, 256, 2, 64});
+    auto vc = P(ov::element::f16, {1, 256, 2, 64});
+    auto kcur = P(ov::element::f16, {1, 4, 2, 64});
+    auto vcur = P(ov::element::f16, {1, 4, 2, 64});
+    auto mask = P(ov::element::boolean, {1, 1, 1, 3});
+    auto idx = P(ov::element::i32, {4});
+    auto op = std::make_shared<BlockSparseAttentionWithCacheWrite>(q, kc, vc, kcur, vcur, mask, idx, 128, 128);
+
+    EXPECT_EQ(std::string(op->get_type_info().name), "BlockSparseAttentionWithCacheWrite");
+    EXPECT_EQ(std::string(op->get_type_info().version_id), "ve1");
+    EXPECT_EQ(op->get_input_size(), 7u);
+    EXPECT_FALSE(op->has_scale());
+    EXPECT_EQ(op->write_indices_idx(), 6u);
+    // The attention output only: the cache update is an in-place side effect, so there is no host reference.
     EXPECT_FALSE(op->has_evaluate());
+}
+
+// Scheme B: the runtime forms keep a `seqlen` placeholder input in front of `topk`, so the port count and order match
+// the legacy "extension" IR (docs/ops/draft_block_mask.md). The execution semantics still derive seqlen from Nq / HW.
+TEST(RuntimeExtensionDevApi, DraftBlockMaskKeepsRuntimeSeqlenPlaceholder) {
+    auto q = P(ov::element::f16, {4, 128, 64});
+    auto k = P(ov::element::f16, {4, 128, 64});
+    auto mask = P(ov::element::boolean, {2, 2});
+    auto seqlen = P(ov::element::i64, {});
+    auto topk = P(ov::element::i64, {});
+
+    auto attr_form = std::make_shared<DraftBlockMask>(q, k, mask, 2, 2, 2);
+    EXPECT_EQ(attr_form->get_input_size(), 3u);
+    EXPECT_EQ(attr_form->get_seqlen(), 2);
+    EXPECT_TRUE(attr_form->has_evaluate());
+
+    auto runtime_form = std::make_shared<DraftBlockMask>(q, k, mask, seqlen, topk, 2);
+    EXPECT_EQ(runtime_form->get_input_size(), 5u);
+    EXPECT_EQ(runtime_form->get_seqlen(), -1);
+    EXPECT_EQ(runtime_form->input_value(3).get_node_shared_ptr(), seqlen);
+    EXPECT_EQ(runtime_form->input_value(4).get_node_shared_ptr(), topk);
+    EXPECT_TRUE(runtime_form->has_evaluate());
 }
 
 // RTTI across the shared library boundary: the typeinfo of the class is exported, so casts work in both directions.
 TEST(RuntimeExtensionDevApi, RttiAndClone) {
-    auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{4});
-    std::shared_ptr<ov::Node> op = std::make_shared<ExtScaleAdd>(x, 3.0f, 1.0f);
+    auto q = P(ov::element::f16, {1, 256, 8, 64});
+    auto k = P(ov::element::f16, {1, 256, 2, 64});
+    auto v = P(ov::element::f16, {1, 256, 2, 64});
+    auto mask = P(ov::element::boolean, {1, 1, 2, 2});
+    std::shared_ptr<ov::Node> op = std::make_shared<BlockSparseAttention>(q, k, v, mask, 128, 128, true);
 
-    EXPECT_TRUE(ov::is_type<ExtScaleAdd>(op));
-    EXPECT_NE(std::dynamic_pointer_cast<ExtScaleAdd>(op), nullptr);
+    EXPECT_TRUE(ov::is_type<BlockSparseAttention>(op));
+    EXPECT_NE(std::dynamic_pointer_cast<BlockSparseAttention>(op), nullptr);
 
-    auto clone = op->clone_with_new_inputs({x});
-    auto typed = ov::as_type_ptr<ExtScaleAdd>(clone);
+    auto clone = op->clone_with_new_inputs({q, k, v, mask});
+    auto typed = ov::as_type_ptr<BlockSparseAttention>(clone);
     ASSERT_NE(typed, nullptr);
-    EXPECT_FLOAT_EQ(typed->get_alpha(), 3.0f);
-    EXPECT_FLOAT_EQ(typed->get_beta(), 1.0f);
-    EXPECT_FALSE(typed->get_relu());
+    EXPECT_EQ(typed->get_block_size_q(), 128);
+    EXPECT_TRUE(typed->get_causal());
 }
 
 TEST(RuntimeExtensionDevApi, SerializeAndReadBack) {
     std::stringstream xml, bin;
-    ov::pass::Serialize(xml, bin).run_on_model(make_model(2.0f, 0.5f, true));
+    ov::pass::Serialize(xml, bin).run_on_model(make_bsa_model());
 
     // Without the extension the IR cannot be read.
     ov::Core without_extension;
@@ -86,37 +169,28 @@ TEST(RuntimeExtensionDevApi, SerializeAndReadBack) {
     core.add_extension(OV_EXT_LIBRARY_PATH);
     auto model = core.read_model(xml.str(), weights);
 
-    std::shared_ptr<ExtScaleAdd> found;
-    for (const auto& node : model->get_ordered_ops()) {
-        if (auto typed = ov::as_type_ptr<ExtScaleAdd>(node)) {
-            found = typed;
-        }
-    }
+    auto found = find_op<BlockSparseAttention>(model);
     ASSERT_NE(found, nullptr);
-    EXPECT_FLOAT_EQ(found->get_alpha(), 2.0f);
-    EXPECT_FLOAT_EQ(found->get_beta(), 0.5f);
-    EXPECT_TRUE(found->get_relu());
+    EXPECT_EQ(found->get_block_size_q(), 128);
+    EXPECT_EQ(found->get_block_size_kv(), 128);
+    EXPECT_FALSE(found->get_causal());
 }
 
-TEST(RuntimeExtensionDevApi, InferOnGpu) {
-    ov::Core core;
-    if (!has_gpu(core)) {
-        GTEST_SKIP() << "No GPU device available";
-    }
-    core.add_extension(OV_EXT_LIBRARY_PATH);
+// The write-back class survives the IR round trip as itself (the INOUT caches are plain model parameters there).
+TEST(RuntimeExtensionDevApi, CacheWriteFormRoundTrip) {
+    std::stringstream xml, bin;
+    ov::pass::Serialize(xml, bin).run_on_model(make_bsa_cache_write_model());
+    EXPECT_NE(xml.str().find("type=\"BlockSparseAttentionWithCacheWrite\" version=\"ve1\""), std::string::npos);
 
-    auto compiled =
-        core.compile_model(make_model(2.0f, 0.5f, true), "GPU", ov::hint::inference_precision(ov::element::f32));
-    auto req = compiled.create_infer_request();
-    ov::Tensor in(ov::element::f32, ov::Shape{2, 3, 4});
-    auto* p = in.data<float>();
-    for (size_t i = 0; i < in.get_size(); ++i) {
-        p[i] = static_cast<float>(i % 7) - 3.0f;
+    ov::Core core;
+    core.add_extension(OV_EXT_LIBRARY_PATH);
+    ov::Tensor weights(ov::element::u8, ov::Shape{bin.str().size()});
+    if (!bin.str().empty()) {
+        std::memcpy(weights.data(), bin.str().data(), bin.str().size());
     }
-    req.set_input_tensor(in);
-    req.infer();
-    const auto* o = req.get_output_tensor().data<float>();
-    for (size_t i = 0; i < in.get_size(); ++i) {
-        ASSERT_NEAR(o[i], std::max(p[i] * 2.0f + 0.5f, 0.0f), 1e-3f) << "index " << i;
-    }
+    auto model = core.read_model(xml.str(), weights);
+    auto found = find_op<BlockSparseAttentionWithCacheWrite>(model);
+    ASSERT_NE(found, nullptr);
+    EXPECT_EQ(found->get_input_size(), 7u);
+    EXPECT_EQ(found->write_indices_idx(), 6u);
 }

@@ -2,10 +2,13 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-// UT-LOADERS: every loader (an application, the GenAI extension loader) registers the runtime extension library
-// through ov::Core::add_extension(path), so the C ABI handshake, the pin and the per-Core deduplication apply once.
-// A loader may have opened the library before (for example by linking against its developer API); the library has no
-// other entry point.
+// UT-LOADERS: every loader (an application, the GenAI extension loader) registers a runtime extension library
+// through ov::Core::add_extension(path), so the two-phase C ABI handshake, the pin and the registration in the
+// process-wide registry apply once. A loader may have opened the library before (for example by linking against its
+// developer API); the library has no other entry point.
+//
+// The library under test is the sample extension (mocks/sample): it provides an operation, so the loading path can be
+// observed end to end. The shipped library is a pure framework skeleton and loads through the same path.
 
 #ifndef _WIN32
 
@@ -14,6 +17,10 @@
 
 #    include <filesystem>
 
+#    include <link.h>
+
+#    include "openvino/core/so_extension.hpp"
+#    include "openvino/util/shared_object.hpp"
 #    include "test_utils.hpp"
 
 using namespace ov_ext_test;
@@ -21,8 +28,8 @@ using namespace ov_ext_test;
 namespace {
 
 /// Loads the library the way a loader does: RTLD_NOW | RTLD_LOCAL, never closed.
-void* open_library() {
-    void* handle = dlopen(extension_library().c_str(), RTLD_NOW | RTLD_LOCAL);
+void* open_sample_library() {
+    void* handle = dlopen(sample_library().c_str(), RTLD_NOW | RTLD_LOCAL);
     EXPECT_NE(handle, nullptr) << dlerror();
     return handle;
 }
@@ -35,18 +42,50 @@ void expect_scale_add_is_read(ov::Core& core) {
 
 }  // namespace
 
-// The only entry points of the library are the handshake entry (add_extension) and the developer API classes.
+// The only entry points of the library are the two handshake entries (add_extension) and the developer API classes.
 TEST(RuntimeExtensionLoaders, LegacyEntryPointIsNotExported) {
-    void* handle = open_library();
+    void* handle = open_sample_library();
     ASSERT_NE(handle, nullptr);
     EXPECT_EQ(dlsym(handle, "create_extensions"), nullptr);
-    EXPECT_NE(dlsym(handle, "ov_create_runtime_extensions"), nullptr);
+    EXPECT_NE(dlsym(handle, OV_RUNTIME_EXTENSION_QUERY_ENTRY_NAME), nullptr);
+    EXPECT_NE(dlsym(handle, OV_RUNTIME_EXTENSION_CREATE_ENTRY_NAME), nullptr);
 }
 
-// A loader that opens the library by path and another that opens it by SONAME get the same instance.
-TEST(RuntimeExtensionLoaders, SameInstanceByPathAndBySoname) {
-    void* by_path = open_library();
+// Phase 2 of the library runs once per process, however many loaders and cores register it.
+TEST(RuntimeExtensionLoaders, PhaseTwoRunsOnceForEveryLoader) {
+    void* handle = open_sample_library();
+    ASSERT_NE(handle, nullptr);
+    ov::Core first;
+    ASSERT_NO_THROW(first.add_extension(sample_library()));
+    const auto base = ov::util::get_shared_object_base(dlsym(handle, OV_RUNTIME_EXTENSION_QUERY_ENTRY_NAME));
+    ASSERT_NE(base, nullptr);
+    auto exts = ov::detail::load_extensions(sample_library());
+    ASSERT_FALSE(exts.empty());
+    auto so_ext = std::dynamic_pointer_cast<ov::detail::SOExtension>(exts.front());
+    ASSERT_NE(so_ext, nullptr);
+    EXPECT_EQ(so_ext->runtime_module_base(), base)
+        << "the library is registered by its canonical module base, not by a load handle";
+}
+
+// Opening the same file twice does not map it twice: the second handle refers to the very same module, whose
+// l_name is the path it was first opened with.
+TEST(RuntimeExtensionLoaders, SameFileIsMappedOnce) {
+    void* by_path = open_sample_library();
     ASSERT_NE(by_path, nullptr);
+    void* again = dlopen(sample_library().c_str(), RTLD_NOW | RTLD_NOLOAD);
+    ASSERT_NE(again, nullptr) << dlerror();
+    EXPECT_EQ(again, by_path);
+    link_map* map = nullptr;
+    ASSERT_EQ(dlinfo(by_path, RTLD_DI_LINKMAP, &map), 0);
+    ASSERT_NE(map, nullptr);
+    EXPECT_EQ(std::filesystem::path(map->l_name).filename(), sample_library().filename());
+}
+
+// The shipped library is loaded by path and by its SONAME: both give the same instance, hence the same extension
+// objects. (The sample MODULE has no SONAME: its name is its file name, checked above.)
+TEST(RuntimeExtensionLoaders, ShippedLibraryIsTheSameInstanceByPathAndBySoname) {
+    void* by_path = dlopen(extension_library().c_str(), RTLD_NOW | RTLD_LOCAL);
+    ASSERT_NE(by_path, nullptr) << dlerror();
     void* by_soname = dlopen(OV_EXT_LIBRARY_SONAME, RTLD_NOW | RTLD_NOLOAD);
     ASSERT_NE(by_soname, nullptr) << dlerror();
     EXPECT_EQ(by_soname, by_path);
@@ -54,16 +93,16 @@ TEST(RuntimeExtensionLoaders, SameInstanceByPathAndBySoname) {
 
 // The library was opened before (for example as a dependency of another extension): add_extension(path) works.
 TEST(RuntimeExtensionLoaders, AddExtensionAfterTheLibraryWasOpened) {
-    void* handle = open_library();
+    void* handle = open_sample_library();
     ASSERT_NE(handle, nullptr);
     ov::Core core;
-    EXPECT_NO_THROW(core.add_extension(extension_library()));
+    EXPECT_NO_THROW(core.add_extension(sample_library()));
     expect_scale_add_is_read(core);
 }
 
 // The same library registered twice with different spellings of its path is registered once per Core.
 TEST(RuntimeExtensionLoaders, SameLibraryTwiceWithDifferentPathSpellings) {
-    const std::filesystem::path library = extension_library();
+    const std::filesystem::path library = sample_library();
     ov::Core core;
     ASSERT_NO_THROW(core.add_extension(library.string()));
     const auto other_spelling = library.parent_path() / "." / library.filename();

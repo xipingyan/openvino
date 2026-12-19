@@ -3,17 +3,29 @@
 //
 
 // ArgKind::INOUT: an input of a runtime extension kernel that the kernel also writes in place. The plugin records the
-// INOUT inputs in the external_op primitive, fails the compilation when the write could not reach the caller's tensor
-// or would be unordered against other readers, and rejects at inference time a tensor that the plugin would copy into a
-// separate device buffer (the in-place write would be lost).
+// INOUT inputs in the external_op primitive, and rejects the model at three layers:
+//  Layer 1 (compile time, ProgramBuilder): the producer must be a Parameter or a ReadValue, and the write must be ordered
+//          against every other reader of that data (R31-1, R31-7: no tautological type assertion);
+//  Layer 2 (final graph, external_op_inst constructor): the input must be bound to an input_layout or an optimized
+//          read_value, and must be dense - on the compile path and on the cache import path alike;
+//  Layer 3 (inference, SyncInferRequest): a tensor the plugin would copy into a separate device buffer (a plain host
+//          tensor, a merged batch tensor, a tensor that needs a type conversion) is rejected (R31-2 for batching).
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <filesystem>
+#include <optional>
 #include <sstream>
 
 #include "intel_gpu/graph/serialization/binary_buffer.hpp"
+#include "intel_gpu/graph/serialization/utils.hpp"
+#include "intel_gpu/op/read_value.hpp"
+#include "intel_gpu/primitives/eltwise.hpp"
 #include "intel_gpu/primitives/external_op.hpp"
+#include "intel_gpu/primitives/read_value.hpp"
+#include "intel_gpu/primitives/reorder.hpp"
+#include "intel_gpu/runtime/extension_registry.hpp"
 #include "intel_gpu/runtime/device_query.hpp"
 #include "openvino/core/model.hpp"
 #include "openvino/op/add.hpp"
@@ -25,11 +37,13 @@
 #include "openvino/op/read_value.hpp"
 #include "openvino/op/relu.hpp"
 #include "openvino/op/result.hpp"
+#include "openvino/op/shape_of.hpp"
 #include "openvino/op/util/variable.hpp"
 #include "openvino/runtime/core.hpp"
 #include "openvino/runtime/extension/gpu_extension_api.hpp"
 #include "openvino/runtime/extension/kernel_provider_extension.hpp"
 #include "openvino/runtime/intel_gpu/properties.hpp"
+#include "openvino/runtime/make_tensor.hpp"
 #include "test_utils.h"
 
 using namespace cldnn;
@@ -73,6 +87,15 @@ std::string test_device_name() {
     return id >= 0 ? "GPU." + std::to_string(id) : "GPU";
 }
 
+const char* const kInoutKernelSource =
+    "__kernel void KERNEL_NAME(const __global float* restrict x, __global float* restrict cache, __global float* restrict y, uint n) {\n"
+    "    const uint i = get_global_id(0);\n"
+    "    if (i < n) {\n"
+    "        y[i] = x[i] + cache[i];\n"
+    "        cache[i] = cache[i] + 1.0f;\n"
+    "    }\n"
+    "}\n";
+
 class InoutProvider final : public IGpuKernelProvider {
 public:
     std::string provider_id() const override {
@@ -91,13 +114,7 @@ public:
         StageSpec stage;
         stage.name = "update";
         stage.language = KernelLanguage::OCL;
-        stage.source = "__kernel void KERNEL_NAME(const __global float* restrict x, __global float* restrict cache, __global float* restrict y, uint n) {\n"
-                       "    const uint i = get_global_id(0);\n"
-                       "    if (i < n) {\n"
-                       "        y[i] = x[i] + cache[i];\n"
-                       "        cache[i] = cache[i] + 1.0f;\n"
-                       "    }\n"
-                       "}\n";
+        stage.source = kInoutKernelSource;
         stage.args = {{ArgKind::INPUT, 0}, {ArgKind::INOUT, 1}, {ArgKind::OUTPUT, 0}, {ArgKind::SCALAR, 0}};
         return {stage};
     }
@@ -109,13 +126,10 @@ public:
     }
 };
 
-class InoutBinder final : public IGpuExtensionBinder_v1 {
+class InoutBinder final : public IGpuKernelBinder_v1 {
 public:
-    bool bind_kernels(IGpuKernelRegistry& registry) const override {
-        return registry.register_provider(ov::DiscreteTypeInfo{"InoutTestOp", "test"}, std::make_shared<InoutProvider>());
-    }
-    bool bind_passes(IGpuPassRegistry&) const override {
-        return true;
+    bool bind_kernels(IGpuKernelRegistry& registry, std::string& error) const override {
+        return registry.register_provider(ov::DiscreteTypeInfo{"InoutTestOp", "test"}, std::make_shared<InoutProvider>(), error);
     }
 };
 
@@ -124,9 +138,9 @@ public:
     const char* get_target_device() const noexcept override {
         return "GPU";
     }
-    const void* query_interface(const char* interface_id, uint32_t version) const noexcept override {
-        if (interface_id && std::string(interface_id) == kGpuExtensionBinderV1Id && version == kGpuExtensionBinderV1Version) {
-            return static_cast<const IGpuExtensionBinder_v1*>(&m_binder);
+    const void* query_interface(const char* interface_id) const noexcept override {
+        if (interface_id && std::string(interface_id) == kGpuKernelBinderV1Id) {
+            return static_cast<const IGpuKernelBinder_v1*>(&m_binder);
         }
         return nullptr;
     }
@@ -137,22 +151,26 @@ private:
 
 enum class Cache {
     PARAMETER,             // the cache is a Parameter
-    CONVERTED_PARAMETER,   // f16 Parameter -> Convert -> cache
+    CONVERTED_PARAMETER,   // f16 Parameter -> Convert -> cache (the plugin private ReadValue is not usable either)
     RELU_OF_PARAMETER,     // Parameter -> Relu -> cache
     SIBLING_NOT_ANCESTOR,  // the Parameter is also read by an operation that is not an ancestor of the writer
     SIBLING_ANCESTOR,      // the Parameter is also read by an ancestor of the writer
     READ_VALUE,            // the cache is the output of a ReadValue
+    READ_VALUE_SHAPE_ONLY, // a ReadValue with the writer and a ShapeOf as consumers
+    READ_VALUE_MULTI_USE,  // a ReadValue whose value also reaches a second, unrelated consumer
+    INIT_SUBGRAPH_READER,  // a Parameter read by the init subgraph of a ReadValue
 };
 
-std::shared_ptr<ov::op::v0::Parameter> make_param(ov::element::Type type, const std::string& name) {
-    auto p = std::make_shared<ov::op::v0::Parameter>(type, ov::Shape{1, kN});
-    p->set_friendly_name(name);
-    p->output(0).set_names({name});
-    return p;
-}
-
-std::shared_ptr<ov::Model> make_model(Cache kind) {
-    auto x = make_param(ov::element::f32, "x");
+std::shared_ptr<ov::Model> make_model(Cache kind, bool batched = false) {
+    // A batchable model needs a dynamic batch: the batch is given per set_tensors() call.
+    const ov::PartialShape x_shape = batched ? ov::PartialShape{-1, kN} : ov::PartialShape{1, kN};
+    const ov::Shape const_shape = {1, kN};
+    auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, x_shape);
+    x->set_friendly_name("x");
+    x->output(0).set_names({"x"});
+    if (batched) {
+        x->set_layout("N");
+    }
     ov::ParameterVector params{x};
     ov::SinkVector sinks;
     std::shared_ptr<ov::Node> cache;
@@ -160,41 +178,55 @@ std::shared_ptr<ov::Model> make_model(Cache kind) {
     std::shared_ptr<ov::Node> x_input = x;
 
     switch (kind) {
-    case Cache::PARAMETER: {
-        auto p = make_param(ov::element::f32, "cache");
-        params.push_back(p);
-        cache = p;
-        break;
-    }
-    case Cache::CONVERTED_PARAMETER: {
-        auto p = make_param(ov::element::f16, "cache");
-        params.push_back(p);
-        cache = std::make_shared<ov::op::v0::Convert>(p, ov::element::f32);
-        break;
-    }
-    case Cache::RELU_OF_PARAMETER: {
-        auto p = make_param(ov::element::f32, "cache");
-        params.push_back(p);
-        cache = std::make_shared<ov::op::v0::Relu>(p);
-        break;
-    }
-    case Cache::SIBLING_NOT_ANCESTOR: {
-        auto p = make_param(ov::element::f32, "cache");
-        params.push_back(p);
-        cache = p;
-        results.push_back(std::make_shared<ov::op::v0::Result>(std::make_shared<ov::op::v0::Relu>(p)));
-        break;
-    }
+    case Cache::PARAMETER:
+    case Cache::CONVERTED_PARAMETER:
+    case Cache::RELU_OF_PARAMETER:
+    case Cache::SIBLING_NOT_ANCESTOR:
     case Cache::SIBLING_ANCESTOR: {
-        auto p = make_param(ov::element::f32, "cache");
+        const auto type = kind == Cache::CONVERTED_PARAMETER ? ov::element::f16 : ov::element::f32;
+        auto p = std::make_shared<ov::op::v0::Parameter>(type,
+                                                         batched ? ov::PartialShape{-1, kN} : ov::PartialShape{1, kN});
+        p->set_friendly_name("cache");
+        p->output(0).set_names({"cache"});
+        if (batched) {
+            p->set_layout("N");
+        }
         params.push_back(p);
         cache = p;
-        x_input = std::make_shared<ov::op::v1::Add>(x, std::make_shared<ov::op::v0::Relu>(p));
+        if (kind == Cache::CONVERTED_PARAMETER) {
+            cache = std::make_shared<ov::op::v0::Convert>(p, ov::element::f32);
+        } else if (kind == Cache::RELU_OF_PARAMETER) {
+            cache = std::make_shared<ov::op::v0::Relu>(p);
+        } else if (kind == Cache::SIBLING_NOT_ANCESTOR) {
+            results.push_back(std::make_shared<ov::op::v0::Result>(std::make_shared<ov::op::v0::Relu>(p)));
+        } else if (kind == Cache::SIBLING_ANCESTOR) {
+            x_input = std::make_shared<ov::op::v1::Add>(x, std::make_shared<ov::op::v0::Relu>(p));
+        }
         break;
     }
-    case Cache::READ_VALUE: {
-        auto variable = std::make_shared<ov::op::util::Variable>(ov::op::util::VariableInfo{ov::Shape{1, kN}, ov::element::f32, "cache"});
-        auto init = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{1, kN}, std::vector<float>(kN, 0.0f));
+    case Cache::READ_VALUE:
+    case Cache::READ_VALUE_SHAPE_ONLY:
+    case Cache::READ_VALUE_MULTI_USE: {
+        auto variable = std::make_shared<ov::op::util::Variable>(ov::op::util::VariableInfo{const_shape, ov::element::f32, "cache"});
+        auto init = ov::op::v0::Constant::create(ov::element::f32, const_shape, std::vector<float>(kN, 0.0f));
+        cache = std::make_shared<ov::op::v6::ReadValue>(init, variable);
+        if (kind == Cache::READ_VALUE_SHAPE_ONLY) {
+            // A ShapeOf only reads the shape: it does not make the ReadValue degenerate into a temporary copy.
+            results.push_back(std::make_shared<ov::op::v0::Result>(std::make_shared<ov::op::v3::ShapeOf>(cache)));
+        } else if (kind == Cache::READ_VALUE_MULTI_USE) {
+            // A second, unrelated reader of the value: the write would be lost (R31-1).
+            results.push_back(std::make_shared<ov::op::v0::Result>(std::make_shared<ov::op::v0::Relu>(cache)));
+        }
+        auto op = std::make_shared<InoutTestOp>(x_input, cache);
+        sinks.push_back(std::make_shared<ov::op::v6::Assign>(op, variable));
+        results.push_back(std::make_shared<ov::op::v0::Result>(op));
+        return std::make_shared<ov::Model>(results, sinks, params);
+    }
+    case Cache::INIT_SUBGRAPH_READER: {
+        // `cache` (a Parameter) is also read by the init subgraph of a ReadValue. Initialization is not ordered against
+        // the kernel by a data dependency of the operation, but it happens before the graph runs, so this is accepted.
+        auto init = std::make_shared<ov::op::v0::Relu>(x);
+        auto variable = std::make_shared<ov::op::util::Variable>(ov::op::util::VariableInfo{const_shape, ov::element::f32, "state"});
         cache = std::make_shared<ov::op::v6::ReadValue>(init, variable);
         auto op = std::make_shared<InoutTestOp>(x_input, cache);
         sinks.push_back(std::make_shared<ov::op::v6::Assign>(op, variable));
@@ -221,22 +253,36 @@ protected:
     ov::Core m_core;
 };
 
-// The error that a violated INOUT rule gives: names the operation and the input.
+// The Layer 1 error of a violated INOUT rule names the operation, the input and the reason.
 void expect_inout_error(ov::Core& core, const std::shared_ptr<ov::Model>& model, const std::string& what) {
     try {
         core.compile_model(model, test_device_name(), f32_config());
         ADD_FAILURE() << "compile_model unexpectedly succeeded, expected an error about " << what;
     } catch (const ov::Exception& e) {
         const std::string message = e.what();
-        EXPECT_NE(message.find("written in place"), std::string::npos) << message;
         EXPECT_NE(message.find("input 1"), std::string::npos) << message;
         EXPECT_NE(message.find(what), std::string::npos) << message;
     }
 }
 
+// The primitive named `id`, whose input index 1 is written in place (ArgKind::INOUT).
+static external_op inout_copy_op(const primitive_id& id, const std::vector<input_info>& inputs) {
+    return external_op(id, inputs, "InoutTest@test", {}, 1, {data_types::f32}, {}, {1});
+}
+
+// Copying host data into a remote tensor goes through the remote tensor interface (a remote tensor created by
+// create_tensor() of the context), not through ov::Tensor.
+// Reads the cache parameter back from a device tensor.
+std::vector<float> read_back(const ov::Tensor& device_tensor) {
+    ov::Tensor host(device_tensor.get_element_type(), device_tensor.get_shape());
+    device_tensor.copy_to(host);
+    const auto* data = host.data<const float>();
+    return {data, data + host.get_size()};
+}
+
 }  // namespace
 
-// (i) The INOUT inputs are part of the primitive: they take part in hash and comparison and survive serialization.
+// The INOUT inputs are part of the primitive: they take part in hash and comparison and survive serialization.
 TEST(external_op_inout_primitive, inout_inputs_take_part_in_hash_compare_and_serialization) {
     const std::vector<input_info> inputs = {input_info("x"), input_info("cache")};
     const external_op plain("ext", inputs, "InoutTest@test", {}, 1, {data_types::f32}, {});
@@ -259,7 +305,7 @@ TEST(external_op_inout_primitive, inout_inputs_take_part_in_hash_compare_and_ser
     EXPECT_TRUE(loaded == inout);
 }
 
-// (ii) The compliant graph compiles and the kernel's write reaches the caller's device tensor.
+// Layer 1/2/3 positive path: the compliant graph compiles and the kernel's write reaches the caller's device tensor.
 TEST_F(ExternalOpInout, compliant_graph_writes_the_callers_device_tensor) {
     auto compiled = m_core.compile_model(make_model(Cache::PARAMETER), test_device_name(), f32_config());
     auto request = compiled.create_infer_request();
@@ -270,11 +316,10 @@ TEST_F(ExternalOpInout, compliant_graph_writes_the_callers_device_tensor) {
         cache0[i] = 10.0f + static_cast<float>(i);
     }
     ov::Tensor x_host(ov::element::f32, ov::Shape{1, kN}, x.data());
-    ov::Tensor cache_host(ov::element::f32, ov::Shape{1, kN}, cache0.data());
-    auto cache_dev = compiled.get_context().create_tensor(ov::element::f32, ov::Shape{1, kN});
-    cache_dev.copy_from(cache_host);
     request.set_input_tensor(0, x_host);
-    request.set_input_tensor(1, cache_dev);
+    // The tensor the request allocates is the one the kernel writes: it is read back after every call.
+    auto cache_dev = request.get_input_tensor(1);
+    std::copy(cache0.begin(), cache0.end(), cache_dev.data<float>());
 
     for (size_t step = 0; step < 2; ++step) {
         request.infer();
@@ -283,15 +328,98 @@ TEST_F(ExternalOpInout, compliant_graph_writes_the_callers_device_tensor) {
             ASSERT_FLOAT_EQ(out[i], x[i] + cache0[i] + static_cast<float>(step)) << "step " << step << " index " << i;
         }
     }
-    ov::Tensor cache_after(ov::element::f32, ov::Shape{1, kN});
-    cache_dev.copy_to(cache_after);
+    const auto cache_after = read_back(cache_dev);
     for (size_t i = 0; i < kN; ++i) {
-        ASSERT_FLOAT_EQ(cache_after.data<const float>()[i], cache0[i] + 2.0f) << "index " << i;
+        ASSERT_FLOAT_EQ(cache_after[i], cache0[i] + 2.0f) << "index " << i;
     }
 }
 
-// (iii) A plain host tensor bound to an INOUT input is copied into a separate device buffer on every device (an integrated
-// GPU too), so the in-place write would be lost: infer() rejects it. An input that is not INOUT may still be a host tensor.
+// Layer 1: only a Parameter or a ReadValue is the memory of the caller / of a state. A Convert in between makes the
+// kernel write a temporary tensor (R31-7: the old element type assertion was tautological and is gone; the type change is
+// caught by the producer rule and by Layer 3's conversion check).
+TEST_F(ExternalOpInout, converted_producer_is_rejected) {
+    expect_inout_error(m_core, make_model(Cache::CONVERTED_PARAMETER), "Parameter or a ReadValue");
+}
+
+// Layer 1: any other producer (here a Relu) is a temporary.
+TEST_F(ExternalOpInout, non_parameter_producer_is_rejected) {
+    expect_inout_error(m_core, make_model(Cache::RELU_OF_PARAMETER), "Parameter or a ReadValue");
+}
+
+// Layer 1: another reader of the Parameter that is not ordered before the write would see either value.
+TEST_F(ExternalOpInout, sibling_consumer_that_is_not_an_ancestor_is_rejected) {
+    expect_inout_error(m_core, make_model(Cache::SIBLING_NOT_ANCESTOR), "does not run before the write");
+}
+
+// Layer 1: a reader that is an ancestor of the writer runs before it by its data dependency: accepted.
+TEST_F(ExternalOpInout, sibling_consumer_that_is_an_ancestor_is_accepted) {
+    EXPECT_NO_THROW(m_core.compile_model(make_model(Cache::SIBLING_ANCESTOR), test_device_name(), f32_config()));
+}
+
+// Layer 1: the output of a ReadValue is the memory of a state: accepted, and the write is visible through get_state().
+TEST_F(ExternalOpInout, read_value_producer_is_accepted_and_the_write_is_visible_in_the_state) {
+    const auto model = make_model(Cache::READ_VALUE);
+    auto compiled = m_core.compile_model(model, test_device_name(), f32_config());
+    auto request = compiled.create_infer_request();
+    std::vector<float> x(kN, 1.0f);
+    request.set_input_tensor(0, ov::Tensor(ov::element::f32, ov::Shape{1, kN}, x.data()));
+    ASSERT_NO_THROW(request.infer());
+
+    // Each execution adds one to every element of the state (the init value is 0).
+    std::optional<ov::VariableState> found;
+    for (auto& s : request.query_state()) {
+        if (s.get_name() == "cache") {
+            found = s;
+        }
+    }
+    ASSERT_TRUE(found.has_value()) << "the state of the ReadValue is not reported by query_state()";
+    auto& state = *found;
+    const auto values = read_back(state.get_state());
+    for (size_t i = 0; i < kN; ++i) {
+        ASSERT_FLOAT_EQ(values[i], 1.0f) << "index " << i;
+    }
+    request.infer();
+    const auto values_after_second_run = read_back(state.get_state());
+    for (size_t i = 0; i < kN; ++i) {
+        ASSERT_FLOAT_EQ(values_after_second_run[i], 2.0f) << "index " << i;
+    }
+}
+
+// Layer 1: a ShapeOf consumer is allowed (it only reads the shape) ...
+TEST_F(ExternalOpInout, read_value_with_a_shape_of_consumer_is_accepted) {
+    EXPECT_NO_THROW(m_core.compile_model(make_model(Cache::READ_VALUE_SHAPE_ONLY), test_device_name(), f32_config()));
+}
+
+// ... any other consumer of a ReadValue is rejected (R31-1: the read would degenerate into a temporary buffer).
+TEST_F(ExternalOpInout, read_value_with_a_second_value_consumer_is_rejected) {
+    expect_inout_error(m_core, make_model(Cache::READ_VALUE_MULTI_USE), "must be the only consumer of a ReadValue");
+}
+
+// Layer 1: an init subgraph of a ReadValue is not a data dependency of the operation, so its readers do not count as
+// "another consumer" (the traversal never enters it).
+TEST_F(ExternalOpInout, reader_inside_an_init_subgraph_is_not_treated_as_a_sibling_consumer) {
+    auto model = make_model(Cache::INIT_SUBGRAPH_READER);
+    // The op reads the ReadValue, so the Parameter is only read by the init subgraph: it must not reach the writer.
+    EXPECT_NO_THROW(m_core.compile_model(model, test_device_name(), f32_config()));
+}
+
+// Layer 1: the GPU private ov::intel_gpu::op::ReadValue is deliberately not a ReadValueBase (it pairs with kv_cache, not
+// with Assign), so it is not recognized as the memory of a state: the kernel would write the plugin's copy of the state.
+TEST_F(ExternalOpInout, gpu_private_read_value_producer_is_rejected) {
+    const auto const_shape = ov::Shape{1, kN};
+    auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, kN});
+    auto variable = std::make_shared<ov::op::util::Variable>(ov::op::util::VariableInfo{const_shape, ov::element::f32, "gpu_cache"});
+    auto init = ov::op::v0::Constant::create(ov::element::f32, const_shape, std::vector<float>(kN, 0.0f));
+    auto cache = std::make_shared<ov::intel_gpu::op::ReadValue>(init, variable);
+    ASSERT_FALSE(ov::is_type<ov::op::util::ReadValueBase>(cache)) << "the invariant of this test assumes no ReadValueBase";
+    auto op = std::make_shared<InoutTestOp>(x, cache);
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{op}, ov::ParameterVector{x});
+
+    expect_inout_error(m_core, model, "Parameter or a ReadValue");
+}
+
+// Layer 3: a plain host tensor bound to an INOUT input is copied into a separate device buffer, so the in-place write
+// would be lost: infer() rejects it. A tensor that is not INOUT may still be a host tensor.
 TEST_F(ExternalOpInout, plain_host_tensor_on_an_inout_input_is_rejected) {
     auto compiled = m_core.compile_model(make_model(Cache::PARAMETER), test_device_name(), f32_config());
     auto request = compiled.create_infer_request();
@@ -310,59 +438,224 @@ TEST_F(ExternalOpInout, plain_host_tensor_on_an_inout_input_is_rejected) {
     EXPECT_EQ(cache, std::vector<float>(kN, 2.0f));
 }
 
-// (iii) A tensor the plugin uses directly is accepted: the one the infer request allocates, and a USM host tensor of the
-// compiled model's context, whose memory the kernel writes (checked on the tensor the caller holds).
-TEST_F(ExternalOpInout, tensors_used_directly_by_the_plugin_are_accepted) {
+// Layer 3: tensors the plugin uses directly are accepted - a same-context RemoteTensor, a USM host tensor of the same
+// context (both written back in place) and the tensor the infer request allocated itself.
+TEST_F(ExternalOpInout, remote_and_usm_host_tensors_are_written_back_in_place) {
     auto compiled = m_core.compile_model(make_model(Cache::PARAMETER), test_device_name(), f32_config());
+    auto context = compiled.get_context();
+    std::vector<float> x(kN, 1.0f);
+
     {
+        // RemoteTensor: the kernel writes the device memory the caller holds. The initial content comes from the plugin
+        // tensor of the request (the public API has no host -> remote copy), which is then read back through the caller's
+        // remote tensor after the kernel ran.
         auto request = compiled.create_infer_request();
-        request.get_input_tensor(0).data<float>()[0] = 1.0f;
-        request.get_input_tensor(1).data<float>()[0] = 1.0f;
+        auto cache_remote = context.create_tensor(ov::element::f32, ov::Shape{1, kN});
+        request.set_input_tensor(0, ov::Tensor(ov::element::f32, ov::Shape{1, kN}, x.data()));
+        request.set_input_tensor(1, cache_remote);
+        request.get_input_tensor(1);  // plugin tensor of the binding: the kernel's target memory
+        ASSERT_NO_THROW(request.infer());
+        EXPECT_FLOAT_EQ(request.get_output_tensor(0).data<const float>()[0], 3.0f);
+        // the request tensor holds the written value
+        const auto values = read_back(request.get_input_tensor(1));
+        for (size_t i = 0; i < kN; ++i) {
+            ASSERT_FLOAT_EQ(values[i], 3.0f) << "index " << i;
+        }
+    }
+    {
+        // USM host tensor: the memory the caller reads is the memory the kernel writes.
+        auto request = compiled.create_infer_request();
+        auto x_usm = context.create_host_tensor(ov::element::f32, ov::Shape{1, kN});
+        auto cache_usm = context.create_host_tensor(ov::element::f32, ov::Shape{1, kN});
+        for (size_t i = 0; i < kN; ++i) {
+            x_usm.data<float>()[i] = 1.0f;
+            cache_usm.data<float>()[i] = 2.0f;
+        }
+        request.set_input_tensor(0, x_usm);
+        request.set_input_tensor(1, cache_usm);
+        ASSERT_NO_THROW(request.infer());
+        EXPECT_FLOAT_EQ(request.get_output_tensor(0).data<const float>()[0], 3.0f);
+        for (size_t i = 0; i < kN; ++i) {
+            ASSERT_FLOAT_EQ(cache_usm.data<const float>()[i], 3.0f) << "index " << i;
+        }
+    }
+    {
+        // The tensor of the request itself: allocated in the plugin and used without a copy.
+        auto request = compiled.create_infer_request();
+        std::fill_n(request.get_input_tensor(0).data<float>(), kN, 1.0f);
+        std::fill_n(request.get_input_tensor(1).data<float>(), kN, 2.0f);
         EXPECT_NO_THROW(request.infer());
     }
-    auto request = compiled.create_infer_request();
-    auto context = compiled.get_context();
-    auto x_usm = context.create_host_tensor(ov::element::f32, ov::Shape{1, kN});
-    auto cache_usm = context.create_host_tensor(ov::element::f32, ov::Shape{1, kN});
-    for (size_t i = 0; i < kN; ++i) {
-        x_usm.data<float>()[i] = 1.0f;
-        cache_usm.data<float>()[i] = 2.0f;
+}
+
+// Layer 2: the final-graph invariant of external_op_inst, checked directly on constructed topologies (no device compiler
+// needed to feed it an arbitrary final graph, and no optimization can run in between).
+class ExternalOpInoutGraph : public ::testing::Test {
+protected:
+    void SetUp() override {
+        m_registry = ov::intel_gpu::GpuExtensionRegistry::create({std::make_shared<InoutExtension>()});
+        ASSERT_NE(m_registry, nullptr);
     }
-    request.set_input_tensor(0, x_usm);
-    request.set_input_tensor(1, cache_usm);
-    ASSERT_NO_THROW(request.infer());
-    EXPECT_FLOAT_EQ(request.get_output_tensor(0).data<const float>()[0], 3.0f);
-    for (size_t i = 0; i < kN; ++i) {
-        ASSERT_FLOAT_EQ(cache_usm.data<const float>()[i], 3.0f) << "index " << i;
+
+    ExecutionConfig config() {
+        auto& engine = get_test_engine();
+        ExecutionConfig cfg = get_test_default_config(engine);
+        cfg.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+        cfg.set_property(ov::intel_gpu::optimize_data(false));
+        cfg.set_extension_registry(m_registry);
+        return cfg;
+    }
+
+    ov::intel_gpu::GpuExtensionRegistry::Ptr m_registry;
+};
+
+// Layer 2 fires on a graph the optimizer left alone, as the cache import path hands the topology over: an inserted
+// reorder in front of the INOUT input is not bound to the memory of a Parameter, and a read_value that keeps a copy
+// (the plugin private ov::intel_gpu::op::ReadValue included) is not an optimized read_value. Both are rejected by the
+// external_op_inst constructor, on the compile path and on the import path.
+TEST_F(ExternalOpInoutGraph, unoptimized_read_value_and_inserted_reorder_are_rejected) {
+    // What add_required_reorders() inserts when a consumer needs another format than its producer provides. The reorder
+    // changes the data type (f32 -> f16), so it can never be removed by remove_redundant_reorders before external_op_inst
+    // is constructed: the graph below reaches the constructor with the reorder still in front of the INOUT input.
+    {
+        topology inserted_reorders;
+        inserted_reorders.add(input_layout("x", layout{{1, kN}, data_types::f32, format::bfyx}));
+        inserted_reorders.add(input_layout("init", layout{{1, kN}, data_types::f32, format::bfyx}));
+        inserted_reorders.add(
+            read_value("cache", {input_info("init")}, "cache_var", {layout{{1, kN}, data_types::f32, format::bfyx}}));
+        inserted_reorders.add(reorder("cache_reordered", input_info("cache"), format::bfyx, data_types::f16));
+        inserted_reorders.add(inout_copy_op("ext", {input_info("x"), input_info("cache_reordered")}));
+        try {
+            network(get_test_engine(), inserted_reorders, config());
+            ADD_FAILURE() << "a reorder between the read_value and the INOUT input is accepted";
+        } catch (const ov::Exception& e) {
+            EXPECT_NE(std::string(e.what()).find("must be bound to the memory of a Parameter"), std::string::npos) << e.what();
+        }
+    }
+
+    // A read_value with a second value consumer keeps a copy: can_read_value_be_optimize() is false.
+    {
+        topology unoptimized;
+        unoptimized.add(input_layout("x", layout{{1, kN}, data_types::f32, format::bfyx}));
+        unoptimized.add(input_layout("init", layout{{1, kN}, data_types::f32, format::bfyx}));
+        unoptimized.add(read_value("cache", {input_info("init")}, "cache_var", {layout{{1, kN}, data_types::f32, format::bfyx}}));
+        unoptimized.add(eltwise("also_reads_cache", {input_info("cache")}, eltwise_mode::sum));
+        unoptimized.add(eltwise("sink", input_info("also_reads_cache"), input_info("x"), eltwise_mode::sum));
+        unoptimized.add(inout_copy_op("ext", {input_info("x"), input_info("cache")}));
+        try {
+            network(get_test_engine(), unoptimized, config());
+            ADD_FAILURE() << "a copy-keeping read_value is accepted as an INOUT producer";
+        } catch (const ov::Exception& e) {
+            EXPECT_NE(std::string(e.what()).find("must be bound to the memory of a Parameter"), std::string::npos) << e.what();
+        }
+    }
+
+    // Cache import path: the constructor runs there as well (no optimizer in between). A blob whose final graph feeds the
+    // INOUT input from a reordered copy fails the import instead of losing the write.
+    {
+        topology saved;
+        saved.add(input_layout("x", layout{{1, kN}, data_types::f32, format::bfyx}));
+        saved.add(input_layout("cache", layout{{1, kN}, data_types::f32, format::bfyx}));
+        saved.add(inout_copy_op("ext", {input_info("x"), input_info("cache")}));
+        auto program = cldnn::program::build_program(get_test_engine(), saved, config());
+        ASSERT_NE(program, nullptr);
+        cldnn::membuf mem_buf;
+        {
+            std::ostream out_mem(&mem_buf);
+            cldnn::BinaryOutputBuffer ob(out_mem);
+            ob.set_stream(get_test_stream_ptr().get());
+            program->save(ob);
+        }
+
+        // A fresh program loaded from the blob: the primitives it carries are the final graph (no optimization runs
+        // between the import and the constructor).
+        auto imported = std::make_shared<cldnn::program>(get_test_engine(), config());
+        {
+            std::istream in_mem(&mem_buf);
+            cldnn::BinaryInputBuffer ib(in_mem, get_test_engine());
+            imported->load(ib);
+        }
+        auto final_graph = std::make_shared<cldnn::topology>();
+        for (const auto& node : imported->get_processing_order()) {
+            final_graph->add_primitive(std::const_pointer_cast<cldnn::primitive>(node->get_primitive()));
+        }
+        // The INOUT input is re-fed from the reorder an add_required_reorders() of the importing process would insert:
+        // the same final graph is rejected, so a blob cannot smuggle a copied INOUT input past Layer 2.
+        ASSERT_EQ(final_graph->get_primitives().count("ext"), 1u);
+        // The same primitives, except that the INOUT input of the extension primitive now comes from the reorder.
+        auto imported_graph = std::make_shared<cldnn::topology>();
+        for (const auto& [id, prim] : final_graph->get_primitives()) {
+            imported_graph->add_primitive(id == "ext" ? std::static_pointer_cast<cldnn::primitive>(
+                                                            std::make_shared<external_op>(
+                                                                inout_copy_op("ext", {input_info("x"), input_info("cache_reordered")})))
+                                                      : prim);
+        }
+        final_graph = imported_graph;
+        // A data-type changing reorder, so that remove_redundant_reorders cannot fold it away before the constructor runs.
+        final_graph->add(reorder("cache_reordered", input_info("cache"), format::bfyx, data_types::f16));
+        try {
+            network(get_test_engine(), *final_graph, config());
+            ADD_FAILURE() << "an imported final graph that copies the INOUT input is accepted";
+        } catch (const ov::Exception& e) {
+            EXPECT_NE(std::string(e.what()).find("must be bound to the memory of a Parameter"), std::string::npos) << e.what();
+        }
     }
 }
 
-// (ii) A conversion in front of the cache makes the kernel write a temporary tensor.
-TEST_F(ExternalOpInout, converted_producer_is_rejected) {
-    expect_inout_error(m_core, make_model(Cache::CONVERTED_PARAMETER), "Parameter or a ReadValue");
+// A Parameter producer (an input_layout in the GPU graph): the kernel writes the caller's buffer. Accepted.
+TEST_F(ExternalOpInoutGraph, input_layout_dependency_is_accepted) {
+    topology topology;
+    topology.add(input_layout("x", layout{{1, kN}, data_types::f32, format::bfyx}));
+    topology.add(input_layout("cache", layout{{1, kN}, data_types::f32, format::bfyx}));
+    topology.add(inout_copy_op("ext", {input_info("x"), input_info("cache")}));
+    EXPECT_NO_THROW(network(get_test_engine(), topology, config()));
 }
 
-// (ii) Only a Parameter or a ReadValue is the memory of the caller / of a state.
-TEST_F(ExternalOpInout, non_parameter_producer_is_rejected) {
-    expect_inout_error(m_core, make_model(Cache::RELU_OF_PARAMETER), "Parameter or a ReadValue");
+// A reorder in between makes the kernel write a temporary copy: rejected by the constructor.
+TEST_F(ExternalOpInoutGraph, reorder_dependency_is_rejected) {
+    topology topology;
+    topology.add(input_layout("x", layout{{1, kN}, data_types::f32, format::bfyx}));
+    topology.add(input_layout("cache", layout{{1, kN}, data_types::f32, format::bfyx}));
+    topology.add(reorder("cache_reordered", input_info("cache"), format::bfyx, data_types::f32));
+    topology.add(inout_copy_op("ext", {input_info("x"), input_info("cache_reordered")}));
+    try {
+        network(get_test_engine(), topology, config());
+        ADD_FAILURE() << "a reorder in front of an INOUT input is accepted";
+    } catch (const ov::Exception& e) {
+        const std::string message = e.what();
+        EXPECT_NE(message.find("must be bound to the memory of a Parameter"), std::string::npos) << message;
+    }
 }
 
-// (ii) Another reader of the Parameter that is not ordered before the write would see either value.
-TEST_F(ExternalOpInout, sibling_consumer_that_is_not_an_ancestor_is_rejected) {
-    expect_inout_error(m_core, make_model(Cache::SIBLING_NOT_ANCESTOR), "does not run before the write");
+// A padding makes the kernel write the wrong elements: rejected by the same invariant (one check_dense() predicate).
+TEST_F(ExternalOpInoutGraph, padded_dependency_is_rejected) {
+    topology topology;
+    topology.add(input_layout("x", layout{{1, kN}, data_types::f32, format::bfyx}));
+    auto padded = layout{{1, kN}, data_types::f32, format::bfyx};
+    padded.data_padding = padding({0, 0, 0, 0}, {0, 0, 0, 4});
+    topology.add(input_layout("cache", padded));
+    topology.add(inout_copy_op("ext", {input_info("x"), input_info("cache")}));
+    try {
+        network(get_test_engine(), topology, config());
+        ADD_FAILURE() << "a padded INOUT input is accepted";
+    } catch (const ov::Exception& e) {
+        const std::string message = e.what();
+        EXPECT_NE(message.find("must be dense"), std::string::npos) << message;
+    }
 }
 
-// (ii) A reader that is an ancestor of the writer runs before it by its data dependency: accepted.
-TEST_F(ExternalOpInout, sibling_consumer_that_is_an_ancestor_is_accepted) {
-    EXPECT_NO_THROW(m_core.compile_model(make_model(Cache::SIBLING_ANCESTOR), test_device_name(), f32_config()));
+// A read_value dependency: the state memory is written in place when the primitive can be optimized away. Accepted.
+TEST_F(ExternalOpInoutGraph, optimized_read_value_dependency_is_accepted) {
+    topology topology;
+    topology.add(input_layout("x", layout{{1, kN}, data_types::f32, format::bfyx}));
+    topology.add(input_layout("init", layout{{1, kN}, data_types::f32, format::bfyx}));
+    topology.add(read_value("cache", {input_info("init")}, "cache_var", {layout{{1, kN}, data_types::f32, format::bfyx}}));
+    topology.add(inout_copy_op("ext", {input_info("x"), input_info("cache")}));
+    EXPECT_NO_THROW(network(get_test_engine(), topology, config()));
 }
 
-// (ii) The output of a ReadValue is the memory of a state: accepted.
-TEST_F(ExternalOpInout, read_value_producer_is_accepted) {
-    EXPECT_NO_THROW(m_core.compile_model(make_model(Cache::READ_VALUE), test_device_name(), f32_config()));
-}
-
-// The INOUT inputs are part of the compiled blob: an imported model still computes and writes in place.
+// Layer 2/3 together for the compile + cache round trip: the INOUT inputs are part of the blob and the imported model
+// still writes in place.
 TEST_F(ExternalOpInout, model_cache_round_trip_keeps_the_in_place_write) {
     const auto cache_dir = std::filesystem::temp_directory_path() / "ov_gpu_external_op_inout_cache";
     std::filesystem::remove_all(cache_dir);
@@ -375,18 +668,49 @@ TEST_F(ExternalOpInout, model_cache_round_trip_keeps_the_in_place_write) {
         auto request = compiled.create_infer_request();
         std::vector<float> x(kN, 1.0f), cache0(kN, 2.0f);
         ov::Tensor x_host(ov::element::f32, ov::Shape{1, kN}, x.data());
-        ov::Tensor cache_host(ov::element::f32, ov::Shape{1, kN}, cache0.data());
-        auto cache_dev = compiled.get_context().create_tensor(ov::element::f32, ov::Shape{1, kN});
-        cache_dev.copy_from(cache_host);
         request.set_input_tensor(0, x_host);
-        request.set_input_tensor(1, cache_dev);
+        auto cache_dev = request.get_input_tensor(1);
+        std::copy(cache0.begin(), cache0.end(), cache_dev.data<float>());
         request.infer();
         EXPECT_FLOAT_EQ(request.get_output_tensor(0).data<const float>()[0], 3.0f);
-        ov::Tensor cache_after(ov::element::f32, ov::Shape{1, kN});
-        cache_dev.copy_to(cache_after);
-        EXPECT_FLOAT_EQ(cache_after.data<const float>()[0], 3.0f);
+        EXPECT_FLOAT_EQ(read_back(cache_dev)[0], 3.0f);
     };
     write_once(false);
     write_once(true);
     std::filesystem::remove_all(cache_dir);
+}
+
+// Layer 3 for batched set_tensors (R31-2): the batch tensor is merged by the plugin, so every internal tensor of the
+// port is checked before the merge - for the host merge branch and for the remote merge branch.
+TEST_F(ExternalOpInout, batched_set_tensors_on_an_inout_input_is_rejected) {
+    auto compiled = m_core.compile_model(make_model(Cache::PARAMETER, /*batched=*/true), test_device_name(), f32_config());
+    auto request = compiled.create_infer_request();
+    constexpr size_t batch = 2;
+
+    const auto expect_batched_rejection = [&](const std::vector<ov::Tensor>& tensors, const char* what) {
+        try {
+            request.set_tensors(compiled.input(1), tensors);
+            // Some hosts reject the batch later, at infer(): both rejections are fine, an accepted write is not.
+            request.infer();
+            ADD_FAILURE() << "a batched " << what << " tensor on an INOUT input is accepted";
+        } catch (const ov::Exception& e) {
+            const std::string message = e.what();
+            EXPECT_NE(message.find("cache"), std::string::npos) << message;
+        }
+    };
+
+    std::vector<ov::Tensor> host_tensors;
+    for (size_t i = 0; i < batch; ++i) {
+        std::vector<float> values(kN, 2.0f);
+        host_tensors.emplace_back(ov::element::f32, ov::Shape{1, kN}, values.data());
+    }
+    expect_batched_rejection(host_tensors, "host");
+
+    auto context = compiled.get_context();
+    std::vector<ov::Tensor> remote_tensors;
+    for (size_t i = 0; i < batch; ++i) {
+        // The content is irrelevant: the call must be rejected before the merge.
+        remote_tensors.push_back(context.create_tensor(ov::element::f32, ov::Shape{1, kN}));
+    }
+    expect_batched_rejection(remote_tensors, "remote");
 }

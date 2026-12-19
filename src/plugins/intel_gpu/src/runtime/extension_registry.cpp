@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <set>
 
 #include "openvino/core/except.hpp"
 #include "openvino/core/so_extension.hpp"
@@ -52,9 +53,90 @@ ext::DeviceCaps make_ext_device_caps(const cldnn::device_info& info, bool use_cm
     return caps;
 }
 
-GpuExtensionRegistry::Ptr GpuExtensionRegistry::create(const std::vector<ov::Extension::Ptr>& gpu_extensions) {
-    auto registry = std::make_shared<GpuExtensionRegistry>();
-    for (const auto& ext : gpu_extensions) {
+namespace {
+
+struct StagedKernel {
+    ov::DiscreteTypeInfo op_type;
+    std::shared_ptr<const ext::IGpuKernelProvider> provider;
+    std::string provider_id;
+};
+
+/**
+ * @brief Per-extension staging area handed to the binders: it implements both registration interfaces but only records
+ * the entries of one extension. Nothing reaches the registry unless the whole extension is committed.
+ */
+class Staging final : public ext::IGpuKernelRegistry, public ext::IGpuPassRegistry {
+public:
+    bool register_provider(const ov::DiscreteTypeInfo& op_type,
+                           std::shared_ptr<const ext::IGpuKernelProvider> provider,
+                           std::string& error) override {
+        if (!provider) {
+            error = "null kernel provider";
+            return false;
+        }
+        if (op_type.name == nullptr) {
+            error = "kernel provider has no operation type name";
+            return false;
+        }
+        const auto id = provider->provider_id();
+        if (id.empty()) {
+            error = std::string("kernel provider of operation type '") + op_type.name + "' has an empty provider id";
+            return false;
+        }
+        if (op_types.count(op_type)) {
+            error = std::string("operation type '") + op_type.name + "' is registered twice by the same extension";
+            return false;
+        }
+        if (!provider_ids.insert(id).second) {
+            error = "provider id '" + id + "' is registered twice by the same extension";
+            return false;
+        }
+        op_types.insert(op_type);
+        kernels.push_back({op_type, std::move(provider), id});
+        return true;
+    }
+
+    bool register_pass(ext::GpuPassDescriptor desc, std::string& error) override {
+        if (desc.name.empty()) {
+            error = "pass has an empty name";
+            return false;
+        }
+        if (desc.stage != ext::GpuPassStage::PRE_GPU_TRANSFORMATIONS) {
+            error = "pass '" + desc.name + "' uses an unsupported stage " + std::to_string(static_cast<uint32_t>(desc.stage));
+            return false;
+        }
+        if (!desc.register_fn) {
+            error = "pass '" + desc.name + "' has no register function";
+            return false;
+        }
+        if (!pass_names.insert(desc.name).second) {
+            error = "pass '" + desc.name + "' is registered twice by the same extension";
+            return false;
+        }
+        passes.push_back(std::move(desc));
+        return true;
+    }
+
+    std::vector<StagedKernel> kernels;
+    std::vector<ext::GpuPassDescriptor> passes;
+
+private:
+    std::set<ov::DiscreteTypeInfo> op_types;
+    std::set<std::string> provider_ids;
+    std::set<std::string> pass_names;
+};
+
+}  // namespace
+
+GpuExtensionRegistry::GpuExtensionRegistry() = default;
+
+GpuExtensionRegistry::Ptr GpuExtensionRegistry::create(const std::vector<ov::Extension::Ptr>& extensions, std::string* error) {
+    if (extensions.empty()) {
+        return nullptr;
+    }
+    std::shared_ptr<GpuExtensionRegistry> registry(new GpuExtensionRegistry());
+    std::vector<std::string> errors;
+    for (const auto& ext : extensions) {
         auto ext_obj = ext;
         if (auto so_ext = std::dynamic_pointer_cast<ov::detail::SOExtension>(ext_obj)) {
             ext_obj = so_ext->extension();
@@ -63,93 +145,117 @@ GpuExtensionRegistry::Ptr GpuExtensionRegistry::create(const std::vector<ov::Ext
         if (!provider_ext) {
             continue;
         }
-        // A runtime extension that cannot be bound must not break compilations that do not use it: the failure is
-        // recorded and reported by the compilations that need the extension (see GpuExtensionRegistry::errors()).
-        const void* iface = provider_ext->query_interface(ext::kGpuExtensionBinderV1Id, ext::kGpuExtensionBinderV1Version);
-        if (iface == nullptr) {
-            registry->m_errors.push_back(std::string("Runtime extension does not provide ") + ext::kGpuExtensionBinderV1Id + " version " +
-                                         std::to_string(ext::kGpuExtensionBinderV1Version));
+        const std::string ext_name = provider_ext->get_type_info().name;
+        const void* kernel_iface = provider_ext->query_interface(ext::kGpuKernelBinderV1Id);
+        const void* pass_iface = provider_ext->query_interface(ext::kGpuPassBinderV1Id);
+        if (kernel_iface == nullptr && pass_iface == nullptr) {
+            errors.push_back("runtime extension " + ext_name + " provides neither " + ext::kGpuKernelBinderV1Id + " nor " +
+                             ext::kGpuPassBinderV1Id);
             continue;
+        }
+
+        // Bind into a staging area first: a failing extension must not leave anything behind in the registry.
+        Staging staging;
+        std::string bind_error;
+        if (kernel_iface != nullptr) {
+            const auto* binder = static_cast<const ext::IGpuKernelBinder_v1*>(kernel_iface);
+            if (!binder->bind_kernels(staging, bind_error)) {
+                errors.push_back("runtime extension " + ext_name + " failed to register kernel providers: " +
+                                 (bind_error.empty() ? std::string{"no reason reported"} : bind_error));
+                continue;
+            }
+        }
+        std::string pass_content_hash;
+        if (pass_iface != nullptr) {
+            const auto* binder = static_cast<const ext::IGpuPassBinder_v1*>(pass_iface);
+            const char* hash = binder->content_hash();
+            if (hash == nullptr || hash[0] == '\0') {
+                errors.push_back("runtime extension " + ext_name + " reports an empty pass content hash");
+                continue;
+            }
+            pass_content_hash = hash;
+            if (!binder->bind_passes(staging, bind_error)) {
+                errors.push_back("runtime extension " + ext_name + " failed to register passes: " +
+                                 (bind_error.empty() ? std::string{"no reason reported"} : bind_error));
+                continue;
+            }
+        }
+
+        // Cross-extension conflicts are checked before anything is merged.
+        std::string conflict;
+        for (const auto& kernel : staging.kernels) {
+            if (registry->m_by_type.count(kernel.op_type)) {
+                conflict = std::string("operation type '") + kernel.op_type.name + "' is already registered by another extension";
+                break;
+            }
+            if (registry->m_by_id.count(kernel.provider_id)) {
+                conflict = "provider id '" + kernel.provider_id + "' is already registered by another extension";
+                break;
+            }
+        }
+        if (conflict.empty()) {
+            for (const auto& pass : staging.passes) {
+                const auto clash = std::find_if(registry->m_passes.begin(), registry->m_passes.end(), [&pass](const auto& committed) {
+                    return std::get<1>(committed) == pass.name;
+                });
+                if (clash != registry->m_passes.end()) {
+                    conflict = "pass '" + pass.name + "' is already registered by another extension";
+                    break;
+                }
+            }
+        }
+        if (!conflict.empty()) {
+            errors.push_back("runtime extension " + ext_name + " conflicts with an already bound extension: " + conflict);
+            continue;
+        }
+
+        // Commit: both tables and the owner list are only appended here, after every check passed.
+        for (auto& kernel : staging.kernels) {
+            registry->m_by_id.emplace(kernel.provider_id, kernel.provider);
+            registry->m_by_type.emplace(kernel.op_type, std::move(kernel.provider));
+        }
+        for (auto& pass : staging.passes) {
+            registry->m_passes.emplace_back(pass_content_hash, pass.name, pass.stage, std::move(pass.register_fn));
         }
         registry->m_owners.push_back(ext);
-        const auto* binder = static_cast<const ext::IGpuExtensionBinder_v1*>(iface);
-        if (!binder->bind_kernels(*registry)) {
-            registry->m_errors.push_back("Runtime extension failed to register kernel providers (duplicate operation type or provider id: is the same "
-                                         "runtime extension loaded twice from different paths?)");
-            continue;
-        }
-        if (!binder->bind_passes(*registry)) {
-            registry->m_errors.push_back("Runtime extension failed to register passes (duplicate pass name: is the same runtime extension loaded twice "
-                                         "from different paths?)");
-        }
     }
-    if (registry->m_owners.empty() && registry->m_errors.empty()) {
+
+    if (!errors.empty()) {
+        if (error != nullptr) {
+            std::string joined;
+            for (const auto& e : errors) {
+                joined += (joined.empty() ? "" : "; ") + e;
+            }
+            *error = joined;
+        }
+        // No partial residue: a registry that bound only some extensions is never handed out.
         return nullptr;
     }
-    registry->freeze();
+    if (registry->m_owners.empty()) {
+        return nullptr;
+    }
     return registry;
 }
 
-bool GpuExtensionRegistry::register_provider(const ov::DiscreteTypeInfo& op_type, std::shared_ptr<const ext::IGpuKernelProvider> provider) {
-    if (m_frozen || !provider || op_type.name == nullptr) {
-        return false;
-    }
-    const auto id = provider->provider_id();
-    if (m_by_type.count(op_type) || m_by_id.count(id)) {
-        return false;
-    }
-    m_by_type.emplace(op_type, provider);
-    m_by_id.emplace(id, std::move(provider));
-    return true;
-}
-
-bool GpuExtensionRegistry::register_pass(const std::string& name, ext::GpuPassStage stage, ext::GpuPassRegisterFn fn) {
-    if (m_frozen || name.empty() || !fn) {
-        return false;
-    }
-    for (const auto& p : m_passes) {
-        if (std::get<0>(p) == name) {
-            return false;
-        }
-    }
-    m_passes.emplace_back(name, stage, std::move(fn));
-    return true;
-}
-
-void GpuExtensionRegistry::freeze() {
-    m_frozen = true;
-}
-
-std::string GpuExtensionRegistry::errors_to_string() const {
-    std::string result;
-    for (const auto& error : m_errors) {
-        result += (result.empty() ? "" : "; ") + error;
-    }
-    return result;
-}
-
-std::string GpuExtensionRegistry::fingerprint() const {
-    if (m_by_id.empty() && m_passes.empty()) {
+std::string GpuExtensionRegistry::pass_fingerprint() const {
+    if (m_passes.empty()) {
         return {};
-    }
-    // m_by_id is ordered by provider id; passes are sorted by name so that the order of registration does not matter.
-    std::string description;
-    for (const auto& [id, provider] : m_by_id) {
-        description += "P|" + id + "|" + provider->content_hash() + "\n";
-    }
-    std::vector<std::string> passes;
-    for (const auto& pass : m_passes) {
-        passes.push_back("S|" + std::get<0>(pass) + "|" + std::to_string(static_cast<int>(std::get<1>(pass))) + "\n");
-    }
-    std::sort(passes.begin(), passes.end());
-    for (const auto& pass : passes) {
-        description += pass;
     }
     // FNV-1a (64 bit): stable across runs and platforms, unlike std::hash.
     uint64_t hash = 14695981039346656037ull;
-    for (const unsigned char c : description) {
-        hash ^= c;
-        hash *= 1099511628211ull;
+    const auto mix = [&hash](const std::string& s) {
+        for (const unsigned char c : s) {
+            hash ^= c;
+            hash *= 1099511628211ull;
+        }
+    };
+    // Registration order is the execution order: reordering the passes changes the fingerprint.
+    for (const auto& entry : m_passes) {
+        const auto& ext_hash = std::get<0>(entry);
+        const auto& name = std::get<1>(entry);
+        // '\0' termination of both components prevents "ab" + "c" colliding with "a" + "bc".
+        mix(ext_hash + '\0');
+        mix(name + '\0');
     }
     char buffer[17];
     std::snprintf(buffer, sizeof(buffer), "%016llx", static_cast<unsigned long long>(hash));
@@ -177,9 +283,9 @@ bool GpuExtensionRegistry::run_passes(ext::GpuPassStage stage, const std::shared
 
 bool GpuExtensionRegistry::register_passes(ext::GpuPassStage stage, ov::pass::Manager& manager, const ext::GpuPassContext& ctx) const {
     bool any = false;
-    for (const auto& [name, pass_stage, fn] : m_passes) {
-        if (pass_stage == stage) {
-            fn(manager, ctx);
+    for (const auto& entry : m_passes) {
+        if (std::get<2>(entry) == stage) {
+            std::get<3>(entry)(manager, ctx);
             any = true;
         }
     }

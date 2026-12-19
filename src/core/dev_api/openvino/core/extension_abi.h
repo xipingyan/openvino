@@ -6,21 +6,23 @@
  * @brief C ABI handshake contract between OpenVINO and runtime extension libraries.
  * @file extension_abi.h
  *
- * A runtime extension library exports exactly one C entry point
- * (`ov_create_runtime_extensions`) that fills an `OvRuntimeExtensionManifest`.
- * OpenVINO validates the manifest (struct size, ABI version, OpenVINO version, toolchain
- * fingerprint, payload integrity) before touching any C++ object created by the library.
+ * A runtime extension library exports exactly two C entry points:
+ *  - `ov_query_runtime_extension`: phase 1, pure POD, no heap allocation, no C++ object construction. It fills an
+ *    `OvRuntimeExtensionInfo` so that OpenVINO can validate the library (struct size, ABI version, OpenVINO version,
+ *    toolchain fingerprint, extension name) before any C++ object created by the library is touched;
+ *  - `ov_create_runtime_extensions`: phase 2, called only after phase 1 passed. It fills an
+ *    `OvRuntimeExtensionPayload` with the extension objects.
  *
- * Lifetime contract: once the handshake succeeds, the library is pinned for the lifetime of the
- * process. It is never unloaded (no dlclose / FreeLibrary), cannot be hot-reloaded, and its code
- * must not rely on being unloaded (e.g. on static destructors running at unload time). Objects it
- * creates (operations, models, compiled models) may therefore outlive every ov::Core. The payload
- * itself is still released through destroy_payload when the last extension object is released.
+ * Lifetime contract: a library is pinned (never unloaded: no dlclose / FreeLibrary) as soon as phase 1 passed and
+ * phase 2 was reached. It cannot be hot-reloaded, and its code must not rely on being unloaded (e.g. on static
+ * destructors running at unload time). Objects it creates (operations, models, compiled models) may therefore outlive
+ * every ov::Core. The payload itself is still released through destroy_payload when the last extension object is
+ * released.
  *
  * Stability: this header is OpenVINO developer API (no cross-release compatibility promise), except that the
- * first six manifest fields (struct_size, abi_major, abi_minor, ov_version_major, ov_version_minor,
- * ov_version_patch) and the signature of the entry point are frozen forever, so that the host can always read the
- * version of any library and report a version mismatch. so_extension.cpp enforces this with static_assert.
+ * `OvRuntimeExtensionInfo` prefix of OV_RUNTIME_EXTENSION_INFO_PREFIX_SIZE bytes and the signature of both entry points
+ * are frozen forever, so that the host can always read the version of any library and report a version mismatch.
+ * so_extension.cpp enforces this with static_assert. Fields are only ever appended after a prefix.
  */
 
 #pragma once
@@ -35,29 +37,19 @@
 extern "C" {
 #endif
 
-/** @brief Name of the entry point every runtime extension library must export. */
-#define OV_RUNTIME_EXTENSION_ENTRY_NAME "ov_create_runtime_extensions"
+/** @brief Name of the phase 1 (query) entry point every runtime extension library must export. */
+#define OV_RUNTIME_EXTENSION_QUERY_ENTRY_NAME "ov_query_runtime_extension"
+
+/** @brief Name of the phase 2 (create) entry point every runtime extension library must export. */
+#define OV_RUNTIME_EXTENSION_CREATE_ENTRY_NAME "ov_create_runtime_extensions"
 
 /**
  * @brief Version of the C ABI handshake contract.
- * MAJOR changes on incompatible manifest/lifetime contract changes.
- * MINOR changes when optional fields are appended to the end of the manifest.
+ * MAJOR changes on incompatible struct/lifetime contract changes.
+ * MINOR changes when optional fields are appended to the end of the structs.
  */
 #define OV_RUNTIME_EXTENSION_ABI_MAJOR 1u
 #define OV_RUNTIME_EXTENSION_ABI_MINOR 0u
-
-/**
- * @brief Optional binary compatibility window for the previous OpenVINO release.
- * Disabled (0) by default. On Linux the OpenVINO SONAME contains major.minor.patch, so a library
- * built for another release cannot be loaded anyway. Enable only with CI evidence of C++ ABI
- * compatibility between the two releases.
- */
-#ifndef OV_RUNTIME_EXTENSION_COMPAT_PREV_OV_MAJOR
-#    define OV_RUNTIME_EXTENSION_COMPAT_PREV_OV_MAJOR 0u
-#endif
-#ifndef OV_RUNTIME_EXTENSION_COMPAT_PREV_OV_MINOR
-#    define OV_RUNTIME_EXTENSION_COMPAT_PREV_OV_MINOR 0u
-#endif
 
 /** @brief Binary compatibility flags that must match bit by bit between host and extension. */
 enum OvRuntimeExtensionToolchainFlags {
@@ -76,7 +68,15 @@ enum OvRuntimeExtensionCompilerId {
     OV_EXT_COMPILER_MSVC = 3u
 };
 
-/** @brief Status codes returned by the entry point. C++ exceptions must never cross the C ABI. */
+/** @brief Capability bitmap of a runtime extension library: bit0 ops, bit1 GPU kernels, bit2 GPU passes. */
+enum OvRuntimeExtensionCapability {
+    OV_EXT_CAP_NONE = 0u,
+    OV_EXT_CAP_OPS = (1u << 0),         /* the library provides ov::OpExtension objects */
+    OV_EXT_CAP_GPU_KERNELS = (1u << 1), /* the library provides GPU kernel binders */
+    OV_EXT_CAP_GPU_PASSES = (1u << 2)   /* the library provides GPU pass binders */
+};
+
+/** @brief Status codes returned by the entry points. C++ exceptions must never cross the C ABI. */
 typedef enum OvRuntimeExtensionStatus {
     OV_EXT_STATUS_OK = 0,
     OV_EXT_STATUS_INVALID_ARGUMENT = -1,
@@ -95,34 +95,60 @@ typedef void* (*ov_runtime_extension_get_fn)(void* payload, size_t index);
 typedef void (*ov_runtime_extension_destroy_fn)(void* payload);
 
 /**
- * @brief Handshake manifest. Standard layout; new fields may only be appended.
- * An extension writes back min(host size, own size) into struct_size and must not write fields beyond the size the
- * host passed.
+ * @brief Phase 1 result: identity of the runtime extension library. Standard layout; new fields may only be appended.
+ * The extension zeroes the buffer, writes back min(host size, own size) into struct_size and must not write fields
+ * beyond the size the host passed.
  */
-typedef struct OvRuntimeExtensionManifest {
-    uint32_t struct_size;          /* [in/out] host passes sizeof(manifest); extension writes back the size it used */
+typedef struct OvRuntimeExtensionInfo {
+    /* ---- permanently frozen 24-byte prefix ---- */
+    uint32_t struct_size;          /* [in/out] host passes sizeof(info); extension writes back the size it used */
     uint32_t abi_major;            /* [out] OV_RUNTIME_EXTENSION_ABI_MAJOR used to build the extension */
     uint32_t abi_minor;            /* [out] OV_RUNTIME_EXTENSION_ABI_MINOR used to build the extension */
     uint32_t ov_version_major;     /* [out] OPENVINO_VERSION_MAJOR used to build the extension */
     uint32_t ov_version_minor;     /* [out] OPENVINO_VERSION_MINOR used to build the extension */
     uint32_t ov_version_patch;     /* [out] OPENVINO_VERSION_PATCH (diagnostic) */
+    /* ---- ABI 1.0 fields (append-only) ---- */
     uint32_t toolchain_abi_flags;  /* [out] must equal the host flags bit by bit */
     uint32_t compiler_id;          /* [out] OvRuntimeExtensionCompilerId (diagnostic) */
-    const char* extension_name;    /* [out] static UTF-8 string, non-null */
-    const char* extension_version; /* [out] static UTF-8 string, non-null */
-    void* extension_payload;       /* [out] opaque payload owned by the extension library */
-    size_t extension_count;        /* [out] number of ov::Extension objects in the payload */
+    uint32_t capability_flags;     /* [out] OV_EXT_CAP_* bitmap */
+    uint32_t reserved;             /* [out] must be 0 */
+    const char* extension_name;    /* [out] static UTF-8 string, non-null and non-empty */
+    const char* extension_version; /* [out] static UTF-8 string, non-null and non-empty */
+} OvRuntimeExtensionInfo;
+
+/** @brief Frozen size of the `OvRuntimeExtensionInfo` prefix that identifies the ABI and the OpenVINO version. */
+#define OV_RUNTIME_EXTENSION_INFO_PREFIX_SIZE \
+    (offsetof(OvRuntimeExtensionInfo, ov_version_patch) + sizeof(((const OvRuntimeExtensionInfo*)0)->ov_version_patch))
+
+/** @brief Minimal valid info size for ABI 1.0: it ends at the last ABI 1.0 field and must not grow. */
+#define OV_RUNTIME_EXTENSION_INFO_V1_0_SIZE                   \
+    (offsetof(OvRuntimeExtensionInfo, extension_version) +    \
+     sizeof(((const OvRuntimeExtensionInfo*)0)->extension_version))
+
+/**
+ * @brief Phase 2 result: the extension objects of the library. Standard layout; new fields may only be appended.
+ * The extension writes back min(host size, own size) into struct_size and must not write fields beyond the size the
+ * host passed.
+ */
+typedef struct OvRuntimeExtensionPayload {
+    uint32_t struct_size;                            /* [in/out] host passes sizeof(payload) */
+    uint32_t reserved;                               /* [out] must be 0 */
+    void* extension_payload;                         /* [out] opaque payload owned by the extension library */
+    size_t extension_count;                          /* [out] number of ov::Extension objects in the payload */
     ov_runtime_extension_get_fn get_extension;       /* [out] non-null if extension_count > 0 */
     ov_runtime_extension_destroy_fn destroy_payload; /* [out] non-null if extension_payload != NULL */
-} OvRuntimeExtensionManifest;
+} OvRuntimeExtensionPayload;
 
-/** @brief Minimal valid manifest size for ABI 1.0: it ends at the last ABI 1.0 field and must not grow. */
-#define OV_RUNTIME_EXTENSION_MANIFEST_V1_0_SIZE              \
-    (offsetof(OvRuntimeExtensionManifest, destroy_payload) + \
-     sizeof(((const OvRuntimeExtensionManifest*)0)->destroy_payload))
+/** @brief Minimal valid payload size for ABI 1.0: it ends at the last ABI 1.0 field and must not grow. */
+#define OV_RUNTIME_EXTENSION_PAYLOAD_V1_0_SIZE                       \
+    (offsetof(OvRuntimeExtensionPayload, destroy_payload) +          \
+     sizeof(((const OvRuntimeExtensionPayload*)0)->destroy_payload))
 
-/** @brief Signature of the runtime extension entry point. */
-typedef int32_t (*ov_create_runtime_extensions_fn)(OvRuntimeExtensionManifest* out_manifest);
+/** @brief Signature of the phase 1 entry point (must not throw). */
+typedef int32_t (*ov_query_runtime_extension_fn)(OvRuntimeExtensionInfo* out_info);
+
+/** @brief Signature of the phase 2 entry point (must not throw). */
+typedef int32_t (*ov_create_runtime_extensions_fn)(OvRuntimeExtensionPayload* out_payload);
 
 #ifdef __cplusplus
 /** @brief Toolchain fingerprint of the current C++ translation unit. */

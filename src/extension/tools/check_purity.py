@@ -10,10 +10,18 @@
 --dev-api       R12: the developer API headers (include/openvino/extension/dev) include only OpenVINO public headers and
                 developer API headers of the extension.
 --no-version-ifs R9: no OpenVINO version conditionals in the extension sources; OV_GPU_EXTENSION_SPI_VERSION (adaptation to
-                the SPI of the previous release) only in src/gpu/binder/.
+                the SPI of the previous release) only in tests/mocks/sample/sample_extension.cpp: the production sources
+                (src/) have none at all, the binder included; the tests (tests/, snapshot headers included) only define it.
+--interface-libs D5: the PUBLIC interface of openvino::runtime::extension exposes no dev-internal target
+                (no *::dev, no *::util), neither in the install export
+                (OpenVINORuntimeExtensionTargets.cmake) nor in the PUBLIC / INTERFACE section of the exported SHARED target
+                in src/extension/CMakeLists.txt (the unexported OBJECT library is not checked).
+--interface-link-libraries
+                D5, given the INTERFACE_LINK_LIBRARIES of the exported target (ctest evaluates it in the build tree):
+                a ';'-separated list in which no entry is dev-internal.
 --public-api BASE R11: no diff against BASE (a git revision, or 'auto' for the merge-base with master) in the OpenVINO
                 public API paths. Exits with 77 (ctest skip) if BASE cannot be resolved.
---all           --ov-tree, --ext-includes, --dev-api and --no-version-ifs.
+--all           --ov-tree, --ext-includes, --dev-api, --no-version-ifs and --interface-libs.
 """
 
 import argparse
@@ -66,8 +74,19 @@ OV_DEV_API_INCLUDE_PREFIXES = (
     "ov_ops/",
     "transformations/",
 )
-SPI_VERSION_RE = re.compile(r"OV_GPU_EXTENSION_SPI_VERSION")
-SPI_VERSION_ALLOWED_DIR = EXT_DIR / "src" / "gpu" / "binder"
+# R9: the SPI version conditional exists only in the synthetic branch of the test mock. The production sources (src/,
+# src/gpu/binder/ and src/gpu/ve1/ included) have none: the first released SPI already carries ArgKind::INOUT and
+# IGpuPassBinder_v1, so the adapter the library ships is built for exactly one SPI. The tests (tests/, the tests of the
+# extension library and of the mocks included) neither: they select their SPI half with a static_assert.
+SPI_VERSION_ALLOWED_FILES = (EXT_DIR / "tests" / "mocks" / "sample" / "sample_extension.cpp",)
+# A snapshot directory may define the macro (that is its SPI), but it never selects between branches.
+SPI_SNAPSHOT_DIRS = (EXT_DIR / "tests" / "mocks" / "sdk_prev", EXT_DIR / "tests" / "mocks" / "sdk_synthetic_v0")
+SPI_CONDITIONAL_RE = re.compile(r"^\s*#\s*(if|elif|ifdef|ifndef)\b.*OV_GPU_EXTENSION_SPI_VERSION", re.MULTILINE)
+SPI_DEFINE_RE = re.compile(r"^\s*#\s*define\s+OV_GPU_EXTENSION_SPI_VERSION", re.MULTILINE)
+# R9 scans the production sources (include/, src/) and the tests (tests/, the snapshot headers and tests/mocks/
+# included): a test that needs one SPI half selects it with static_assert, never with an #if on the macro.
+VERSION_IF_SCAN_DIRS = ("include", "src", "tests")
+# D5: what the consumers of the library link, and must never see.
 VERSION_IF_RE = re.compile(r"^\s*#\s*(if|elif|ifdef|ifndef)\b.*OPENVINO_VERSION", re.MULTILINE)
 # R11: OpenVINO public API; new interfaces for the extension go to dev_api, openvino::util or plugin internals.
 PUBLIC_API_PATHS = (
@@ -121,10 +140,13 @@ def check_ov_tree() -> list:
     return errors
 
 
+SEARCH_SUFFIXES = {".h", ".hpp", ".cpp", ".cl", ".cm"}
+
+
 def ext_sources():
     for sub in ("include", "src"):
         for path in sorted((EXT_DIR / sub).rglob("*")):
-            if path.is_file() and path.suffix in {".h", ".hpp", ".cpp", ".cl", ".cm"}:
+            if path.is_file() and path.suffix in SEARCH_SUFFIXES:
                 yield path
 
 
@@ -168,18 +190,112 @@ def check_dev_api() -> list:
     return errors
 
 
+def is_snapshot(path: Path) -> bool:
+    return any(snapshot in path.parents for snapshot in SPI_SNAPSHOT_DIRS)
+
+
+def version_if_sources():
+    for sub in VERSION_IF_SCAN_DIRS:
+        for path in sorted((EXT_DIR / sub).rglob("*")):
+            if path.is_file() and path.suffix in SEARCH_SUFFIXES:
+                yield path
+
+
 def check_no_version_ifs() -> list:
     errors = []
-    for path in ext_sources():
+    for path in version_if_sources():
+        rel = path.relative_to(OV_ROOT).as_posix()
         text = read(path)
         for match in VERSION_IF_RE.finditer(text):
             line = text.count("\n", 0, match.start()) + 1
-            errors.append(f"R9 {path.relative_to(OV_ROOT).as_posix()}:{line}: OpenVINO version conditional")
-        if SPI_VERSION_ALLOWED_DIR not in path.parents:
-            for match in SPI_VERSION_RE.finditer(text):
+            errors.append(f"R9 {rel}:{line}: OpenVINO version conditional")
+        if is_snapshot(path):
+            # A snapshot defines its SPI; it must not contain a branch on it (that would be a dead branch detector for
+            # a snapshot equal to master, see check_spi_snapshot.py).
+            for match in SPI_CONDITIONAL_RE.finditer(text):
                 line = text.count("\n", 0, match.start()) + 1
-                errors.append(f"R9 {path.relative_to(OV_ROOT).as_posix()}:{line}: OV_GPU_EXTENSION_SPI_VERSION is allowed "
-                              "only in src/gpu/binder/ (adapter layer)")
+                errors.append(f"R9 {rel}:{line}: a snapshot defines OV_GPU_EXTENSION_SPI_VERSION and must not branch on it")
+            continue
+        if path in SPI_VERSION_ALLOWED_FILES:
+            continue
+        # A production or test source may quote the macro (e.g. static_assert(OV_GPU_EXTENSION_SPI_VERSION >= 1)), but
+        # neither select a branch on it nor define it.
+        for pattern, what in ((SPI_CONDITIONAL_RE, "branch"), (SPI_DEFINE_RE, "define")):
+            for match in pattern.finditer(text):
+                line = text.count("\n", 0, match.start()) + 1
+                errors.append(f"R9 {rel}:{line}: OV_GPU_EXTENSION_SPI_VERSION is allowed only in "
+                              f"tests/mocks/sample/sample_extension.cpp (synthetic branch); no other file may {what} on "
+                              "it, the production sources and the tests alike")
+    return errors
+
+
+DEV_INTERNAL_ENTRY_RE = re.compile(r"\b(?:\w+::)+(?:dev|util)\b")
+# Scope ends of target_link_libraries() sections that are not PUBLIC / INTERFACE.
+PRIVATE_SCOPE_KEYWORDS = {"PRIVATE", "LINK_PRIVATE"}
+# D5: the exported SHARED target (it carries the interface of the package). The OBJECT library is not exported, so its
+# PUBLIC dev dependency is invisible to the consumers of the library and is not a finding.
+EXPORTED_TARGET = "openvino_runtime_extension"
+# D5: the dev-internal namespaces of the OpenVINO developer API (openvino::runtime::dev, openvino::util).
+DEV_INTERNAL_TARGET_RE = re.compile(r"^(?:.*::)?(?:dev|util)$")
+
+
+def public_link_section(text: str, target: str = None) -> str:
+    """Returns the concatenation of the PUBLIC / INTERFACE sections of the target_link_libraries() of `text`.
+
+    With `target` only the call of that target is inspected: a bare
+    `target_link_libraries(<target> ...)` or `target_link_libraries(${<target var>} ...)`. A target_link_libraries() call
+    is followed by at least one whitespace; the qualified command is not a target_link_libraries call.
+    """
+    sections = []
+    for match in re.finditer(r"(?<![\w:])target_link_libraries\s*\(", text):
+        depth, i = 1, match.end()
+        while i < len(text) and depth:
+            depth += {"(": 1, ")": -1}.get(text[i], 0)
+            i += 1
+        tokens = re.split(r"[\s]+", text[match.end() : i - 1].strip())
+        if target and tokens[0] not in {target, "${" + target + "}"}:
+            continue
+        scope = None
+        for token in tokens[1:]:  # tokens[0] is the target itself
+            if token in {"PUBLIC", "INTERFACE", "PRIVATE", "LINK_PUBLIC", "LINK_PRIVATE"}:
+                scope = token
+                continue
+            if not token or scope in PRIVATE_SCOPE_KEYWORDS or scope is None:
+                continue
+            sections.append(token)
+    return "\n".join(sections)
+
+
+def generated_exports():
+    return sorted(OV_ROOT.glob("build*/**/OpenVINORuntimeExtensionTargets.cmake"))
+
+
+def check_interface_libraries(link_libraries: str = None) -> list:
+    """D5: the INTERFACE_LINK_LIBRARIES given by ctest, the installed / generated export, or, if there is none, the
+    CMakeLists.txt of the extension."""
+    errors = []
+    if link_libraries is not None:
+        # Evaluated by ctest from the target property: the interface the build tree actually exports.
+        for token in link_libraries.split(";"):
+            token = token.strip()
+            if token and DEV_INTERNAL_TARGET_RE.search(token):
+                errors.append(f"D5 INTERFACE_LINK_LIBRARIES of {EXPORTED_TARGET} exports the dev-internal target '{token}'")
+        return errors
+    generated = generated_exports()
+    if generated:
+        for path in generated:
+            for match in re.finditer(r"INTERFACE_LINK_LIBRARIES\s+\"([^\"]*)\"", read(path)):
+                for token in match.group(1).split(";"):
+                    if DEV_INTERNAL_TARGET_RE.search(token):
+                        errors.append(f"D5 {path.relative_to(OV_ROOT).as_posix()}: INTERFACE_LINK_LIBRARIES exports the "
+                                      f"dev-internal target '{token}'")
+        return errors
+    # No build tree: the exported target of CMakeLists.txt (the OBJECT library is not exported, see above).
+    path = EXT_DIR / "CMakeLists.txt"
+    for token in public_link_section(read(path), EXPORTED_TARGET).splitlines():
+        if DEV_INTERNAL_TARGET_RE.search(token):
+            errors.append(f"D5 {path.relative_to(OV_ROOT).as_posix()}: PUBLIC link library '{token}' of {EXPORTED_TARGET} "
+                          "is dev-internal; the interface of the library may expose openvino::runtime only")
     return errors
 
 
@@ -209,10 +325,16 @@ def main() -> int:
     parser.add_argument("--ext-includes", action="store_true")
     parser.add_argument("--dev-api", action="store_true")
     parser.add_argument("--no-version-ifs", action="store_true")
+    parser.add_argument("--interface-libs", action="store_true")
+    parser.add_argument("--interface-link-libraries", metavar="LIST",
+                        help="INTERFACE_LINK_LIBRARIES of openvino_runtime_extension, ';'-separated (implies --interface-libs)")
     parser.add_argument("--public-api", metavar="BASE")
     parser.add_argument("--all", action="store_true")
     args = parser.parse_args()
-    if not (args.ov_tree or args.ext_includes or args.dev_api or args.no_version_ifs or args.public_api or args.all):
+    if args.interface_link_libraries is not None:
+        args.interface_libs = True
+    if not (args.ov_tree or args.ext_includes or args.dev_api or args.no_version_ifs or args.interface_libs or
+            args.public_api or args.all):
         args.all = True
 
     errors = []
@@ -230,6 +352,8 @@ def main() -> int:
         errors += check_dev_api()
     if args.all or args.no_version_ifs:
         errors += check_no_version_ifs()
+    if args.all or args.interface_libs:
+        errors += check_interface_libraries(args.interface_link_libraries)
 
     for e in errors:
         print(e)

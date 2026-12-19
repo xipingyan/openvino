@@ -14,6 +14,7 @@
 
 #include "flashvsr_test_utils.hpp"
 #include "openvino/extension/dev/ops/ve1/block_sparse_attention.hpp"
+#include "openvino/extension/dev/ops/ve1/block_sparse_attention_cache_write.hpp"
 #include "openvino/extension/dev/ops/ve1/draft_block_mask.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/relu.hpp"
@@ -26,6 +27,7 @@
 
 using namespace ov_ext_test;
 using ov::op::extension::ve1::BlockSparseAttention;
+using ov::op::extension::ve1::BlockSparseAttentionWithCacheWrite;
 using ov::op::extension::ve1::DraftBlockMask;
 
 namespace {
@@ -196,22 +198,30 @@ std::shared_ptr<ov::Model> make_bsa_model(const BsaCase& c) {
             params.push_back(wi);
         }
         if (write && s) {
-            op = std::make_shared<BlockSparseAttention>(q,
-                                                        kc_in,
-                                                        vc_in,
-                                                        kn,
-                                                        vn,
-                                                        mask,
-                                                        s,
-                                                        wi,
-                                                        c.block,
-                                                        c.block,
-                                                        false,
-                                                        true,
-                                                        c.by_channel);
+            op = std::make_shared<BlockSparseAttentionWithCacheWrite>(q,
+                                                                     kc_in,
+                                                                     vc_in,
+                                                                     kn,
+                                                                     vn,
+                                                                     mask,
+                                                                     s,
+                                                                     wi,
+                                                                     c.block,
+                                                                     c.block,
+                                                                     false,
+                                                                     c.by_channel);
         } else if (write) {
-            op = std::make_shared<
-                BlockSparseAttention>(q, kc_in, vc_in, kn, vn, mask, wi, c.block, c.block, false, true, c.by_channel);
+            op = std::make_shared<BlockSparseAttentionWithCacheWrite>(q,
+                                                                     kc_in,
+                                                                     vc_in,
+                                                                     kn,
+                                                                     vn,
+                                                                     mask,
+                                                                     wi,
+                                                                     c.block,
+                                                                     c.block,
+                                                                     false,
+                                                                     c.by_channel);
         } else if (s) {
             op = std::make_shared<
                 BlockSparseAttention>(q, kc_in, vc_in, kn, vn, mask, s, c.block, c.block, c.causal, c.by_channel);
@@ -450,9 +460,12 @@ protected:
         }
         params.push_back(mask);
         if (c.runtime_topk) {
+            // Scheme B: the runtime forms keep a `seqlen` placeholder in front of `topk`, so the port count and order
+            // match the legacy "extension" IR. The kernel derives seqlen from Nq / HW and never reads this input.
             seqlen_p = param(ov::element::i64, {1}, "seqlen");
+            params.push_back(seqlen_p);
             topk_p = param(ov::element::i64, {1}, "topk");
-            params.insert(params.end(), {seqlen_p, topk_p});
+            params.push_back(topk_p);
         }
         if (c.valid_slots_input) {
             valid_p = param(ov::element::i64, {1}, "valid_slots");
@@ -464,8 +477,17 @@ protected:
             op = c.runtime_topk ? std::make_shared<DraftBlockMask>(q, k, mask, seqlen_p, topk_p, H, 1)
                                 : std::make_shared<DraftBlockMask>(q, k, mask, H, c.seqlen, c.topk, 1);
         } else if (c.valid_slots_input) {
-            op = std::make_shared<
-                DraftBlockMask>(q, k, k_cur, mask, seqlen_p, topk_p, valid_p, H, c.num_slots, 1, c.by_channel);
+            op = std::make_shared<DraftBlockMask>(q,
+                                                  k,
+                                                  k_cur,
+                                                  mask,
+                                                  seqlen_p,
+                                                  topk_p,
+                                                  valid_p,
+                                                  H,
+                                                  c.num_slots,
+                                                  1,
+                                                  c.by_channel);
         } else if (c.runtime_topk) {
             op = std::make_shared<DraftBlockMask>(q, k, k_cur, mask, seqlen_p, topk_p, H, 1, c.by_channel);
         } else {
@@ -488,8 +510,9 @@ protected:
         }
         req.set_tensor("local_mask", make_tensor(ov::element::u8, {c.hw, c.hw}, local_mask));
         if (c.runtime_topk) {
-            req.set_tensor("seqlen",
-                           make_tensor(ov::element::i64, {1}, std::vector<int64_t>{static_cast<int64_t>(c.seqlen)}));
+            // The placeholder value is validated but ignored by the kernel (seqlen = Nq / HW), so a consistent value is
+            // set to keep the graph realistic.
+            req.set_tensor("seqlen", make_tensor(ov::element::i64, {1}, std::vector<int64_t>{c.seqlen}));
             req.set_tensor("topk",
                            make_tensor(ov::element::i64, {1}, std::vector<int64_t>{static_cast<int64_t>(c.topk)}));
         }

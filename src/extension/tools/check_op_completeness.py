@@ -2,7 +2,11 @@
 # Copyright (C) 2018-2026 Intel Corporation
 # SPDX-License-Identifier: Apache-2.0
 
-"""R6: every op registered in src/extension/ops.yaml is complete (files, IR version, entry registration, tests)."""
+"""R6: every op registered in src/extension/ops.yaml is complete (files, IR version, entry registration, tests).
+
+An empty registry (`ops:` with no entries, or the flow form `ops: []`) is valid: the library then ships the framework
+only and has no operation of its own. The check prints `0 op(s), OK`.
+"""
 
 import re
 import sys
@@ -27,12 +31,16 @@ def parse_value(raw: str):
     return raw
 
 
+# The registry key, with no entry (block form) or with the flow form of an empty sequence.
+EMPTY_OPS = {"ops:", "ops: []"}
+
+
 def parse_ops(path: Path) -> list:
     """Parses the restricted flat YAML format used by ops.yaml (no external dependency)."""
     ops = []
     for line in path.read_text(encoding="utf-8").splitlines():
         stripped = line.split("#", 1)[0].rstrip()
-        if not stripped.strip() or stripped.strip() == "ops:":
+        if not stripped.strip() or stripped.strip() in EMPTY_OPS:
             continue
         item = stripped.strip()
         if item.startswith("- "):

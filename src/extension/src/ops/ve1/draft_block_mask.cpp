@@ -13,26 +13,6 @@
 #include "ops/common/shape_infer_utils.hpp"
 #include "ops/reference/draft_block_mask.hpp"
 
-namespace {
-
-// Validates input rank. Dynamic rank always passes. Mirrors BlockSparseAttention's own file-local
-// helper of the same name/contract.
-void input_check(const ov::Node* node,
-                 size_t idx,
-                 std::string_view input_name,
-                 std::initializer_list<ov::Rank> allowed_ranks) {
-    const auto& rank = node->get_input_partial_shape(idx).rank();
-    NODE_VALIDATION_CHECK(node,
-                          rank.is_dynamic() || ov::util::is_rank_compatible_any_of(rank, allowed_ranks),
-                          "Rank of `",
-                          input_name,
-                          "` input is not compatible with the expected rank, got: ",
-                          rank,
-                          ".");
-}
-
-}  // namespace
-
 namespace ov::op::extension::ve1 {
 
 DraftBlockMask::DraftBlockMask(const Output<Node>& q_windows,
@@ -46,7 +26,8 @@ DraftBlockMask::DraftBlockMask(const Output<Node>& q_windows,
       m_num_heads(num_heads),
       m_seqlen(seqlen),
       m_topk(topk),
-      m_batch_size(batch_size) {
+      m_batch_size(batch_size),
+      m_multisource(false) {
     constructor_validate_and_infer_types();
 }
 
@@ -61,7 +42,8 @@ DraftBlockMask::DraftBlockMask(const Output<Node>& q_windows,
       m_num_heads(num_heads),
       m_seqlen(-1),
       m_topk(-1),
-      m_batch_size(batch_size) {
+      m_batch_size(batch_size),
+      m_multisource(false) {
     constructor_validate_and_infer_types();
 }
 
@@ -79,7 +61,8 @@ DraftBlockMask::DraftBlockMask(const Output<Node>& q_windows,
       m_seqlen(seqlen),
       m_topk(topk),
       m_batch_size(batch_size),
-      m_key_cache_by_channel(key_cache_by_channel) {
+      m_key_cache_by_channel(key_cache_by_channel),
+      m_multisource(true) {
     constructor_validate_and_infer_types();
 }
 
@@ -97,7 +80,8 @@ DraftBlockMask::DraftBlockMask(const Output<Node>& q_windows,
       m_seqlen(-1),
       m_topk(-1),
       m_batch_size(batch_size),
-      m_key_cache_by_channel(key_cache_by_channel) {
+      m_key_cache_by_channel(key_cache_by_channel),
+      m_multisource(true) {
     constructor_validate_and_infer_types();
 }
 
@@ -118,7 +102,9 @@ DraftBlockMask::DraftBlockMask(const Output<Node>& q_windows,
       m_topk(-1),
       m_batch_size(batch_size),
       m_num_slots(num_slots),
-      m_key_cache_by_channel(key_cache_by_channel) {
+      m_key_cache_by_channel(key_cache_by_channel),
+      m_multisource(true),
+      m_has_valid_slots(true) {
     constructor_validate_and_infer_types();
 }
 
@@ -127,25 +113,50 @@ void DraftBlockMask::validate_and_infer_types() {
 
     const auto& input_size = get_input_size();
     NODE_VALIDATION_CHECK(this,
-                          input_size == 3 || input_size == 4 || input_size == 5 || input_size == 6 || input_size == 7,
-                          "DraftBlockMask expects 3, 4, 5, 6, or 7 inputs, but it has ",
+                          input_size == SINGLE_ATTRIBUTES || input_size == DUAL_ATTRIBUTES ||
+                              input_size == SINGLE_RUNTIME_SEQLEN_TOPK || input_size == DUAL_RUNTIME_SEQLEN_TOPK ||
+                              input_size == DUAL_VALID_SLOTS,
+                          "DraftBlockMask expects 3, 4, 5, 6 or 7 inputs, but it has ",
                           input_size);
     NODE_VALIDATION_CHECK(this, m_num_heads > 0, "num_heads must be positive, got: ", m_num_heads);
     NODE_VALIDATION_CHECK(this, m_batch_size > 0, "batch_size must be positive, got: ", m_batch_size);
 
-    // Dual-source (4/6/7-input) layout: [q_windows, k_ring_windows, k_cur_windows, local_mask
-    // (, seqlen, topk(, valid_slots))] -- see the dual-source constructors' doc comments.
-    const bool multisource = input_size == 4 || input_size == 6 || input_size == 7;
-    const bool has_runtime_seqlen_topk = input_size == 5 || input_size == 6 || input_size == 7;
-    const bool has_valid_slots = input_size == 7;
+    // The source shape and the valid_slots form are attributes, not an input-count guess:
+    //   single source: [q_windows, k_windows, local_mask(, seqlen, topk)]
+    //   dual source:   [q_windows, k_ring_windows, k_cur_windows, local_mask(, seqlen, topk(, valid_slots))]
+    const bool multisource = m_multisource;
+    const bool has_valid_slots = m_has_valid_slots;
+    NODE_VALIDATION_CHECK(this,
+                          !has_valid_slots || multisource,
+                          "DraftBlockMask: has_valid_slots requires multisource.");
+    const size_t attributes_form = multisource ? DUAL_ATTRIBUTES : SINGLE_ATTRIBUTES;
+    const size_t runtime_form =
+        multisource ? (has_valid_slots ? DUAL_VALID_SLOTS : DUAL_RUNTIME_SEQLEN_TOPK) : SINGLE_RUNTIME_SEQLEN_TOPK;
+    const bool has_runtime_seqlen_topk = input_size == runtime_form;
     const size_t mask_idx = multisource ? 3 : 2;
+    NODE_VALIDATION_CHECK(this,
+                          input_size == attributes_form || has_runtime_seqlen_topk,
+                          "DraftBlockMask: ",
+                          input_size,
+                          " inputs do not match the ",
+                          multisource ? "dual-source" : "single-source",
+                          has_valid_slots ? " valid_slots" : "",
+                          " form (expected ",
+                          attributes_form,
+                          " or ",
+                          runtime_form,
+                          ").");
 
     // Form table (the single source of truth; DraftBlockMaskProvider::validate() enforces the identical table, see
     // docs/ops/draft_block_mask.md). Each input count is exactly one form; the attributes must agree with it:
-    //   3/4 inputs (static seqlen/topk)   : seqlen > 0 and topk > 0, num_slots == 0
-    //   5/6 inputs (runtime seqlen/topk)  : seqlen == -1 and topk == -1, num_slots == 0
-    //   7 inputs (runtime + valid_slots)  : seqlen == -1 and topk == -1, num_slots > 0
+    //   3/4 inputs (static topk)      : seqlen > 0 and topk > 0, num_slots == 0
+    //   5/6 inputs (runtime topk)     : seqlen == -1 and topk == -1, num_slots == 0
+    //   7 inputs (runtime + slots)    : seqlen == -1 and topk == -1, num_slots > 0
     // A mismatch (e.g. 5 inputs with seqlen=4) is an inconsistent IR and is rejected instead of being ignored.
+    // The runtime `seqlen` input is a compatibility placeholder: it is validated (rank and dtype) but the execution
+    // semantics derive the value from Nq / HW. See docs/ops/draft_block_mask.md ("Scheme B").
+    const size_t seqlen_idx = multisource ? 4 : 3;
+    const size_t topk_idx = multisource ? 5 : 4;
     if (!has_runtime_seqlen_topk) {
         NODE_VALIDATION_CHECK(this, m_seqlen > 0, "seqlen must be positive, got: ", m_seqlen);
         NODE_VALIDATION_CHECK(this, m_topk > 0, "topk must be positive, got: ", m_topk);
@@ -157,16 +168,16 @@ void DraftBlockMask::validate_and_infer_types() {
                               m_seqlen,
                               ", topk=",
                               m_topk);
-        const size_t seqlen_idx = multisource ? 4 : 3;
-        const size_t topk_idx = multisource ? 5 : 4;
         input_check(this, seqlen_idx, "seqlen", {0, 1});
+        const auto& st = get_input_element_type(seqlen_idx);
+        NODE_VALIDATION_CHECK(this,
+                              st.is_dynamic() || st == element::i32 || st == element::i64,
+                              "DraftBlockMask expects an i32 or i64 seqlen element type.");
         input_check(this, topk_idx, "topk", {0, 1});
-        for (const size_t idx : {seqlen_idx, topk_idx}) {
-            const auto& t = get_input_element_type(idx);
-            NODE_VALIDATION_CHECK(this,
-                                  t.is_dynamic() || t == element::i32 || t == element::i64,
-                                  "DraftBlockMask expects an i32 or i64 seqlen/topk element type.");
-        }
+        const auto& t = get_input_element_type(topk_idx);
+        NODE_VALIDATION_CHECK(this,
+                              t.is_dynamic() || t == element::i32 || t == element::i64,
+                              "DraftBlockMask expects an i32 or i64 topk element type.");
     }
 
     // int8 KV-cache: `k_ring_windows` (the persistent K-cache source) may be `u8` instead of
@@ -270,7 +281,7 @@ void DraftBlockMask::validate_and_infer_types() {
                           mask_type.is_dynamic() || mask_type == element::boolean || mask_type == element::u8,
                           "DraftBlockMask expects a boolean (or u8) local_mask element type.");
 
-    const auto input_shapes = ov::util::get_node_input_partial_shapes(*this);
+    const auto input_shapes = node_input_partial_shapes(*this);
     const auto output_shapes = shape_infer(this, input_shapes);
     set_output_type(0, element::boolean, output_shapes[0]);
 }
@@ -278,8 +289,8 @@ void DraftBlockMask::validate_and_infer_types() {
 bool DraftBlockMask::visit_attributes(AttributeVisitor& visitor) {
     OV_OP_SCOPE(DraftBlockMask_visit_attributes);
     visitor.on_attribute("num_heads", m_num_heads);
-    // `seqlen`/`topk` are `-1` sentinels when this op was built via the runtime-input (5-input)
-    // constructor -- still visited unconditionally for a stable serialization schema.
+    // `seqlen`/`topk` are `-1` sentinels when this op was built via a runtime-`topk` constructor --
+    // still visited unconditionally for a stable serialization schema.
     visitor.on_attribute("seqlen", m_seqlen);
     visitor.on_attribute("topk", m_topk);
     visitor.on_attribute("batch_size", m_batch_size);
@@ -287,14 +298,18 @@ bool DraftBlockMask::visit_attributes(AttributeVisitor& visitor) {
     // for a stable serialization schema, same convention as `seqlen`/`topk`'s `-1` sentinel above.
     visitor.on_attribute("num_slots", m_num_slots);
     visitor.on_attribute("key_cache_by_channel", m_key_cache_by_channel);
+    // The source shape and the valid_slots form, so that a node read back from an IR knows which layout its inputs
+    // follow (the input count alone is ambiguous, see is_multisource()).
+    visitor.on_attribute("multisource", m_multisource);
+    visitor.on_attribute("has_valid_slots", m_has_valid_slots);
     return true;
 }
 
 std::shared_ptr<ov::Node> DraftBlockMask::clone_with_new_inputs(const ov::OutputVector& new_args) const {
     OV_OP_SCOPE(DraftBlockMask_clone_with_new_inputs);
     check_new_args_count(this, new_args);
-    switch (new_args.size()) {
-    case 7:
+    // The form is carried by the attributes; within a form the input count selects the runtime-`seqlen`+`topk` variant.
+    if (m_has_valid_slots) {
         return std::make_shared<DraftBlockMask>(new_args.at(0),
                                                 new_args.at(1),
                                                 new_args.at(2),
@@ -306,25 +321,19 @@ std::shared_ptr<ov::Node> DraftBlockMask::clone_with_new_inputs(const ov::Output
                                                 m_num_slots,
                                                 m_batch_size,
                                                 m_key_cache_by_channel);
-    case 6:
-        return std::make_shared<DraftBlockMask>(new_args.at(0),
-                                                new_args.at(1),
-                                                new_args.at(2),
-                                                new_args.at(3),
-                                                new_args.at(4),
-                                                new_args.at(5),
-                                                m_num_heads,
-                                                m_batch_size,
-                                                m_key_cache_by_channel);
-    case 5:
-        return std::make_shared<DraftBlockMask>(new_args.at(0),
-                                                new_args.at(1),
-                                                new_args.at(2),
-                                                new_args.at(3),
-                                                new_args.at(4),
-                                                m_num_heads,
-                                                m_batch_size);
-    case 4:
+    }
+    if (m_multisource) {
+        if (new_args.size() == DUAL_RUNTIME_SEQLEN_TOPK) {
+            return std::make_shared<DraftBlockMask>(new_args.at(0),
+                                                    new_args.at(1),
+                                                    new_args.at(2),
+                                                    new_args.at(3),
+                                                    new_args.at(4),
+                                                    new_args.at(5),
+                                                    m_num_heads,
+                                                    m_batch_size,
+                                                    m_key_cache_by_channel);
+        }
         return std::make_shared<DraftBlockMask>(new_args.at(0),
                                                 new_args.at(1),
                                                 new_args.at(2),
@@ -334,16 +343,26 @@ std::shared_ptr<ov::Node> DraftBlockMask::clone_with_new_inputs(const ov::Output
                                                 m_topk,
                                                 m_batch_size,
                                                 m_key_cache_by_channel);
-    default:
+    }
+    if (new_args.size() == SINGLE_RUNTIME_SEQLEN_TOPK) {
         return std::make_shared<DraftBlockMask>(new_args.at(0),
                                                 new_args.at(1),
                                                 new_args.at(2),
+                                                new_args.at(3),
+                                                new_args.at(4),
                                                 m_num_heads,
-                                                m_seqlen,
-                                                m_topk,
                                                 m_batch_size);
     }
+    return std::make_shared<DraftBlockMask>(new_args.at(0),
+                                            new_args.at(1),
+                                            new_args.at(2),
+                                            m_num_heads,
+                                            m_seqlen,
+                                            m_topk,
+                                            m_batch_size);
 }
+
+
 
 bool DraftBlockMask::has_evaluate() const {
     OV_OP_SCOPE(DraftBlockMask_has_evaluate);
@@ -362,7 +381,6 @@ bool DraftBlockMask::has_evaluate() const {
         return false;
     }
 }
-
 namespace {
 // Dual-source evaluate() support: logically concatenates k_ring_windows+k_cur_windows along the
 // window axis into a temporary contiguous buffer, then defers to the single-source reference --
@@ -385,15 +403,24 @@ std::vector<T> concat_k_windows(const ov::Tensor& k_ring, const ov::Tensor& k_cu
 bool DraftBlockMask::evaluate(ov::TensorVector& outputs, const ov::TensorVector& inputs) const {
     OV_OP_SCOPE(DraftBlockMask_evaluate);
     const auto input_size = inputs.size();
-    OPENVINO_ASSERT((input_size == 3 || input_size == 4 || input_size == 5 || input_size == 6 || input_size == 7) &&
-                    outputs.size() == 1);
+    OPENVINO_ASSERT((input_size == SINGLE_ATTRIBUTES || input_size == DUAL_ATTRIBUTES ||
+                     input_size == SINGLE_RUNTIME_SEQLEN_TOPK || input_size == DUAL_RUNTIME_SEQLEN_TOPK ||
+                     input_size == DUAL_VALID_SLOTS) &&
+                        outputs.size() == 1,
+                    "DraftBlockMask::evaluate: unexpected input count");
 
-    const bool multisource = input_size == 4 || input_size == 6 || input_size == 7;
-    const bool has_runtime_seqlen_topk = input_size == 5 || input_size == 6 || input_size == 7;
-    const bool has_valid_slots = input_size == 7;
+    const bool multisource = m_multisource;
+    const bool has_valid_slots = m_has_valid_slots;
+    const bool has_runtime_seqlen_topk =
+        input_size == (multisource ? (has_valid_slots ? DUAL_VALID_SLOTS : DUAL_RUNTIME_SEQLEN_TOPK)
+                                   : SINGLE_RUNTIME_SEQLEN_TOPK);
     const size_t mask_idx = multisource ? 3 : 2;
+    // `seqlen_idx` / `topk_idx` are indexed unconditionally so that the runtime forms of every input count differ by
+    // exactly the same table as validate_and_infer_types(); `seqlen` itself is a compatibility placeholder (see below).
+    const size_t seqlen_idx = multisource ? 4 : 3;
     const size_t topk_idx = multisource ? 5 : 4;
     constexpr size_t valid_slots_idx = 6;
+    (void)seqlen_idx;  // a compatibility placeholder: the value is derived from Nq / HW, never read
 
     const auto& q_shape = inputs[0].get_shape();  // [Nq, block_s, D]
     const size_t Nq = q_shape[0];
@@ -416,10 +443,10 @@ bool DraftBlockMask::evaluate(ov::TensorVector& outputs, const ov::TensorVector&
                     ") must be a multiple of local_mask's HW (",
                     HW,
                     ").");
-    // seqlen is always derived from Nq/HW, matching the GPU CM kernel's behavior -- the runtime
-    // seqlen input is accepted for shape-inference purposes only and is never dereferenced here.
-    // Nq == seqlen * HW is this op's hard invariant, so trusting a caller-supplied seqlen value as a
-    // loop bound instead would risk out-of-bounds access on a mismatch.
+    // seqlen is always derived from Nq/HW, matching the GPU CM kernel's behavior. The runtime `seqlen` input is a
+    // compatibility placeholder only (it keeps the legacy "extension" IR's port count and order, see
+    // docs/ops/draft_block_mask.md): Nq == seqlen * HW is this op's hard invariant, so a caller-supplied value could
+    // only ever be validated and then ignored.
     const size_t seqlen = HW == 0 ? 0 : Nq / HW;
 
     // Reads a rank-{0,1} i32/i64 scalar tensor's single value.

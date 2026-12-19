@@ -27,6 +27,12 @@ inline std::filesystem::path extension_library() {
     return std::filesystem::path(OV_EXT_LIBRARY_PATH);
 }
 
+/// The sample extension (tests/mocks/sample/sample_extension.cpp): the operation, providers and passes the functional
+/// tests use. It is a test artifact, not the shipped library.
+inline std::filesystem::path sample_library() {
+    return std::filesystem::path(OV_EXT_SAMPLE_LIBRARY_PATH);
+}
+
 inline std::filesystem::path mock_library(const std::string& kind_lower) {
     return std::filesystem::path(OV_EXT_MOCK_DIR) /
            (std::string(OV_EXT_MOCK_PREFIX) + "ov_runtime_ext_mock_" + kind_lower + OV_EXT_MOCK_SUFFIX);
@@ -105,28 +111,35 @@ inline SerializedModel serialize(const std::shared_ptr<ov::Model>& model) {
     return {xml.str(), bin.str()};
 }
 
-/// Core with the extension under test loaded through ov::Core::add_extension().
+/// Core with the shipped library loaded through ov::Core::add_extension(): the pure framework skeleton, no operation.
 inline ov::Core core_with_extension() {
     ov::Core core;
     core.add_extension(extension_library());
     return core;
 }
 
-/// y = ExtScaleAdd(x, alpha, beta), created by name through the extension objects of the library (create_op of
-/// test_attributes_helper.hpp): the tests do not compile or link the extension sources.
+/// Core with the sample extension loaded: the operation, providers and passes the functional tests need.
+inline ov::Core core_with_sample_extension() {
+    ov::Core core;
+    core.add_extension(sample_library());
+    return core;
+}
+
+/// y = SampleScaleAdd(x, alpha, beta), created by name through the extension objects of the sample library (create_op
+/// of test_attributes_helper.hpp): the tests do not compile or link the sample sources.
 inline std::shared_ptr<ov::Model> make_scale_add_model(ov::element::Type type,
                                                        const ov::PartialShape& shape,
                                                        float alpha,
                                                        float beta) {
     auto x = std::make_shared<ov::op::v0::Parameter>(type, shape);
-    auto y = create_op(extension_library(), "ExtScaleAdd", "ve1", {x}, {{"alpha", alpha}, {"beta", beta}});
+    auto y = create_op(sample_library(), "SampleScaleAdd", "ve1", {x}, {{"alpha", alpha}, {"beta", beta}});
     return std::make_shared<ov::Model>(y, ov::ParameterVector{x});
 }
 
 inline std::shared_ptr<ov::Node> find_scale_add(const std::shared_ptr<ov::Model>& model) {
     for (const auto& op : model->get_ordered_ops()) {
         const auto& type_info = op->get_type_info();
-        if (std::string(type_info.name) == "ExtScaleAdd" && std::string(type_info.version_id) == "ve1") {
+        if (std::string(type_info.name) == "SampleScaleAdd" && std::string(type_info.version_id) == "ve1") {
             return op;
         }
     }

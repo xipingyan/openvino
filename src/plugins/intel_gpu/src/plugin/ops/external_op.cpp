@@ -11,6 +11,7 @@
 #include "intel_gpu/plugin/program_builder.hpp"
 #include "intel_gpu/runtime/extension_registry.hpp"
 #include "openvino/op/parameter.hpp"
+#include "openvino/op/shape_of.hpp"
 #include "openvino/op/util/read_value_base.hpp"
 #include "openvino/runtime/extension/gpu_extension_api.hpp"
 #include "openvino/runtime/extension/op_attributes.hpp"
@@ -47,6 +48,10 @@ std::vector<uint32_t> get_inout_inputs(const ext::IGpuKernelProvider& provider, 
     return {indices.begin(), indices.end()};
 }
 
+bool is_shape_of(const ov::Node* node) {
+    return ov::is_type<ov::op::v0::ShapeOf>(node) || ov::is_type<ov::op::v3::ShapeOf>(node);
+}
+
 // A kernel writes an INOUT input in place. The write only reaches the caller (and is ordered against the other readers
 // of the data) if the input is the memory of a Parameter / ReadValue itself: a Convert or reorder in between would make
 // the kernel write a temporary copy. Every violation fails the compilation instead of silently losing the write.
@@ -56,15 +61,20 @@ void check_inout_inputs(const std::shared_ptr<ov::Node>& op, const std::vector<u
     }
     const std::string name = op->get_friendly_name();
 
-    // Nodes that run before `op` because of a data dependency
+    // Nodes that run before `op` because of a data dependency. The init subgraph of a ReadValue is not a data
+    // dependency of `op`: it is not traversed, so its nodes do not count as ancestors.
     std::unordered_set<const ov::Node*> ancestors;
     std::vector<const ov::Node*> pending{op.get()};
     while (!pending.empty()) {
         const auto* node = pending.back();
         pending.pop_back();
         for (const auto& input : node->input_values()) {
-            if (ancestors.insert(input.get_node()).second) {
-                pending.push_back(input.get_node());
+            const auto* producer_node = input.get_node();
+            if (ov::is_type<ov::op::util::ReadValueBase>(producer_node)) {
+                continue;
+            }
+            if (ancestors.insert(producer_node).second) {
+                pending.push_back(producer_node);
             }
         }
     }
@@ -83,29 +93,36 @@ void check_inout_inputs(const std::shared_ptr<ov::Node>& op, const std::vector<u
                         " (",
                         producer->get_type_name(),
                         ")");
-        OPENVINO_ASSERT(source.get_element_type() == op->get_input_element_type(idx),
-                        "[GPU] ",
-                        name,
-                        ": input ",
-                        idx,
-                        " is written in place by the kernel and must keep the element type ",
-                        source.get_element_type(),
-                        " of its producer ",
-                        producer->get_friendly_name(),
-                        " (no precision conversion), but the operation sees ",
-                        op->get_input_element_type(idx));
-        for (const auto& target : source.get_target_inputs()) {
-            const auto* consumer = target.get_node();
-            OPENVINO_ASSERT(consumer == op.get() || ancestors.count(consumer) != 0,
-                            "[GPU] ",
-                            name,
-                            ": input ",
-                            idx,
-                            " is written in place by the kernel, but ",
-                            consumer->get_friendly_name(),
-                            " also reads ",
-                            producer->get_friendly_name(),
-                            " and does not run before the write (it must be an ancestor of the operation)");
+        if (ov::is_type<ov::op::util::ReadValueBase>(producer)) {
+            // ReadValue is a copy: it degenerates into a temporary buffer as soon as the data also reaches another
+            // consumer, and the in-place write would then be lost. ShapeOf only reads the shape, so it is not a problem.
+            for (const auto& target : source.get_target_inputs()) {
+                const auto* consumer = target.get_node();
+                OPENVINO_ASSERT(consumer == op.get() || is_shape_of(consumer),
+                                "[GPU] ",
+                                name,
+                                ": input ",
+                                idx,
+                                " is written in place by the kernel, but ",
+                                consumer->get_friendly_name(),
+                                " also reads the variable value ",
+                                producer->get_friendly_name(),
+                                ": the operation must be the only consumer of a ReadValue (a ShapeOf is allowed)");
+            }
+        } else {
+            for (const auto& target : source.get_target_inputs()) {
+                const auto* consumer = target.get_node();
+                OPENVINO_ASSERT(consumer == op.get() || ancestors.count(consumer) != 0,
+                                "[GPU] ",
+                                name,
+                                ": input ",
+                                idx,
+                                " is written in place by the kernel, but ",
+                                consumer->get_friendly_name(),
+                                " also reads ",
+                                producer->get_friendly_name(),
+                                " and does not run before the write (it must be an ancestor of the operation)");
+            }
         }
     }
 }

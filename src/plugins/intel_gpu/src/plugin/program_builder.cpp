@@ -278,8 +278,7 @@ void ProgramBuilder::CreateSingleLayerPrimitive(const std::shared_ptr<ov::Node>&
                        op->get_type_name(),
                        "(",
                        op->get_type_info().version_id,
-                       ") is not supported",
-                       (ext_registry && !ext_registry->errors().empty() ? ". Runtime extension errors: " + ext_registry->errors_to_string() : std::string{}));
+                       ") is not supported");
     }
 }
 

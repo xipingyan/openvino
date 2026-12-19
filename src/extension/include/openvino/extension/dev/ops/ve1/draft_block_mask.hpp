@@ -55,10 +55,18 @@ public:
                    int64_t topk,
                    int64_t batch_size = 1);
 
-    /// \brief Constructs a DraftBlockMask operation with runtime `seqlen`/`topk` inputs, for use in a
-    ///        graph where those values are only known at inference time (one compiled graph serving
+    /// \brief Constructs a DraftBlockMask operation with runtime `seqlen` + `topk` inputs, for use in
+    ///        a graph where the budget is only known at inference time (one compiled graph serving
     ///        multiple chunk shapes/resolutions) -- see the attribute-based constructor above for the
     ///        fixed-shape case. `q_windows`/`k_windows`/`local_mask` may all be dynamically shaped.
+    ///
+    /// `seqlen` is a compatibility placeholder kept at its historical position so that an IR
+    /// exported with the legacy `"extension"` opset version upgrades to this op losslessly: the
+    /// deserializer walks the XML `<input>` `<port>` list by index and addresses `ovNode->input(index)`
+    /// (src/core/xml_util/src/xml_deserialize_util.cpp), so a 5/6/7-input `"extension"` node needs a
+    /// 5/6/7-input replacement. The value is validated (rank 0 or 1, i32/i64) but the execution
+    /// semantics still derive `seqlen` from `Nq / HW` at run time -- `Nq == seqlen * HW` is this
+    /// op's hard invariant, so a caller-supplied value could only ever be checked.
     ///
     /// \param seqlen  Scalar (rank 0 or 1) i32/i64 -- number of temporal blocks in query windows.
     /// \param topk    Scalar (rank 0 or 1) i32/i64 -- number of key blocks kept per (head,
@@ -94,7 +102,9 @@ public:
                    int64_t batch_size = 1,
                    bool key_cache_by_channel = false);
 
-    /// \brief Constructs a dual-source DraftBlockMask op with runtime `seqlen`/`topk` inputs.
+    /// \brief Constructs a dual-source DraftBlockMask op with runtime `seqlen` + `topk` inputs
+    ///        (see the single-source runtime constructor on why `seqlen` stays, as a compatibility
+    ///        placeholder, at its historical position in front of `topk`).
     DraftBlockMask(const Output<Node>& q_windows,
                    const Output<Node>& k_ring_windows,
                    const Output<Node>& k_cur_windows,
@@ -105,7 +115,7 @@ public:
                    int64_t batch_size = 1,
                    bool key_cache_by_channel = false);
 
-    /// \brief Constructs a dual-source DraftBlockMask op with runtime `seqlen`/`topk` inputs AND a
+    /// \brief Constructs a dual-source DraftBlockMask op with a runtime `topk` input AND a
     ///        `valid_slots` input that tells the op how much of `k_ring_windows` is real history
     ///        (PagedAttention-style `past_lens`, mirrored here): `k_ring_windows` is always the FULL,
     ///        statically-shaped ring buffer (never narrowed by a host-side `Slice` to "this chunk's
@@ -119,10 +129,9 @@ public:
     ///
     /// \param valid_slots  Scalar (rank 0 or 1) i32/i64 -- number of `k_ring_windows`' leading ring
     ///                     slots that hold real history (0 at warmup/chunk0, `num_slots` once the ring
-    ///                     is fully populated). Unlike `seqlen`/`topk`, this is unconditionally a
-    ///                     runtime input (there is no fixed-attribute sibling constructor) because its
-    ///                     whole purpose is to vary per inference call on an otherwise-static-shaped
-    ///                     graph.
+    ///                     is fully populated). Unlike `topk`, this is unconditionally a runtime input
+    ///                     (there is no fixed-attribute sibling constructor) because its whole purpose
+    ///                     is to vary per inference call on an otherwise-static-shaped graph.
     /// \param num_slots    Ring slot count (e.g. `kv_len`) `k_ring_windows` is divided into --
     ///                     `k_ring_windows`'s own window count (`Nk_ring`) must be evenly divisible by
     ///                     this, each slot contributing `Nk_ring / num_slots` windows.
@@ -142,13 +151,21 @@ public:
     bool visit_attributes(AttributeVisitor& visitor) override;
     std::shared_ptr<ov::Node> clone_with_new_inputs(const ov::OutputVector& new_args) const override;
 
+    /// \brief Creates the canonical ve1 node from a legacy ("extension" version) IR node.
+    /// @details See src/ops/legacy_upgrade.hpp. The legacy variant was selected by the input count (and
+    ///          the removed `write_to_cache` attribute); this builds the matching fixed-arity node, sets
+    ///          every attribute explicitly and returns exactly one output, like the legacy op.
+    static ov::OutputVector create_from_legacy(const ov::OutputVector& inputs, ov::AttributeVisitor& visitor);
+
     bool has_evaluate() const override;
     bool evaluate(ov::TensorVector& outputs, const ov::TensorVector& inputs) const override;
 
     int64_t get_num_heads() const {
         return m_num_heads;
     }
-    /// \note Returns the `-1` sentinel when constructed via a runtime-input constructor.
+    /// \brief Number of temporal blocks in query windows (attribute form).
+    /// \note Returns the `-1` sentinel for the runtime forms (5/6/7 inputs), where `seqlen` is carried as a
+    ///       validated placeholder input (Scheme B) and derived from `Nq / HW` at execution time.
     int64_t get_seqlen() const {
         return m_seqlen;
     }
@@ -161,15 +178,31 @@ public:
     }
     /// \brief True when constructed via one of the dual-source ("ring"+"cur") constructors above,
     ///        false for the original single-source (`k_windows`) form.
+    ///        Explicit attribute: it selects the input layout, so it must not be inferred from the
+    ///        input count.
     bool is_multisource() const {
-        const auto input_size = get_input_size();
-        return input_size == 4 || input_size == 6 || input_size == 7;
+        return m_multisource;
     }
     /// \brief True when constructed via the `valid_slots`-accepting dual-source constructor above.
     ///        Always false when `is_multisource()` is false.
     bool has_valid_slots() const {
-        return get_input_size() == 7;
+        return m_has_valid_slots;
     }
+    /// \brief Number of inputs of each form (fixed per form).
+    /// @details The runtime forms keep a `seqlen` input at its historical position (in front of `topk`), so that
+    ///          an IR exported with the legacy `"extension"` opset version upgrades losslessly: the deserializer
+    ///          walks the XML `<input><port>` list by index and addresses `ovNode->input(index)`, which must stay
+    ///          in range. `seqlen` is validated (rank 0 or 1, i32/i64) but the execution semantics derive the value
+    ///          from `Nq / HW`.
+    ///          single source: 3 attributes, 5 with runtime `seqlen`+`topk`; dual source: 4 attributes, 6 with
+    ///          runtime `seqlen`+`topk`, 7 with runtime `seqlen`+`topk` + `valid_slots`.
+    enum Form : size_t {
+        SINGLE_ATTRIBUTES = 3,
+        SINGLE_RUNTIME_SEQLEN_TOPK = 5,
+        DUAL_ATTRIBUTES = 4,
+        DUAL_RUNTIME_SEQLEN_TOPK = 6,
+        DUAL_VALID_SLOTS = 7,
+    };
     /// \note Meaningful only when `has_valid_slots()` is true.
     int64_t get_num_slots() const {
         return m_num_slots;
@@ -190,6 +223,8 @@ private:
     int64_t m_batch_size = 1;
     int64_t m_num_slots = 0;
     bool m_key_cache_by_channel = false;
+    bool m_multisource = false;
+    bool m_has_valid_slots = false;
 };
 
 }  // namespace ov::op::extension::ve1

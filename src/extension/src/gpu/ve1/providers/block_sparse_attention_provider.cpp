@@ -27,7 +27,9 @@ enum InternalBuffer : uint32_t { EXP_SUMS = 0, MAX_LOGITS = 1, TMP_OUT = 2 };
 enum SingleSourceStage : uint32_t { PREFILL = 0, DECODE = 1, DECODE_FINALIZATION = 2 };
 enum MultiSourceStage : uint32_t { PREFILL_MS = 0, CACHE_WRITE_K = 1, CACHE_WRITE_V = 2 };
 
-// Operation variant, derived from attributes and the input count only.
+// Operation variant, derived from attributes and the input count only. `write_to_cache` is not a node
+// attribute any more (R31-6): it is fixed by the op class that owns the provider -- BlockSparseAttention
+// never writes its inputs, BlockSparseAttentionWithCacheWrite always writes key_cache/value_cache.
 struct Config {
     bool causal = false;
     bool write_to_cache = false;
@@ -41,10 +43,13 @@ struct Config {
     uint32_t write_idx = 0;
 };
 
+template <bool write>
 Config get_config(const NodeView& view) {
     Config c;
     c.causal = view.attrs.at("causal").as<bool>();
-    c.write_to_cache = view.attrs.at("write_to_cache").as<bool>();
+    // `write` is a compile-time constant of the provider: the write-back form has no attribute to read
+    // (and no ambiguity to resolve), the read-only form has no write indices to ignore.
+    c.write_to_cache = write;
     c.key_cache_by_channel = view.attrs.at("key_cache_by_channel").as<bool>();
     c.block_size_q = view.attrs.at("block_size_q").as<int64_t>();
     c.block_size_kv = view.attrs.at("block_size_kv").as<int64_t>();
@@ -251,7 +256,7 @@ StageSpec cache_write_stage(const NodeView& view, const Config& c, bool is_key) 
     // that make the write visible and ordered (a Parameter / ReadValue producer, no conversion, ordered readers).
     s.args = {{ArgKind::INPUT, updates_idx},
               {ArgKind::INPUT, c.write_idx},
-              {inout_arg_kind(), cache_idx},
+              {ArgKind::INOUT, cache_idx},
               {ArgKind::SCALAR, 0},   // tokens_per_group
               {ArgKind::SCALAR, 1},   // n_new
               {ArgKind::SCALAR, 2}};  // lk_cache
@@ -300,11 +305,14 @@ bool is_decode(const RuntimeView& view, const Config& c) {
 
 }  // namespace
 
-std::string BlockSparseAttentionProvider::provider_id() const {
-    return "BlockSparseAttention@ve1";
+// One implementation shared by both providers: `write` is the only difference between them.
+template <bool write>
+std::string BlockSparseAttentionProviderImpl<write>::provider_id() const {
+    return write ? "BlockSparseAttentionWithCacheWrite@ve1" : "BlockSparseAttention@ve1";
 }
 
-std::string BlockSparseAttentionProvider::content_hash() const {
+template <bool write>
+std::string BlockSparseAttentionProviderImpl<write>::content_hash() const {
     // Provider logic (every source of the library) and kernel sources: a change invalidates cached models that
     // contain the operation.
     return std::string(kernels::sources_hash) + ":" + kernels::block_sparse_attention_prefill_cm_hash + ";" +
@@ -314,16 +322,18 @@ std::string BlockSparseAttentionProvider::content_hash() const {
            kernels::block_sparse_attention_cache_write_cm_hash;
 }
 
-bool BlockSparseAttentionProvider::validate(const NodeView& view) const {
+template <bool write>
+bool BlockSparseAttentionProviderImpl<write>::validate(const NodeView& view) const {
     const size_t n = view.inputs.size();
     if (n < 4 || n > 8 || view.outputs.size() != 1 || !cm_device_supported(view.device)) {
         return false;
     }
-    const auto c = get_config(view);
-    // Same form table as BlockSparseAttention::validate_and_infer_types(): 4/5/6/7 inputs without write_to_cache, 7/8
-    // inputs with write_to_cache. An inconsistent IR (e.g. 8 inputs without write_to_cache) is reported as unsupported
-    // instead of running with silently ignored inputs.
-    if (c.write_to_cache ? (n != 7 && n != 8) : n > 7) {
+    const auto c = get_config<write>(view);
+    // Fixed arity per op class (R31-6): BlockSparseAttention takes 4/5 (single source) or 6/7 (dual
+    // source) inputs, BlockSparseAttentionWithCacheWrite 7/8 (dual source plus the trailing
+    // write_indices). The op that builds the node already rejects anything else; this covers a node
+    // imported from an IR.
+    if (write ? (n != 7 && n != 8) : n > 7) {
         return false;
     }
     const auto& q = view.inputs[0];
@@ -389,8 +399,9 @@ bool BlockSparseAttentionProvider::validate(const NodeView& view) const {
     return true;
 }
 
-std::vector<TensorDesc> BlockSparseAttentionProvider::infer_outputs(const NodeView& view) const {
-    const auto c = get_config(view);
+template <bool write>
+std::vector<TensorDesc> BlockSparseAttentionProviderImpl<write>::infer_outputs(const NodeView& view) const {
+    const auto c = get_config<write>(view);
     const auto& q = view.inputs.at(0);
     const auto& v = view.inputs.at(2);
     const bool compressed = c.multisource && view.inputs.at(1).type == ov::element::u8;
@@ -404,16 +415,18 @@ std::vector<TensorDesc> BlockSparseAttentionProvider::infer_outputs(const NodeVi
     return {out};
 }
 
-std::vector<uint32_t> BlockSparseAttentionProvider::host_read_inputs(const NodeView& view) const {
-    const auto c = get_config(view);
+template <bool write>
+std::vector<uint32_t> BlockSparseAttentionProviderImpl<write>::host_read_inputs(const NodeView& view) const {
+    const auto c = get_config<write>(view);
     if (c.has_scale) {
         return {c.scale_idx};
     }
     return {};
 }
 
-std::vector<StageSpec> BlockSparseAttentionProvider::make_stages(const NodeView& view) const {
-    const auto c = get_config(view);
+template <bool write>
+std::vector<StageSpec> BlockSparseAttentionProviderImpl<write>::make_stages(const NodeView& view) const {
+    const auto c = get_config<write>(view);
     const auto g = get_geometry(view, c);
     if (c.multisource) {
         std::vector<StageSpec> stages{prefill_multisource_stage(g, c)};
@@ -426,8 +439,9 @@ std::vector<StageSpec> BlockSparseAttentionProvider::make_stages(const NodeView&
     return {prefill_stage(g, c), decode_stage(g, c), decode_finalization_stage(g)};
 }
 
-std::vector<BufferSpec> BlockSparseAttentionProvider::internal_buffers(const RuntimeView& view) const {
-    const auto c = get_config(view);
+template <bool write>
+std::vector<BufferSpec> BlockSparseAttentionProviderImpl<write>::internal_buffers(const RuntimeView& view) const {
+    const auto c = get_config<write>(view);
     if (!is_decode(view, c)) {
         return {};
     }
@@ -439,8 +453,9 @@ std::vector<BufferSpec> BlockSparseAttentionProvider::internal_buffers(const Run
             BufferSpec{bh * num_partitions * g.head_size, ov::element::f16}};
 }
 
-std::vector<uint32_t> BlockSparseAttentionProvider::execution_order(const RuntimeView& view, size_t n_stages) const {
-    const auto c = get_config(view);
+template <bool write>
+std::vector<uint32_t> BlockSparseAttentionProviderImpl<write>::execution_order(const RuntimeView& view, size_t n_stages) const {
+    const auto c = get_config<write>(view);
     if (c.multisource) {
         std::vector<uint32_t> order(n_stages);
         for (uint32_t i = 0; i < n_stages; i++) {
@@ -454,8 +469,9 @@ std::vector<uint32_t> BlockSparseAttentionProvider::execution_order(const Runtim
     return {PREFILL};
 }
 
-void BlockSparseAttentionProvider::dispatch(uint32_t stage_idx, const RuntimeView& view, DispatchSpec& out) const {
-    const auto c = get_config(view);
+template <bool write>
+void BlockSparseAttentionProviderImpl<write>::dispatch(uint32_t stage_idx, const RuntimeView& view, DispatchSpec& out) const {
+    const auto c = get_config<write>(view);
     const auto g = get_geometry(view, c);
     const size_t q_step = cm_q_step(view.device);
     constexpr size_t wg_size = 16;
@@ -515,5 +531,8 @@ void BlockSparseAttentionProvider::dispatch(uint32_t stage_idx, const RuntimeVie
         OPENVINO_THROW(view.provider_id, ": unexpected stage ", stage_idx);
     }
 }
+
+template class BlockSparseAttentionProviderImpl<false>;  // BlockSparseAttention
+template class BlockSparseAttentionProviderImpl<true>;   // BlockSparseAttentionWithCacheWrite
 
 }  // namespace ov::op::extension::gpu

@@ -29,7 +29,11 @@ private:
     mutable std::mutex m_extension_registry_mutex;
     mutable uint64_t m_extension_registry_epoch = 0;
     mutable std::shared_ptr<const GpuExtensionRegistry> m_extension_registry;
+    // Why the last snapshot attempt failed (empty if binding succeeded or nothing is loaded).
+    mutable std::string m_extension_registry_error;
     std::shared_ptr<const GpuExtensionRegistry> get_extension_registry() const;
+    std::string get_extension_registry_error() const;
+    void throw_if_extension_registry_failed() const;
     ExecutionConfig get_config_for_device(const std::string& device_id) const;
 
     std::map<std::string, std::shared_ptr<RemoteContextImpl>> get_default_contexts() const;

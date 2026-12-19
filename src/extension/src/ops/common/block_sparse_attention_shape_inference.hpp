@@ -6,6 +6,7 @@
 #include <string_view>
 
 #include "openvino/extension/dev/ops/ve1/block_sparse_attention.hpp"
+#include "openvino/extension/dev/ops/ve1/block_sparse_attention_cache_write.hpp"
 #include "ops/common/shape_infer_utils.hpp"
 
 namespace ov::op::extension::ve1 {
@@ -80,20 +81,18 @@ void merge_kv_source_shape(const ov::Node* op,
     lk_dim_out = lk_dim;
 }
 
-template <class T, class TRShape = result_shape_t<T>>
-std::vector<TRShape> shape_infer(const BlockSparseAttention* op, const std::vector<T>& input_shapes) {
+// Shapes of the `BlockSparseAttention` layout: 4/5 inputs (single source) or 6/7 inputs (dual source).
+// `BlockSparseAttentionWithCacheWrite` passes the 6/7-input prefix of its own layout (its trailing
+// `write_indices` input never affects the output shape), see its validate_and_infer_types(). `Op` is the class that
+// owns the block sizes, so the checks attribute their messages to the node that actually failed.
+template <class Op, class T, class TRShape = result_shape_t<T>>
+std::vector<TRShape> shape_infer(const Op* op, const std::vector<T>& input_shapes) {
     using DimType = typename T::value_type;
     const auto& input_size = input_shapes.size();
     NODE_SHAPE_INFER_CHECK(op,
                            input_shapes,
-                           input_size == 4 || input_size == 5 || input_size == 6 || input_size == 7 || input_size == 8,
-                           "BlockSparseAttention expects 4, 5, 6, 7, or 8 inputs.");
-    // A trailing `write_indices` input (present when `op->get_write_to_cache()`, making input_size 7
-    // or 8 instead of 6 or 7) never affects output shape -- it just names where in `key_cache`/
-    // `value_cache` (themselves already validated above as the dual-source read/write-back buffer,
-    // see the class doc comment) `key_cur`/`value_cur` get scattered -- so `mask_idx` below (derived
-    // purely from `multisource`) and everything else past this point is unaffected: no code here
-    // reads any input beyond index 5 (block_mask).
+                           input_size == 4 || input_size == 5 || input_size == 6 || input_size == 7,
+                           "expects 4, 5, 6, or 7 inputs.");
 
     const bool multisource = input_size >= 6;
     const auto& q_shape = input_shapes[0];

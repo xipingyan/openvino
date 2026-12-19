@@ -84,6 +84,8 @@ def main() -> int:
     args = parser.parse_args()
     root = args.ov_root.resolve()
 
+    # `.git` is a directory in a normal clone but a file ("gitdir: ...") in a git worktree: accept both,
+    # otherwise a worktree build would silently skip the gate.
     if not (root / ".git").exists():
         print("check_cm_header_drift: SKIPPED (the OpenVINO tree has no .git, standalone build)")
         return SKIP_RETURN_CODE

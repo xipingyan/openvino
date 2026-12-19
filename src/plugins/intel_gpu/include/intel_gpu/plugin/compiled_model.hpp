@@ -20,6 +20,15 @@
 
 namespace ov::intel_gpu {
 
+/// @brief The runtime extension pass set changed since the blob was exported: the blob must be recompiled.
+class GpuPassFingerprintMismatch : public ov::Exception {
+public:
+    GpuPassFingerprintMismatch(const std::string& blob_fingerprint, const std::string& expected_fingerprint)
+        : ov::Exception("[GPU] Cannot import compiled blob: the set of runtime extension passes changed since it was "
+                        "exported (blob pass fingerprint '" +
+                        blob_fingerprint + "', expected '" + expected_fingerprint + "').") {}
+};
+
 class CompiledModel : public ov::ICompiledModel {
 public:
     using Ptr = std::shared_ptr<CompiledModel>;
@@ -62,7 +71,9 @@ public:
     // build_runtime_requirements() changes (its format or the fields it emits) so the importer
     // can detect and reject descriptors produced by a different build.
     // v2: added the compile-time runtime tag (rt=) to partition OCL/ZE blobs.
-    static constexpr uint32_t runtime_requirements_version = 2;
+    // v3: the blob layout gained the private pass fingerprint field after the descriptor (the descriptor itself and
+    //     its compatibility check are unchanged).
+    static constexpr uint32_t runtime_requirements_version = 3;
 
     // Magic marker that prefixes the compatibility-descriptor block in the exported blob, letting
     // the importer reject blobs that lack it (e.g. produced by an OpenVINO build predating this
@@ -110,6 +121,9 @@ private:
     std::vector<std::shared_ptr<Graph>> m_graphs;
     bool m_loaded_from_cache;
     std::string m_runtime_requirements;
+    // Private blob field: fingerprint of the runtime extension passes that optimized this model (empty if extension
+    // passes were not enabled). It is not part of the runtime requirements descriptor.
+    std::string m_pass_fingerprint;
     std::shared_ptr<ov::Tensor> _backing_tensor;
 
     // The member m_weight_sharing_context holds the context for weight sharing currently used by cross-plugin sharing.

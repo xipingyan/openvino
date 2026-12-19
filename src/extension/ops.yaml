@@ -1,18 +1,6 @@
 # Registry of runtime extension operations (source of truth for tools/check_op_completeness.py).
 # Flat format: one "- type:" entry per op, "key: value" pairs, lists as [a, b].
 ops:
-  - type: ExtScaleAdd
-    ve: 1
-    base: ov::op::Op
-    min_ov: 2027.0
-    legacy_aliases: []
-    devices: [GPU]
-    status: example
-    header: include/openvino/extension/dev/ops/ve1/ext_scale_add.hpp
-    source: src/ops/ve1/ext_scale_add.cpp
-    gpu_provider: src/gpu/ve1/providers/ext_scale_add_provider.cpp
-    spec: docs/ops/ext_scale_add.md
-    tests: [tests/test_public_op.cpp, tests/test_provider_logic.cpp, tests/test_ext_scale_add_gpu.cpp]
   - type: BlockSparseAttention
     ve: 1
     base: ov::op::Op
@@ -22,6 +10,18 @@ ops:
     status: flashvsr
     header: include/openvino/extension/dev/ops/ve1/block_sparse_attention.hpp
     source: src/ops/ve1/block_sparse_attention.cpp
+    gpu_provider: src/gpu/ve1/providers/block_sparse_attention_provider.cpp
+    spec: docs/ops/block_sparse_attention.md
+    tests: [tests/test_flashvsr_ops.cpp, tests/test_flashvsr_ops_gpu.cpp]
+  - type: BlockSparseAttentionWithCacheWrite
+    ve: 1
+    base: ov::op::Op
+    min_ov: 2027.0
+    legacy_aliases: [extension]
+    devices: [GPU]
+    status: flashvsr
+    header: include/openvino/extension/dev/ops/ve1/block_sparse_attention_cache_write.hpp
+    source: src/ops/ve1/block_sparse_attention_cache_write.cpp
     gpu_provider: src/gpu/ve1/providers/block_sparse_attention_provider.cpp
     spec: docs/ops/block_sparse_attention.md
     tests: [tests/test_flashvsr_ops.cpp, tests/test_flashvsr_ops_gpu.cpp]

@@ -8,17 +8,21 @@ OpenVINO. OpenVINO never depends on this directory.
 
 ```text
 src/extension/
-├── AGENTS.md, README.md, ops.yaml
+├── AGENTS.md, README.md, ops.yaml        ops.yaml is empty in PR #30 (framework only)
 ├── cmake/                 embed_kernels.py (kernels -> C++ strings + hash), version_script.map
 ├── docs/                  architecture, add_new_op, release_maintenance, upstream_ledger, ops/
-├── include/openvino/extension/dev/   developer API: visibility.hpp, ops/ve<N>/<op>.hpp (installed, linkable)
-├── src/
-│   ├── extension_entry.cpp                OPENVINO_CREATE_RUNTIME_EXTENSIONS
-│   ├── ops/ve<N>/                         op implementations
-│   └── gpu/                               binder/ (framework), ve<N>/ (providers, passes, kernels, registrations.hpp)
-├── tests/                 handshake, loading, lifecycle, public op, provider logic, GPU
-├── tools/                 check_purity.py, check_op_completeness.py, check_exports.py, test_version_script.py
-└── .agents/skills/ov-runtime-extension-release/SKILL.md
+├── include/openvino/extension/dev/   developer API: visibility.hpp; ops/ve<N>/<op>.hpp when an op exists (installed)
+├── src/                   the shipped framework: no operation in PR #30
+│   ├── extension_entry.cpp                OPENVINO_RUNTIME_EXTENSION_ENTRY (framework only)
+│   └── gpu/binder/                        the GPU adapter layer, no version conditional at all
+├── tests/
+│   ├── mocks/sample/      the sample extension (SampleScaleAdd, provider, two PRE passes), MODULE + unit tests
+│   ├── mocks/sdk_prev/    the real N-1 snapshot (README only until the Baseline B release branch is cut)
+│   ├── mocks/sdk_synthetic_v0/   synthetic SPI 0 snapshot: executes the two-release adaptation mechanism
+│   └── *.cpp              handshake, loading, lifecycle, sample op, provider logic, SPI binding, prev SPI
+├── tools/                 check_purity.py, check_op_completeness.py, check_exports.py, check_spi_snapshot.py,
+│                          test_version_script.py, test_embed_kernels.py
+└── .agents/skills/        ov-runtime-extension-add-op, ov-runtime-extension-release
 ```
 
 ## Build
@@ -42,8 +46,9 @@ cmake --install build_ext --prefix <extension package dir> --component runtime_e
 The install uses the layout of the OpenVINO archive (`runtime/lib/<arch>`, `runtime/include`, `runtime/cmake`), so the extension
 package is two packages in use: install the OpenVINO package, then unpack the extension package over it. The library lands next to
 `libopenvino`; `find_package(OpenVINORuntimeExtension)` (exact OpenVINO version) provides `openvino::runtime::extension`.
-Verified on Linux: OpenVINO package + separately built extension package, a consumer that links the library, loads it by path and
-runs `ExtScaleAdd` on GPU.
+Verified on Linux: OpenVINO package + separately built extension package, a consumer that links the library and loads
+it by path. PR #30 ships the framework only: the library registers no operation of its own (the sample operation used by
+the tests lives in `tests/mocks/sample/`).
 
 ## Use
 
@@ -54,18 +59,24 @@ Extensions are loaded only through `ov::Core::add_extension()`. Nothing is loade
   (e.g. `benchmark_app -extensions <path>`). The library is registered in that
   `ov::Core` object only; other `ov::Core` objects in the process are not affected.
 
-Loading performs an ABI handshake (OpenVINO version, C ABI version, toolchain).
-A mismatch is reported as an `ov::Exception` with the reason.
+Loading performs a two-phase C ABI handshake: `ov_query_runtime_extension` reports the identity of the library
+(OpenVINO version, C ABI version, toolchain), `ov_create_runtime_extensions` returns the extension objects and is only
+called after the first phase passed. A mismatch is reported as an `ov::Exception` with the reason.
 
 The library is a `SHARED` library with a SONAME, installed next to `libopenvino` (component `runtime_extension`, CMake
-package `OpenVINORuntimeExtension`, target `openvino::runtime::extension`, the OpenVINO version must match exactly). It exports
-the one entry point (`ov_create_runtime_extensions`, used by `ov::Core::add_extension(path)`) and the developer API classes
+package `OpenVINORuntimeExtension`, target `openvino::runtime::extension`, the OpenVINO version must match exactly). The
+SONAME follows the one of `libopenvino` (`libopenvino.so.<soversion>` and `libopenvino_runtime_extension.so.<soversion>`,
+`ov_add_library_version` is called unconditionally, the `ENABLE_LIBRARY_VERSIONING` switch of OpenVINO decides). It
+exports the two entry points (`ov_query_runtime_extension`, `ov_create_runtime_extensions`, used by
+`ov::Core::add_extension(path)`) and, when an operation exists, the developer API classes
 `ov::op::extension::ve<N>::*` (headers in `openvino/extension/dev/ops/ve<N>/`, EXPERIMENTAL: guaranteed for the current
-OpenVINO release and N-1 only). Everything else is hidden. Extension operations can be obtained in these ways:
+OpenVINO release and N-1 only). Everything else is hidden: `INTERFACE_LINK_LIBRARIES` of the target exposes
+`openvino::runtime` only, never a dev-internal target. Extension operations can be obtained in these ways:
 
-- C++ graph construction with the class: `#include "openvino/extension/dev/ops/ve1/ext_scale_add.hpp"` and link
-  `openvino::runtime::extension`. The consumer's own RPATH (or `LD_LIBRARY_PATH`) must point to the OpenVINO library
-  directory; the RPATH of this library only locates `libopenvino`;
+- C++ graph construction with the class of the developer API, e.g.
+  `#include "openvino/extension/dev/ops/ve1/<op>.hpp"` and link `openvino::runtime::extension`. The consumer's own
+  RPATH (or `LD_LIBRARY_PATH`) must point to the OpenVINO library directory; the RPATH of this library only locates
+  `libopenvino`;
 - loaders that open the library themselves (for example the GenAI extension loader): register it with
   `ov::Core::add_extension(resolved_path)` (the library has no other entry point, so the ABI handshake, the pin and the
   per-Core deduplication apply once; opening it earlier, e.g. as a dependency of another extension, is fine). The loader
@@ -80,22 +91,29 @@ loaded in that core. Adding an operation to the extension needs no OpenVINO chan
 ## Operations
 
 See [ops.yaml](ops.yaml) and [docs/ops](docs/ops). Ops live in the
-`ov::op::extension::ve<N>` namespace and use IR version `ve<N>`.
+`ov::op::extension::ve<N>` namespace and use IR version `ve<N>`. **PR #30 ships none**: `ops.yaml` is `ops: []`, the
+library is a pure framework skeleton. An operation is added to `ops.yaml`, to `src/extension_entry.cpp` and to the
+binder (see [docs/add_new_op.md](docs/add_new_op.md)). The sample operation of the tests
+(`ve1::SampleScaleAdd` in `tests/mocks/sample/sample_extension.cpp`) is deliberately *not* registered there, carries no
+export macro and is never installed.
 
 ## GPU
 
-Kernel providers implement `ov::intel_gpu::ext::IGpuKernelProvider`. The GPU
-plugin executes them through its generic `external_op` primitive (the exec graph
-reports the extension op type, e.g. `ExtScaleAdd`, with `ext_provider`,
-`ext_attr.*` and the fused op names), supports static and dynamic shapes, and stores
-`provider_id` + `content_hash` in exported blobs so cached models are rebuilt
-when the kernels change.
+Kernel providers implement `ov::intel_gpu::ext::IGpuKernelProvider`; plugin-side passes implement
+`ov::intel_gpu::ext::IGpuPassBinder_v1` (PRE transformations only). The GPU plugin executes providers through its
+generic `external_op` primitive (the exec graph reports the extension op type, e.g. `SampleScaleAdd` for the sample,
+with `ext_provider`, `ext_attr.*` and the fused op names), supports static and dynamic shapes, and stores
+`provider_id` + `content_hash` in exported blobs so cached models are rebuilt when the kernels change. The adapter
+`src/gpu/binder/` has no `#if OV_GPU_EXTENSION_SPI_VERSION`: it is built for exactly one SPI.
 
 ## Tests
 
 ```bash
-bin/intel64/Release/ov_runtime_extension_tests       # functional: OpenVINO API only (IR, GPU)
-bin/intel64/Release/ov_runtime_extension_unit_tests  # white-box: provider logic and passes
+bin/intel64/Release/ov_runtime_extension_tests       # functional: OpenVINO API only (handshake, loading, sample op)
+bin/intel64/Release/ov_runtime_extension_unit_tests  # white-box: framework binder + sample provider logic and passes
+bin/intel64/Release/ov_runtime_extension_prev_spi_tests  # the same sample against the synthetic SPI 0 snapshot
+(cd build && ctest -L OV_EXT --output-on-failure)    # every extension gate: checks, exports, SONAME, snapshots, tests
 ```
 
-GPU tests are skipped when no GPU device is available.
+GPU tests are skipped when no GPU device is available. `ov_runtime_extension_devapi_tests` and the header compile tests
+are built only when a developer API operation header exists; in PR #30 they are skipped by design.

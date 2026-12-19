@@ -2,19 +2,36 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-// UT-REG: the GPU extension registry reports real conflicts (the same provider id or pass name registered twice),
-// records binder failures without throwing, and exposes a fingerprint of everything that is bound. No GPU device is
-// used: the extensions are in-process mocks.
+// UT-REG: the GPU extension registry binds extensions transactionally: a conflict or a failing binder rejects the whole
+// extension (no partial residue, R30-7) and the registry is not handed out. The pass fingerprint follows the actual
+// execution order. No GPU device is used: the extensions are in-process mocks.
 
 #include <gtest/gtest.h>
 
+#include <filesystem>
 #include <memory>
+#include <sstream>
 #include <string>
+#include <vector>
 
+#if defined(_WIN32)
+#include <process.h>
+#define ov_gpu_getpid _getpid
+#else
+#include <unistd.h>
+#define ov_gpu_getpid getpid
+#endif
+
+#include "intel_gpu/plugin/compiled_model.hpp"
 #include "intel_gpu/runtime/extension_registry.hpp"
+#include "openvino/op/parameter.hpp"
 #include "openvino/pass/manager.hpp"
+#include "openvino/runtime/core.hpp"
 #include "openvino/runtime/extension/gpu_extension_api.hpp"
 #include "openvino/runtime/extension/kernel_provider_extension.hpp"
+#include "openvino/runtime/internal_properties.hpp"
+#include "openvino/runtime/properties.hpp"
+#include "test_utils.h"
 
 namespace {
 
@@ -51,51 +68,114 @@ struct Counters {
     int passes_registered = 0;  // incremented by every pass callback run by register_passes()
 };
 
-// Registers one provider (for the operation type `op_name`) and one pass.
-class MockBinder final : public IGpuExtensionBinder_v1 {
+// Registers `n_passes` passes (named `pass_prefix` + index) and one provider (for the operation type `op_name`).
+class MockKernelBinder final : public IGpuKernelBinder_v1 {
 public:
-    MockBinder(std::string provider_id, std::string op_name, std::string pass_name, std::string salt, Counters& counters)
-        : m_provider_id(std::move(provider_id)),
-          m_op_name(std::move(op_name)),
-          m_pass_name(std::move(pass_name)),
-          m_salt(std::move(salt)),
-          m_counters(counters) {}
+    MockKernelBinder(std::string provider_id, std::string op_name, std::string salt, Counters& counters)
+        : m_provider_id(std::move(provider_id)), m_op_name(std::move(op_name)), m_salt(std::move(salt)), m_counters(counters) {}
 
-    bool bind_kernels(IGpuKernelRegistry& registry) const override {
+    bool bind_kernels(IGpuKernelRegistry& registry, std::string& error) const override {
         ++m_counters.bind_kernels;
-        return !m_fail_kernels &&
-               registry.register_provider(ov::DiscreteTypeInfo{m_op_name.c_str(), "test"}, std::make_shared<NamedProvider>(m_provider_id, m_salt));
-    }
-    bool bind_passes(IGpuPassRegistry& registry) const override {
-        ++m_counters.bind_passes;
-        auto* counters = &m_counters;
-        return registry.register_pass(m_pass_name, GpuPassStage::PRE_GPU_TRANSFORMATIONS, [counters](ov::pass::Manager&, const GpuPassContext&) {
-            ++counters->passes_registered;
-        });
+        if (fail_after_provider) {
+            // Commits one provider, then fails: the registry must not keep it.
+            registry.register_provider(ov::DiscreteTypeInfo{m_op_name.c_str(), "test"},
+                                       std::make_shared<NamedProvider>(m_provider_id, m_salt),
+                                       error);
+            error = "injected kernel binding failure";
+            return false;
+        }
+        return registry.register_provider(ov::DiscreteTypeInfo{m_op_name.c_str(), "test"},
+                                          std::make_shared<NamedProvider>(m_provider_id, m_salt),
+                                          error);
     }
 
-    bool m_fail_kernels = false;
+    bool fail_after_provider = false;
 
 private:
-    std::string m_provider_id, m_op_name, m_pass_name, m_salt;
+    std::string m_provider_id, m_op_name, m_salt;
+    Counters& m_counters;
+};
+
+class MockPassBinder final : public IGpuPassBinder_v1 {
+public:
+    MockPassBinder(std::vector<std::string> pass_names, std::string content_hash, Counters& counters)
+        : m_pass_names(std::move(pass_names)), m_content_hash(std::move(content_hash)), m_counters(counters) {}
+
+    const char* content_hash() const noexcept override {
+        return m_content_hash.c_str();
+    }
+
+    bool bind_passes(IGpuPassRegistry& registry, std::string& error) const override {
+        ++m_counters.bind_passes;
+        auto* counters = &m_counters;
+        for (const auto& name : m_pass_names) {
+            const bool ok = registry.register_pass(
+                GpuPassDescriptor{name,
+                                  GpuPassStage::PRE_GPU_TRANSFORMATIONS,
+                                  [counters](ov::pass::Manager&, const GpuPassContext&) {
+                                      ++counters->passes_registered;
+                                  }},
+                error);
+            if (!ok) {
+                return false;
+            }
+        }
+        if (fail_after_passes) {
+            error = "injected pass binding failure";
+            return false;
+        }
+        return true;
+    }
+
+    bool fail_after_passes = false;
+
+private:
+    std::vector<std::string> m_pass_names;
+    std::string m_content_hash;
     Counters& m_counters;
 };
 
 class MockExtension final : public ov::KernelProviderExtension {
 public:
-    MockExtension(std::string provider_id, std::string op_name, std::string pass_name, Counters& counters, std::string salt = "")
-        : binder(std::move(provider_id), std::move(op_name), std::move(pass_name), std::move(salt), counters) {}
+    MockExtension(std::string provider_id, std::string op_name, std::vector<std::string> pass_names, Counters& counters, std::string salt = "")
+        : kernel_binder(std::move(provider_id), std::move(op_name), salt, counters),
+          pass_binder(std::move(pass_names), "content:" + std::move(salt), counters) {}
     const char* get_target_device() const noexcept override {
         return "GPU";
     }
-    const void* query_interface(const char* interface_id, uint32_t version) const noexcept override {
-        if (provide_binder && interface_id && std::string(interface_id) == kGpuExtensionBinderV1Id && version == kGpuExtensionBinderV1Version) {
-            return static_cast<const IGpuExtensionBinder_v1*>(&binder);
+    const void* query_interface(const char* interface_id) const noexcept override {
+        if (interface_id == nullptr) {
+            return nullptr;
+        }
+        if (provide_kernels && std::string(interface_id) == kGpuKernelBinderV1Id) {
+            return static_cast<const IGpuKernelBinder_v1*>(&kernel_binder);
+        }
+        if (provide_passes && std::string(interface_id) == kGpuPassBinderV1Id) {
+            return static_cast<const IGpuPassBinder_v1*>(&pass_binder);
         }
         return nullptr;
     }
-    MockBinder binder;
-    bool provide_binder = true;
+    MockKernelBinder kernel_binder;
+    MockPassBinder pass_binder;
+    bool provide_kernels = true;
+    bool provide_passes = true;
+};
+
+// A cache directory unique to the process that runs the test, removed on every exit path (RAII): two test runs must never
+// share a compiled blob.
+struct TempCacheDir {
+    explicit TempCacheDir(std::string name)
+        : path(std::filesystem::temp_directory_path() / (std::move(name) + "_" + std::to_string(ov_gpu_getpid()))) {
+        std::filesystem::remove_all(path);
+        std::filesystem::create_directories(path);
+    }
+    ~TempCacheDir() {
+        std::error_code ec;
+        std::filesystem::remove_all(path, ec);
+    }
+    TempCacheDir(const TempCacheDir&) = delete;
+    TempCacheDir& operator=(const TempCacheDir&) = delete;
+    std::filesystem::path path;
 };
 
 int run_registered_passes(const GpuExtensionRegistry::Ptr& registry, Counters& counters) {
@@ -107,52 +187,95 @@ int run_registered_passes(const GpuExtensionRegistry::Ptr& registry, Counters& c
 
 }  // namespace
 
-// The same provider id registered by two extensions: a real conflict, reported and not thrown.
-TEST(extension_registry, same_provider_id_is_an_error) {
-    Counters c1, c2;
-    auto a = std::make_shared<MockExtension>("Op@ve1", "OpA", "pass.A", c1);
-    auto b = std::make_shared<MockExtension>("Op@ve1", "OpB", "pass.B", c2);
+// No extension at all: there is nothing to bind and no error.
+TEST(extension_registry, no_extensions_means_no_registry) {
+    std::string error = "untouched";
+    EXPECT_EQ(GpuExtensionRegistry::create({}, &error), nullptr);
+    EXPECT_EQ(error, "untouched");
+}
 
-    const auto registry = GpuExtensionRegistry::create({a, b});
-    ASSERT_NE(registry, nullptr);
-    EXPECT_FALSE(registry->errors().empty());
+// The same provider id registered by two extensions: the second extension is rejected and leaves nothing behind.
+TEST(extension_registry, same_provider_id_rejects_the_extension) {
+    Counters c1, c2;
+    auto a = std::make_shared<MockExtension>("Op@ve1", "OpA", std::vector<std::string>{"pass.A"}, c1);
+    auto b = std::make_shared<MockExtension>("Op@ve1", "OpB", std::vector<std::string>{"pass.B"}, c2);
+
+    std::string error;
+    EXPECT_EQ(GpuExtensionRegistry::create({a, b}, &error), nullptr);
+    EXPECT_NE(error.find("Op@ve1"), std::string::npos) << error;
     EXPECT_EQ(c2.bind_kernels, 1);
 }
 
-// The same pass name registered by two extensions: a real conflict.
-TEST(extension_registry, same_pass_name_is_an_error) {
+// The same pass name registered by two extensions: the second extension is rejected together with its kernels.
+TEST(extension_registry, same_pass_name_rejects_the_extension) {
     Counters c1, c2;
-    auto a = std::make_shared<MockExtension>("OpA@ve1", "OpA", "pass.same", c1);
-    auto b = std::make_shared<MockExtension>("OpB@ve1", "OpB", "pass.same", c2);
+    auto a = std::make_shared<MockExtension>("OpA@ve1", "OpA", std::vector<std::string>{"pass.same"}, c1);
+    auto b = std::make_shared<MockExtension>("OpB@ve1", "OpB", std::vector<std::string>{"pass.same"}, c2);
 
-    const auto registry = GpuExtensionRegistry::create({a, b});
-    ASSERT_NE(registry, nullptr);
-    EXPECT_FALSE(registry->errors().empty());
+    std::string error;
+    EXPECT_EQ(GpuExtensionRegistry::create({a, b}, &error), nullptr);
+    EXPECT_NE(error.find("pass.same"), std::string::npos) << error;
     EXPECT_EQ(c2.bind_passes, 1);
 }
 
-// A failing binder is recorded once; the other extensions are still bound.
-TEST(extension_registry, failed_binder_error_is_recorded_once) {
+// R30-7: a binder that fails after registering entries leaves no partial residue - the registry is not created at all.
+TEST(extension_registry, failing_binder_leaves_no_partial_residue) {
     Counters c1, c2;
-    auto a = std::make_shared<MockExtension>("OpA@ve1", "OpA", "pass.A", c1);
-    auto b = std::make_shared<MockExtension>("OpB@ve1", "OpB", "pass.B", c2);
-    a->binder.m_fail_kernels = true;
+    auto a = std::make_shared<MockExtension>("OpA@ve1", "OpA", std::vector<std::string>{"pass.A"}, c1);
+    auto b = std::make_shared<MockExtension>("OpB@ve1", "OpB", std::vector<std::string>{"pass.B"}, c2);
+    a->kernel_binder.fail_after_provider = true;
 
-    const auto registry = GpuExtensionRegistry::create({a, b});
-    ASSERT_NE(registry, nullptr);
-    EXPECT_EQ(registry->errors().size(), 1u) << registry->errors_to_string();
-    EXPECT_NE(registry->find_provider(std::string("OpB@ve1")), nullptr);
+    std::string error;
+    EXPECT_EQ(GpuExtensionRegistry::create({a, b}, &error), nullptr);
+    EXPECT_NE(error.find("OpB@ve1"), std::string::npos) << error;
+    EXPECT_NE(error.find("OpA@ve1"), std::string::npos) << error;
+
+    // Without the failing extension the same set binds, so the rejection above is not a false positive.
+    auto healthy = GpuExtensionRegistry::create({b});
+    ASSERT_NE(healthy, nullptr);
+    EXPECT_NE(healthy->find_provider(std::string("OpB@ve1")), nullptr);
+    EXPECT_NE(healthy->find_provider(std::string("OpA@ve1")), nullptr) << "a rejected extension must not be bound";
+}
+
+// R30-7: a pass binder that fails after registering a pass discards that pass and the kernels of the same extension.
+TEST(extension_registry, failing_pass_binder_discards_passes_and_kernels) {
+    Counters c1, c2;
+    auto a = std::make_shared<MockExtension>("OpA@ve1", "OpA", std::vector<std::string>{"pass.A"}, c1);
+    auto b = std::make_shared<MockExtension>("OpB@ve1", "OpB", std::vector<std::string>{"pass.B"}, c2);
+    b->pass_binder.fail_after_passes = true;
+
+    std::string error;
+    EXPECT_EQ(GpuExtensionRegistry::create({a, b}, &error), nullptr);
+    EXPECT_NE(error.find("pass"), std::string::npos) << error;
+
+    auto healthy = GpuExtensionRegistry::create({a});
+    ASSERT_NE(healthy, nullptr);
+    EXPECT_TRUE(healthy->has_passes());
+    EXPECT_EQ(run_registered_passes(healthy, c1), 1);
+    // The rejected extension left no provider behind: its op type is unknown to the healthy registry.
+    EXPECT_EQ(healthy->find_provider(std::string("OpB@ve1")), nullptr);
+}
+
+// A duplicate inside one extension is rejected before anything is committed.
+TEST(extension_registry, duplicate_inside_one_extension_is_rejected) {
+    Counters c1;
+    auto a = std::make_shared<MockExtension>("OpA@ve1", "OpA", std::vector<std::string>{"pass.dup", "pass.dup"}, c1);
+
+    std::string error;
+    EXPECT_EQ(GpuExtensionRegistry::create({a}, &error), nullptr);
+    EXPECT_NE(error.find("pass.dup"), std::string::npos) << error;
 }
 
 // Different extensions coexist.
 TEST(extension_registry, different_extensions_coexist) {
     Counters c1, c2;
-    auto a = std::make_shared<MockExtension>("OpA@ve1", "OpA", "pass.A", c1);
-    auto b = std::make_shared<MockExtension>("OpB@ve1", "OpB", "pass.B", c2);
+    auto a = std::make_shared<MockExtension>("OpA@ve1", "OpA", std::vector<std::string>{"pass.A"}, c1);
+    auto b = std::make_shared<MockExtension>("OpB@ve1", "OpB", std::vector<std::string>{"pass.B"}, c2);
 
-    const auto registry = GpuExtensionRegistry::create({a, b});
-    ASSERT_NE(registry, nullptr);
-    EXPECT_TRUE(registry->errors().empty()) << registry->errors_to_string();
+    std::string error;
+    const auto registry = GpuExtensionRegistry::create({a, b}, &error);
+    ASSERT_NE(registry, nullptr) << error;
+    EXPECT_TRUE(error.empty());
     EXPECT_NE(registry->find_provider(std::string("OpA@ve1")), nullptr);
     EXPECT_NE(registry->find_provider(std::string("OpB@ve1")), nullptr);
     // each extension registers its own pass, counted in its own counters
@@ -161,57 +284,219 @@ TEST(extension_registry, different_extensions_coexist) {
     EXPECT_EQ(c2.passes_registered, 1);
 }
 
-// No interface at all: recorded, not thrown.
-TEST(extension_registry, missing_binder_interface_is_recorded) {
+// An extension that provides neither capability interface is an error.
+TEST(extension_registry, extension_without_any_interface_is_an_error) {
     Counters c1;
-    auto a = std::make_shared<MockExtension>("Op@ve1", "Op", "pass.Op", c1);
-    a->provide_binder = false;
+    auto a = std::make_shared<MockExtension>("Op@ve1", "Op", std::vector<std::string>{"pass.Op"}, c1);
+    a->provide_kernels = false;
+    a->provide_passes = false;
 
-    const auto registry = GpuExtensionRegistry::create({a});
-    ASSERT_NE(registry, nullptr);
-    EXPECT_FALSE(registry->errors().empty());
+    std::string error;
+    EXPECT_EQ(GpuExtensionRegistry::create({a}, &error), nullptr);
+    EXPECT_NE(error.find(kGpuKernelBinderV1Id), std::string::npos) << error;
+    EXPECT_NE(error.find(kGpuPassBinderV1Id), std::string::npos) << error;
 }
 
-// The fingerprint is empty when nothing is bound.
-TEST(extension_registry, fingerprint_is_empty_without_bound_extensions) {
+// A kernel-only extension is valid and needs no pass hash.
+TEST(extension_registry, kernel_only_extension_is_valid) {
     Counters c1;
-    auto a = std::make_shared<MockExtension>("Op@ve1", "Op", "pass.Op", c1);
-    a->provide_binder = false;
+    auto a = std::make_shared<MockExtension>("Op@ve1", "Op", std::vector<std::string>{}, c1);
+    a->provide_passes = false;
 
-    const auto registry = GpuExtensionRegistry::create({a});
-    ASSERT_NE(registry, nullptr);
-    EXPECT_TRUE(registry->fingerprint().empty());
+    std::string error;
+    const auto registry = GpuExtensionRegistry::create({a}, &error);
+    ASSERT_NE(registry, nullptr) << error;
+    EXPECT_NE(registry->find_provider(std::string("Op@ve1")), nullptr);
+    EXPECT_TRUE(registry->pass_fingerprint().empty());
 }
 
-// The fingerprint is stable and does not depend on the order in which extensions are added.
-TEST(extension_registry, fingerprint_is_stable_and_order_independent) {
+// An empty content hash would make the pass fingerprint meaningless: the extension is rejected.
+TEST(extension_registry, empty_pass_content_hash_is_an_error) {
+    // MockPassBinder reports "content:" + salt, which is never empty: a dedicated extension reports "".
+    class EmptyHashExtension final : public ov::KernelProviderExtension {
+    public:
+        const char* get_target_device() const noexcept override {
+            return "GPU";
+        }
+        const void* query_interface(const char* interface_id) const noexcept override {
+            if (interface_id && std::string(interface_id) == kGpuPassBinderV1Id) {
+                return static_cast<const IGpuPassBinder_v1*>(&binder);
+            }
+            return nullptr;
+        }
+        struct Binder final : IGpuPassBinder_v1 {
+            const char* content_hash() const noexcept override {
+                return "";
+            }
+            bool bind_passes(IGpuPassRegistry&, std::string&) const override {
+                return true;
+            }
+        } binder;
+    };
+    std::string error;
+    EXPECT_EQ(GpuExtensionRegistry::create({std::make_shared<EmptyHashExtension>()}, &error), nullptr);
+    EXPECT_NE(error.find("hash"), std::string::npos) << error;
+}
+
+// The pass fingerprint is empty when no pass is bound.
+TEST(extension_registry, pass_fingerprint_is_empty_without_passes) {
+    Counters c1;
+    auto a = std::make_shared<MockExtension>("Op@ve1", "Op", std::vector<std::string>{}, c1);
+    a->provide_passes = false;
+    const auto registry = GpuExtensionRegistry::create({a});
+    ASSERT_NE(registry, nullptr);
+    EXPECT_TRUE(registry->pass_fingerprint().empty());
+}
+
+// The fingerprint follows the actual execution order: extension load order first ...
+TEST(extension_registry, pass_fingerprint_depends_on_extension_order) {
     Counters c1, c2;
-    auto a = std::make_shared<MockExtension>("OpA@ve1", "OpA", "pass.A", c1);
-    auto b = std::make_shared<MockExtension>("OpB@ve1", "OpB", "pass.B", c2);
+    auto a = std::make_shared<MockExtension>("OpA@ve1", "OpA", std::vector<std::string>{"pass.A"}, c1, "a");
+    auto b = std::make_shared<MockExtension>("OpB@ve1", "OpB", std::vector<std::string>{"pass.B"}, c2, "b");
 
     const auto first = GpuExtensionRegistry::create({a, b});
     const auto second = GpuExtensionRegistry::create({b, a});
     ASSERT_NE(first, nullptr);
     ASSERT_NE(second, nullptr);
-    EXPECT_FALSE(first->fingerprint().empty());
-    EXPECT_EQ(first->fingerprint(), second->fingerprint());
-    EXPECT_EQ(first->fingerprint(), GpuExtensionRegistry::create({a, b})->fingerprint());
+    EXPECT_FALSE(first->pass_fingerprint().empty());
+    EXPECT_EQ(first->pass_fingerprint().size(), 16u);
+    // F11: a model compiled with P1 -> P2 must not be served for P2 -> P1.
+    EXPECT_NE(first->pass_fingerprint(), second->pass_fingerprint());
+    EXPECT_EQ(first->pass_fingerprint(), GpuExtensionRegistry::create({a, b})->pass_fingerprint());
 }
 
-// The model cache key must change when the logic of a provider (its content hash) changes ...
-TEST(extension_registry, fingerprint_changes_with_provider_content_hash) {
+// ... and the intra-extension registration order second.
+TEST(extension_registry, pass_fingerprint_depends_on_registration_order) {
     Counters c1, c2;
-    auto v1 = std::make_shared<MockExtension>("Op@ve1", "Op", "pass.Op", c1, "v1");
-    auto v2 = std::make_shared<MockExtension>("Op@ve1", "Op", "pass.Op", c2, "v2");
+    auto a = std::make_shared<MockExtension>("OpA@ve1", "OpA", std::vector<std::string>{"pass.1", "pass.2"}, c1, "x");
+    auto b = std::make_shared<MockExtension>("OpB@ve1", "OpB", std::vector<std::string>{"pass.2", "pass.1"}, c2, "x");
 
-    EXPECT_NE(GpuExtensionRegistry::create({v1})->fingerprint(), GpuExtensionRegistry::create({v2})->fingerprint());
+    const auto first = GpuExtensionRegistry::create({a});
+    const auto second = GpuExtensionRegistry::create({b});
+    ASSERT_NE(first, nullptr);
+    ASSERT_NE(second, nullptr);
+    EXPECT_NE(first->pass_fingerprint(), second->pass_fingerprint());
 }
 
-// ... or when the set of passes changes.
-TEST(extension_registry, fingerprint_changes_with_pass_set) {
-    Counters c1, c2;
-    auto a = std::make_shared<MockExtension>("Op@ve1", "Op", "pass.one", c1);
-    auto b = std::make_shared<MockExtension>("Op@ve1", "Op", "pass.two", c2);
+// The fingerprint changes with the pass content hash and with the pass set.
+TEST(extension_registry, pass_fingerprint_changes_with_content_hash_and_pass_set) {
+    Counters c1, c2, c3, c4;
+    auto v1 = std::make_shared<MockExtension>("Op@ve1", "Op", std::vector<std::string>{"pass.Op"}, c1, "v1");
+    auto v2 = std::make_shared<MockExtension>("Op@ve1", "Op", std::vector<std::string>{"pass.Op"}, c2, "v2");
+    auto other = std::make_shared<MockExtension>("Op@ve1", "Op", std::vector<std::string>{"pass.Other"}, c3, "v1");
+    auto more = std::make_shared<MockExtension>("Op@ve1", "Op", std::vector<std::string>{"pass.Op", "pass.More"}, c4, "v1");
 
-    EXPECT_NE(GpuExtensionRegistry::create({a})->fingerprint(), GpuExtensionRegistry::create({b})->fingerprint());
+    const auto r1 = GpuExtensionRegistry::create({v1});
+    const auto r2 = GpuExtensionRegistry::create({v2});
+    const auto r3 = GpuExtensionRegistry::create({other});
+    const auto r4 = GpuExtensionRegistry::create({more});
+    ASSERT_TRUE(r1 && r2 && r3 && r4);
+    EXPECT_NE(r1->pass_fingerprint(), r2->pass_fingerprint());
+    EXPECT_NE(r1->pass_fingerprint(), r3->pass_fingerprint());
+    EXPECT_NE(r1->pass_fingerprint(), r4->pass_fingerprint());
+}
+
+// The tuple encoding is unambiguous: the pass sequence ("ab", "c") must not hash like ("a", "bc").
+TEST(extension_registry, pass_fingerprint_has_no_concatenation_collision) {
+    Counters c1, c2;
+    auto ab_c = std::make_shared<MockExtension>("OpA@ve1", "OpA", std::vector<std::string>{"ab", "c"}, c1, "");
+    auto a_bc = std::make_shared<MockExtension>("OpB@ve1", "OpB", std::vector<std::string>{"a", "bc"}, c2, "");
+    const auto first = GpuExtensionRegistry::create({ab_c});
+    const auto second = GpuExtensionRegistry::create({a_bc});
+    ASSERT_TRUE(first && second);
+    EXPECT_NE(first->pass_fingerprint(), second->pass_fingerprint());
+}
+
+// F11: a blob exported by a compilation with the extension passes is refused by an import that does not use them, and by
+// an import whose ordered pass set differs (the same passes registered in the opposite order):
+// CompiledModel compares the fingerprint it reads from the blob with the expected one and throws
+// GpuPassFingerprintMismatch before any graph is read. Driven through the plugin import path the Core cache path uses.
+TEST(extension_registry, pass_fingerprint_change_rejects_the_cached_blob) {
+    ov::Core core;
+    bool has_gpu = false;
+    for (const auto& device : core.get_available_devices()) {
+        has_gpu |= device.rfind("GPU", 0) == 0;
+    }
+    if (!has_gpu) {
+        GTEST_SKIP() << "No GPU device available";
+    }
+
+    // A pass-providing extension registered in the process: an in-process mock with a non-empty content hash and one PRE
+    // pass, so that the pass fingerprint of the registry is genuinely non-empty (without a pass there is nothing to tell
+    // one pass set from another and the fingerprint is empty by contract).
+    Counters counters;
+    auto extension = std::make_shared<MockExtension>(
+        "Op@ve1",
+        "Op",
+        std::vector<std::string>{"pass.first.PRE_GPU_TRANSFORMATIONS", "pass.second.PRE_GPU_TRANSFORMATIONS"},
+        counters);
+    core.add_extension(extension);
+
+    TempCacheDir cache_dir("ov_gpu_pass_fp");
+
+    // The mock passes are independent of the plugin's own graph: a model with a single Parameter is enough.
+    auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, 1024});
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{x}, ov::ParameterVector{x});
+    const ov::AnyMap config{ov::cache_dir(cache_dir.path.string()),
+                            ov::hint::inference_precision(ov::element::f32),
+                            ov::internal::enable_runtime_extension_passes(true)};
+
+    ASSERT_NE(GpuExtensionRegistry::create({extension}), nullptr);
+    const std::string registered_fingerprint = GpuExtensionRegistry::create({extension})->pass_fingerprint();
+    ASSERT_FALSE(registered_fingerprint.empty()) << "the mock extension does not make the pass fingerprint non-empty";
+
+    const std::string device = tests::get_engine_gpu_device_name();
+    std::stringstream blob;
+    {
+        auto compiled = core.compile_model(model, device, config);
+        EXPECT_FALSE(compiled.get_property(ov::loaded_from_cache));
+        // The same pass set again: the blob is accepted.
+        auto again = core.compile_model(model, device, config);
+        EXPECT_TRUE(again.get_property(ov::loaded_from_cache));
+        again.export_model(blob);
+    }
+
+    // The import that uses the extension passes: the fingerprint of the blob matches, the model is imported.
+    {
+        std::istringstream in(blob.str());
+        EXPECT_NO_THROW(core.import_model(in, device, config));
+    }
+    // The same blob imported by a compilation that does not use the extension passes: the blob carries the fingerprint of
+    // the pass set that produced it, the expected one is empty, so GpuPassFingerprintMismatch is raised before any graph
+    // is read (a plugin exception, not an internal "no throw" failure).
+    {
+        std::istringstream in(blob.str());
+        try {
+            core.import_model(in, device, ov::AnyMap{ov::hint::inference_precision(ov::element::f32)});
+            ADD_FAILURE() << "a blob of a pass-enabled compilation was imported without the passes";
+        } catch (const ov::intel_gpu::GpuPassFingerprintMismatch&) {
+            // expected
+        } catch (const ov::Exception& e) {
+            ADD_FAILURE() << "expected GpuPassFingerprintMismatch, got: " << e.what();
+        }
+    }
+    // The same blob imported with a pass-providing extension loaded whose passes are registered in the reversed order: the
+    // fingerprint of that ordered pass set differs from the one in the blob, so the cache entry is refused as well.
+    {
+        Counters other_counters;
+        auto reversed = std::make_shared<MockExtension>(
+            "Op@ve1",
+            "Op",
+            std::vector<std::string>{"pass.second.PRE_GPU_TRANSFORMATIONS", "pass.first.PRE_GPU_TRANSFORMATIONS"},
+            other_counters);
+        ASSERT_NE(GpuExtensionRegistry::create({reversed}), nullptr);
+        EXPECT_NE(GpuExtensionRegistry::create({reversed})->pass_fingerprint(), registered_fingerprint);
+        ov::Core other;
+        other.add_extension(reversed);
+        std::istringstream in(blob.str());
+        EXPECT_THROW(other.import_model(in, device, config), ov::intel_gpu::GpuPassFingerprintMismatch);
+    }
+
+    // The fingerprint is a private field of the blob and not a caching property: the compiled file of the pass-enabled
+    // compilation is the only blob in the directory, and the enabled/disabled compilations of the same model share it.
+    size_t files = 0;
+    for (const auto& entry : std::filesystem::recursive_directory_iterator(cache_dir.path)) {
+        files += entry.is_regular_file() ? 1 : 0;
+    }
+    EXPECT_EQ(files, 1u) << "the pass fingerprint entered the cache key";
 }

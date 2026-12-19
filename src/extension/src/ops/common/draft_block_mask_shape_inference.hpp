@@ -14,14 +14,20 @@ std::vector<TRShape> shape_infer(const DraftBlockMask* op, const std::vector<T>&
     const auto input_size = input_shapes.size();
     NODE_SHAPE_INFER_CHECK(op,
                            input_shapes,
-                           input_size == 3 || input_size == 4 || input_size == 5 || input_size == 6 || input_size == 7,
-                           "DraftBlockMask expects 3, 4, 5, 6, or 7 inputs.");
+                           input_size == DraftBlockMask::SINGLE_ATTRIBUTES ||
+                               input_size == DraftBlockMask::SINGLE_RUNTIME_SEQLEN_TOPK ||
+                               input_size == DraftBlockMask::DUAL_ATTRIBUTES ||
+                               input_size == DraftBlockMask::DUAL_RUNTIME_SEQLEN_TOPK ||
+                               input_size == DraftBlockMask::DUAL_VALID_SLOTS,
+                           "DraftBlockMask expects 3, 4, 5, 6 or 7 inputs.");
 
-    // Dual-source (4/6/7-input) layout: [q_windows, k_ring_windows, k_cur_windows, local_mask
-    // (, seqlen, topk(, valid_slots))] -- see the dual-source constructors' doc comments.
-    const bool multisource = input_size == 4 || input_size == 6 || input_size == 7;
-    const bool has_runtime_seqlen_topk = input_size == 5 || input_size == 6 || input_size == 7;
-    const bool has_valid_slots = input_size == 7;
+    // The source shape and the valid_slots form are attributes, not an input-count guess.
+    const bool multisource = op->is_multisource();
+    const bool has_valid_slots = op->has_valid_slots();
+    const bool has_runtime_seqlen_topk =
+        input_size == (multisource ? (has_valid_slots ? DraftBlockMask::DUAL_VALID_SLOTS
+                                                      : DraftBlockMask::DUAL_RUNTIME_SEQLEN_TOPK)
+                                   : DraftBlockMask::SINGLE_RUNTIME_SEQLEN_TOPK);
     const size_t mask_idx = multisource ? 3 : 2;
 
     const auto& q_shape = input_shapes[0];
@@ -33,15 +39,20 @@ std::vector<TRShape> shape_infer(const DraftBlockMask* op, const std::vector<T>&
                            "q_windows must be rank 3: [Nq, block_s, D].");
     NODE_SHAPE_INFER_CHECK(op, input_shapes, mask_shape.rank().compatible(2), "local_mask must be rank 2: [HW, HW].");
     if (has_runtime_seqlen_topk) {
+        // `seqlen` is a compatibility placeholder (its value is derived from Nq / HW at run time) but its rank is still
+        // checked, so an IR whose scalar port carries a tensor is rejected.
         const size_t seqlen_idx = multisource ? 4 : 3;
         const size_t topk_idx = multisource ? 5 : 4;
-        for (const size_t idx : {seqlen_idx, topk_idx}) {
-            const auto& r = input_shapes[idx].rank();
-            NODE_SHAPE_INFER_CHECK(op,
-                                   input_shapes,
-                                   r.is_dynamic() || r.get_length() == 0 || r.get_length() == 1,
-                                   "seqlen/topk inputs must be rank 0 or 1.");
-        }
+        const auto& sr = input_shapes[seqlen_idx].rank();
+        NODE_SHAPE_INFER_CHECK(op,
+                               input_shapes,
+                               sr.is_dynamic() || sr.get_length() == 0 || sr.get_length() == 1,
+                               "seqlen input must be rank 0 or 1.");
+        const auto& r = input_shapes[topk_idx].rank();
+        NODE_SHAPE_INFER_CHECK(op,
+                               input_shapes,
+                               r.is_dynamic() || r.get_length() == 0 || r.get_length() == 1,
+                               "topk input must be rank 0 or 1.");
     }
     if (has_valid_slots) {
         constexpr size_t valid_slots_idx = 6;
@@ -185,13 +196,12 @@ std::vector<TRShape> shape_infer(const DraftBlockMask* op, const std::vector<T>&
     }
 
     // `seqlen` is a compile-time attribute only in the 3/4-input case -- the Nq == seqlen * HW
-    // cross-check below needs its VALUE, which does not exist when it is instead a runtime input
-    // (5/6-input case). This mirrors BlockSparseAttention's shape_infer having no analogous
-    // cross-check on its optional runtime `scale` input: the runtime-input path simply narrows the
-    // output shape from whatever Nq/Nk/num_heads/batch_size already give it, deferring
-    // seqlen/topk-dependent validation to the CM implementation (see draft_block_mask.cpp under
-    // intel_gpu/src/graph/impls/cm/ resolving seqlen from local_mask's own shape at execution time)
-    // and to DraftBlockMask::evaluate() for the CPU path.
+    // cross-check below needs its VALUE, which does not exist in the runtime-`seqlen`+`topk` forms
+    // (5/6/7 inputs), where seqlen is instead derived from Nq / HW at execution time. This mirrors
+    // BlockSparseAttention's shape_infer having no analogous cross-check on its optional runtime
+    // `scale` input: the runtime-input path simply narrows the output shape from whatever
+    // Nq/Nk/num_heads/batch_size already give it, deferring seqlen/topk-dependent validation to the
+    // CM implementation and to DraftBlockMask::evaluate() for the CPU path.
     if (!has_runtime_seqlen_topk) {
         const auto seqlen = op->get_seqlen();
         if (Nq.is_static()) {

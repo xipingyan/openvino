@@ -7,10 +7,13 @@
  * @file openvino/runtime/extension/gpu_extension_api.hpp
  *
  * A runtime extension exposes an ov::KernelProviderExtension with target device "GPU" whose
- * query_interface(kGpuExtensionBinderV1Id, kGpuExtensionBinderV1Version) returns an IGpuExtensionBinder_v1.
- * The GPU plugin calls the binder to register
- *  - kernel providers (IGpuKernelProvider): multi-stage OpenCL / CM kernels for an operation type, and
- *  - plugin-side transformations (IGpuPassRegistry): passes injected into the GPU transformation pipeline.
+ * query_interface() answers two orthogonal capability interfaces, each independently optional:
+ *  - query_interface(kGpuKernelBinderV1Id) returns an IGpuKernelBinder_v1 registering kernel providers
+ *    (IGpuKernelProvider): multi-stage OpenCL / CM kernels for an operation type;
+ *  - query_interface(kGpuPassBinderV1Id) returns an IGpuPassBinder_v1 registering plugin-side transformations
+ *    (IGpuPassRegistry): passes injected into the GPU transformation pipeline.
+ * An extension must provide at least one of them. The version of an interface is carried by its id string only,
+ * so several versions of an interface can coexist without a separate version argument.
  *
  * Passes run only for a compilation that sets ov::internal::enable_runtime_extension_passes
  * (ENABLE_RUNTIME_EXTENSION_PASSES), so loading an extension does not change other compilations. A pass must only
@@ -22,8 +25,8 @@
  * fingerprint, so the layout of the types below may change from release to release. The only persistent surfaces are
  * extension_abi.h (the C ABI handshake) and the ve<N> operation versions (IR). The external_op attribute encoding is
  * not one of them: it exists only inside GPU compiled models, which are bound to the runtime build. Within one release
- * the binder is versioned by its interface id: an incompatible change of the types below requires a new binder
- * interface id (IGpuExtensionBinder_v2, ...), so that several binders can coexist and an interface mismatch is an
+ * each binder interface is versioned by its interface id: an incompatible change of the types below requires a new
+ * interface id (IGpuKernelBinder_v2, ...), so that several binders can coexist and an interface mismatch is an
  * explicit error.
  */
 
@@ -51,12 +54,13 @@
  * change of the SPI. A runtime extension that supports more than one OpenVINO release selects the code of an older SPI
  * with it (only in the thin adapter layer of the extension, never in operation, provider or pass code).
  */
-#define OV_GPU_EXTENSION_SPI_VERSION 3
+#define OV_GPU_EXTENSION_SPI_VERSION 1
 
 namespace ov::intel_gpu::ext {
 
-inline constexpr const char* kGpuExtensionBinderV1Id = "IGpuExtensionBinder_v1";
-inline constexpr uint32_t kGpuExtensionBinderV1Version = 1u;
+/// @brief Interface ids of the GPU SPI v1 capability interfaces (the version is part of the id).
+inline constexpr const char* kGpuKernelBinderV1Id = "IGpuKernelBinder_v1";
+inline constexpr const char* kGpuPassBinderV1Id = "IGpuPassBinder_v1";
 
 // ----------------------------------------------------------------------------------------------------------------
 // Data description
@@ -128,6 +132,10 @@ struct HostValue {
             return static_cast<T>(read<uint64_t>(idx));
         } else if (type == ov::element::f32) {
             return static_cast<T>(read<float>(idx));
+        } else if (type == ov::element::f16) {
+            return static_cast<T>(read<ov::float16>(idx));
+        } else if (type == ov::element::bf16) {
+            return static_cast<T>(read<ov::bfloat16>(idx));
         } else if (type == ov::element::u8 || type == ov::element::boolean) {
             return static_cast<T>(read<uint8_t>(idx));
         } else if (type == ov::element::i8) {
@@ -169,15 +177,8 @@ struct RuntimeView : NodeView {
 
 /// @brief Kind of a kernel argument.
 /// @details INPUT arguments are read only: a kernel must not write them. INOUT is an input that the kernel also writes
-/// in place (for example a KV cache updated by the operation). Only an argument declared INOUT may be written. The GPU
-/// plugin enforces the conditions that make the write visible and ordered, and fails the compilation otherwise:
-///  - the input is produced directly by a Parameter or a ReadValue, with exactly the element type the operation sees
-///    (no Convert / precision conversion in between) and without padding;
-///  - every other consumer of that producer output is an ancestor of the operation (it runs before the write).
-/// At inference the bound tensor must be used directly by the plugin (a remote tensor, or a USM host tensor of the same
-/// context); a tensor the plugin has to copy into a separate device buffer (a plain host tensor, or a tensor that needs
-/// a type conversion) is rejected, because the kernel would write the copy. Added in SPI version 3.
-enum class ArgKind : uint8_t { INPUT, OUTPUT, INTERNAL, SCALAR, INOUT };
+/// in place (for example a KV cache updated by the operation). Only an argument declared INOUT may be written.
+enum class ArgKind : uint8_t { INPUT = 0, OUTPUT = 1, INTERNAL = 2, SCALAR = 3, INOUT = 4 };
 
 /// @brief Kernel argument binding. `index` is the input / output / internal buffer / scalar index.
 struct ArgBinding {
@@ -275,9 +276,8 @@ public:
     virtual std::string provider_id() const = 0;
 
     /// @brief Hash of kernel sources and provider logic. A mismatch invalidates cached compiled models that contain
-    /// the operation (it is stored in exported blobs and checked on import). It must also cover the passes registered
-    /// by the same extension: the GPU plugin folds the content hashes of all providers into the model cache key
-    /// (ov::intel_gpu::extension_fingerprint), so a pass that changed without a provider change would go unnoticed.
+    /// the operation (it is stored in exported blobs and checked on import). It must also cover the logic of the passes
+    /// registered by the same extension: a pass that changed without a provider change would otherwise go unnoticed.
     virtual std::string content_hash() const = 0;
 
     /// @brief Returns true if this provider can execute the node on the device described in `view`.
@@ -322,7 +322,7 @@ public:
     }
 };
 
-/// @brief Registry the plugin passes to IGpuExtensionBinder_v1::bind_kernels().
+/// @brief Registry the plugin passes to IGpuKernelBinder_v1::bind_kernels().
 class IGpuKernelRegistry {
 public:
     virtual ~IGpuKernelRegistry() = default;
@@ -331,9 +331,13 @@ public:
     ///       only for operations without a built-in factory. Registering a provider for an OpenVINO operation type
     ///       succeeds but the provider is never called. To change how an OpenVINO operation is executed, rewrite it into
     ///       an extension operation with a plugin pass (IGpuPassRegistry).
-    /// @return false if the registry is frozen, the provider is null or the type is already registered
+    /// @param op_type Operation type implemented by the provider
+    /// @param provider Kernel provider, must not be null
+    /// @param error Set to the concrete conflict (operation type or provider id already registered) on failure
+    /// @return false if the provider is null or the operation type / provider id is already registered in this batch
     virtual bool register_provider(const ov::DiscreteTypeInfo& op_type,
-                                   std::shared_ptr<const IGpuKernelProvider> provider) = 0;
+                                   std::shared_ptr<const IGpuKernelProvider> provider,
+                                   std::string& error) = 0;
 };
 
 // ----------------------------------------------------------------------------------------------------------------
@@ -342,33 +346,57 @@ public:
 
 /// @brief Injection points inside the GPU plugin transformation pipeline (core/common passes are not extensible).
 enum class GpuPassStage : uint32_t {
-    PRE_GPU_TRANSFORMATIONS = 0,   ///< beginning of the GPU pipeline
-    POST_GPU_TRANSFORMATIONS = 1,  ///< end of the GPU pipeline, before final validation. The model may contain GPU
-                                   ///< internal operations a pass cannot name: match public operations only.
+    PRE_GPU_TRANSFORMATIONS = 0,  ///< beginning of the GPU pipeline; the only supported stage
 };
 
 /// @brief Read-only device / compilation context passed to pass callbacks.
+/// @details `struct_size` and `version` guard append-only evolution: a future field is appended after `device` and the
+/// reader checks `struct_size` before reading past the version it knows.
 struct GpuPassContext {
+    uint32_t struct_size = sizeof(GpuPassContext);
+    uint32_t version = 1;
     ov::element::Type inference_precision = ov::element::dynamic;
     DeviceCaps device;
 };
 
 using GpuPassRegisterFn = std::function<void(ov::pass::Manager& manager, const GpuPassContext& ctx)>;
 
-/// @brief Registry the plugin passes to IGpuExtensionBinder_v1::bind_passes().
+/// @brief Description of one pass injected into the GPU pipeline.
+struct GpuPassDescriptor {
+    std::string name;  ///< Unique pass identifier; also an input of the pass fingerprint
+    GpuPassStage stage = GpuPassStage::PRE_GPU_TRANSFORMATIONS;
+    GpuPassRegisterFn register_fn;
+};
+
+/// @brief Registry the plugin passes to IGpuPassBinder_v1::bind_passes().
 class IGpuPassRegistry {
 public:
     virtual ~IGpuPassRegistry() = default;
-    /// @brief Injects passes at the given stage of the GPU pipeline.
-    virtual bool register_pass(const std::string& name, GpuPassStage stage, GpuPassRegisterFn fn) = 0;
+    /// @brief Injects a pass at the stage given by `desc`.
+    /// @param desc Pass description (non-empty name, supported stage, non-null register_fn)
+    /// @param error Set to the concrete conflict (duplicate pass name, unsupported stage) on failure
+    virtual bool register_pass(GpuPassDescriptor desc, std::string& error) = 0;
 };
 
-/// @brief Binder returned by KernelProviderExtension::query_interface(kGpuExtensionBinderV1Id, 1).
-class IGpuExtensionBinder_v1 {
+/// @brief Binder returned by KernelProviderExtension::query_interface(kGpuKernelBinderV1Id).
+class IGpuKernelBinder_v1 {
 public:
-    virtual ~IGpuExtensionBinder_v1() = default;
-    virtual bool bind_kernels(IGpuKernelRegistry& registry) const = 0;
-    virtual bool bind_passes(IGpuPassRegistry& registry) const = 0;
+    virtual ~IGpuKernelBinder_v1() = default;
+    /// @brief Registers the kernel providers of the extension.
+    /// @param error Set to the concrete binding error on failure
+    virtual bool bind_kernels(IGpuKernelRegistry& registry, std::string& error) const = 0;
+};
+
+/// @brief Binder returned by KernelProviderExtension::query_interface(kGpuPassBinderV1Id).
+class IGpuPassBinder_v1 {
+public:
+    virtual ~IGpuPassBinder_v1() = default;
+    /// @brief Hash of the sources of every pass of the extension. An extension must return a non-empty value: it is
+    /// part of the pass fingerprint stored in exported compiled models, so that a changed pass is never served from cache.
+    virtual const char* content_hash() const noexcept = 0;
+    /// @brief Registers the passes of the extension.
+    /// @param error Set to the concrete binding error on failure
+    virtual bool bind_passes(IGpuPassRegistry& registry, std::string& error) const = 0;
 };
 
 }  // namespace ov::intel_gpu::ext

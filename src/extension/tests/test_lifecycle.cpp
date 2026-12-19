@@ -26,10 +26,10 @@ TEST(RuntimeExtensionLifecycle, ModelAndNodeOutliveCore) {
     std::shared_ptr<ov::Node> node;
     {
         ov::Core core;
-        core.add_extension(extension_library());
+        core.add_extension(sample_library());
         model = core.read_model(ir.xml, ir.weights());
         for (const auto& op : model->get_ordered_ops()) {
-            if (std::string(op->get_type_name()) == "ExtScaleAdd") {
+            if (std::string(op->get_type_name()) == "SampleScaleAdd") {
                 node = op;
             }
         }
@@ -49,7 +49,7 @@ TEST(RuntimeExtensionLifecycle, ManyCoresLoadAndReleaseTheExtension) {
     const auto ir = make_ir();
     for (int i = 0; i < 5; ++i) {
         ov::Core core;
-        core.add_extension(extension_library());
+        core.add_extension(sample_library());
         EXPECT_NO_THROW(core.read_model(ir.xml, ir.weights()));
     }
 }

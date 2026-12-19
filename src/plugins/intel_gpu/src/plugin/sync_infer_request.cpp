@@ -182,9 +182,9 @@ bool feeds_inout_input(const cldnn::network& network, const cldnn::primitive_id&
     return false;
 }
 
-// A kernel that writes its INOUT input in place writes the memory the plugin binds for that input. Inputs are never copied
-// back, so when the plugin copies the user tensor into a separate device buffer the write is lost. Called by prepare_input
-// on the branches that copy.
+// A kernel that writes its INOUT input in place writes the memory the plugin binds for that input. Inputs are never
+// copied back, so when the plugin copies the user tensor into a separate device buffer the write is lost. Called by
+// prepare_input on the branches that copy.
 void check_inout_input_is_not_copied(const cldnn::network& network, const cldnn::primitive_id& input_id) {
     OPENVINO_ASSERT(!feeds_inout_input(network, input_id),
                     "[GPU] Input '",
@@ -1107,6 +1107,11 @@ std::vector<cldnn::event::ptr> SyncInferRequest::prepare_batched_input(size_t in
     bool is_host = all_host_tensors(user_tensors);
     bool is_remote_buffer = all_remote_buffers(user_tensors);
     const cldnn::primitive::primitive_id_arr& internal_names = m_graph->input_port_index_to_internal(input_idx);
+    // A tensor written in place by an extension kernel must not be merged into a plugin-owned batch buffer: the merge
+    // copies it and prepare_input() would then take its no-copy path for the merged tensor, so the write would be lost.
+    for (const auto& internal_name : internal_names) {
+        check_inout_input_is_not_copied(*m_graph->get_network(), internal_name);
+    }
     // Host buffers are merged to single tensor
     if (is_host || is_remote_buffer) {
         auto tmp_shape = user_tensors.at(0)->get_shape();

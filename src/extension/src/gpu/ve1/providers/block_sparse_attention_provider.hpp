@@ -9,14 +9,20 @@
 namespace ov::op::extension::gpu {
 
 /**
- * @brief CM provider of ve1::BlockSparseAttention (ported from the FlashVSR OpenVINO fork).
+ * @brief CM provider of the ve1 attention ops (ported from the FlashVSR OpenVINO fork).
+ *
+ * `write` selects the op class the provider serves: false for ve1::BlockSparseAttention (read only),
+ * true for ve1::BlockSparseAttentionWithCacheWrite (key_cache / value_cache are declared
+ * ArgKind::INOUT). It is a compile-time constant -- the cache write-back is no longer an attribute
+ * that a node could be inconsistent with (R31-6).
  *
  * Stages (fixed per op variant so that indices stay valid after a compiled model is imported):
  *  - single source: 0 prefill, 1 decode, 2 decode_finalization; execution_order() runs {1, 2} when Lq == 1
  *    (split-KV decode, ignores block_mask exactly like the fork) and {0} otherwise;
- *  - dual source:   0 prefill_multisource, plus 1 cache_write_k and 2 cache_write_v when write_to_cache.
+ *  - dual source:   0 prefill_multisource, plus 1 cache_write_k and 2 cache_write_v when write.
  */
-class BlockSparseAttentionProvider final : public ov::intel_gpu::ext::IGpuKernelProvider {
+template <bool write>
+class BlockSparseAttentionProviderImpl final : public ov::intel_gpu::ext::IGpuKernelProvider {
 public:
     std::string provider_id() const override;
     std::string content_hash() const override;
@@ -31,5 +37,11 @@ public:
                   const ov::intel_gpu::ext::RuntimeView& view,
                   ov::intel_gpu::ext::DispatchSpec& out) const override;
 };
+
+/// @brief Provider of ve1::BlockSparseAttention (read only, no in-place write).
+using BlockSparseAttentionProvider = BlockSparseAttentionProviderImpl<false>;
+
+/// @brief Provider of ve1::BlockSparseAttentionWithCacheWrite (INOUT KV cache write-back).
+using BlockSparseAttentionWithCacheWriteProvider = BlockSparseAttentionProviderImpl<true>;
 
 }  // namespace ov::op::extension::gpu

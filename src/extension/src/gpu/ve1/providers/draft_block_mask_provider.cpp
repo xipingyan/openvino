@@ -31,6 +31,7 @@ struct Config {
     bool runtime_seqlen_topk = false;
     bool has_valid_slots = false;
     uint32_t mask_idx = 0;
+    uint32_t seqlen_idx = 3;
     uint32_t topk_idx = 0;
     uint32_t valid_slots_idx = 6;
 };
@@ -43,12 +44,21 @@ Config get_config(const NodeView& view) {
     c.batch_size = view.attrs.at("batch_size").as<int64_t>();
     c.num_slots = view.attrs.at("num_slots").as<int64_t>();
     c.key_cache_by_channel = view.attrs.at("key_cache_by_channel").as<bool>();
+    // The source shape and the valid_slots form are attributes. The runtime forms carry `seqlen` (a compatibility
+    // placeholder in front of `topk`, see docs/ops/draft_block_mask.md) + `topk`.
+    const auto read_bool = [&view](const char* name) {
+        const auto it = view.attrs.find(name);
+        return it != view.attrs.end() && it->second.as<bool>();
+    };
+    c.multisource = read_bool("multisource");
+    c.has_valid_slots = read_bool("has_valid_slots");
     const size_t n = view.inputs.size();
-    c.multisource = n == 4 || n == 6 || n == 7;
-    c.runtime_seqlen_topk = n == 5 || n == 6 || n == 7;
-    c.has_valid_slots = n == 7;
+    const size_t runtime_form = c.multisource ? (c.has_valid_slots ? 7u : 6u) : 5u;
+    c.runtime_seqlen_topk = n == runtime_form;
     c.mask_idx = c.multisource ? 3 : 2;
+    c.seqlen_idx = c.multisource ? 4 : 3;
     c.topk_idx = c.multisource ? 5 : 4;
+    c.valid_slots_idx = 6;
     return c;
 }
 
@@ -220,8 +230,18 @@ bool DraftBlockMaskProvider::validate(const NodeView& view) const {
         return false;
     }
     const auto c = get_config(view);
-    // Same form table as DraftBlockMask::validate_and_infer_types(): 3/4 inputs need seqlen > 0 and topk > 0, the
-    // runtime forms (5/6/7 inputs) need seqlen == -1 and topk == -1, and num_slots > 0 only for the 7-input form. An
+    if (c.has_valid_slots && !c.multisource) {
+        return false;
+    }
+    // The input count must be one of the two the form allows for: the attribute form (no runtime `seqlen`/`topk`) or
+    // the runtime-`seqlen`+`topk` form. Anything else is an inconsistent IR, not a form to interpret.
+    const size_t attributes_form = c.multisource ? 4u : 3u;
+    const size_t runtime_form = c.multisource ? (c.has_valid_slots ? 7u : 6u) : 5u;
+    if (n != attributes_form && n != runtime_form) {
+        return false;
+    }
+    // Same form table as DraftBlockMask::validate_and_infer_types(): the attribute forms need seqlen > 0 and topk > 0,
+    // the runtime-`topk` forms need seqlen == -1 and topk == -1, and num_slots > 0 only for the valid_slots form. An
     // inconsistent IR is reported as unsupported instead of having its attributes silently ignored.
     if (c.runtime_seqlen_topk ? (c.seqlen != -1 || c.topk != -1) : (c.seqlen <= 0 || c.topk <= 0)) {
         return false;
@@ -252,7 +272,7 @@ bool DraftBlockMaskProvider::validate(const NodeView& view) const {
     if (c.multisource && view.inputs[2].type != ov::element::f16) {
         return false;
     }
-    if (c.runtime_seqlen_topk && (!is_int(view.inputs[c.topk_idx - 1].type) || !is_int(view.inputs[c.topk_idx].type))) {
+    if (c.runtime_seqlen_topk && (!is_int(view.inputs[c.seqlen_idx].type) || !is_int(view.inputs[c.topk_idx].type))) {
         return false;
     }
     if (c.has_valid_slots && (!is_int(view.inputs[c.valid_slots_idx].type) || c.num_slots <= 0)) {
@@ -290,7 +310,8 @@ std::vector<TensorDesc> DraftBlockMaskProvider::infer_outputs(const NodeView& vi
 std::vector<uint32_t> DraftBlockMaskProvider::host_read_inputs(const NodeView& view) const {
     // valid_slots selects the stage order (execution_order() skips pool_k when there is no valid history), so it
     // must be read on the host. topk is only a scalar consumed by the kernel; it is listed here because it shares
-    // the same single host read of the inputs.
+    // the same single host read of the inputs. `seqlen` is never read: it is a compatibility placeholder whose value
+    // is derived from Nq / HW (see docs/ops/draft_block_mask.md).
     const auto c = get_config(view);
     std::vector<uint32_t> idx;
     if (c.runtime_seqlen_topk) {

@@ -4,27 +4,33 @@
 
 #pragma once
 
+#include <cstdint>
+#include <string>
+
 #include "openvino/runtime/extension/gpu_extension_api.hpp"
 #include "openvino/runtime/extension/kernel_provider_extension.hpp"
 
+// The GPU adapter layer of the runtime extension library: the framework that binds what a release of the extension
+// ships to the GPU plugin. It contains no operation, kernel provider or pass and, deliberately, no version conditional
+// at all: the SPI the library is built against is the one of the OpenVINO it is built for (the first released SPI
+// already carries ArgKind::INOUT and IGpuPassBinder_v1, see AGENTS.md R9). Adapting one source to two releases is
+// exercised by the test mock tests/mocks/sample/sample_extension.cpp only.
+
 namespace ov::op::extension::gpu {
 
-/// @brief Argument kind of an input that a kernel also writes in place (SPI adaptation, see AGENTS.md R9).
-/// @details SPI >= 3 has ArgKind::INOUT, for which the GPU plugin enforces the in-place write conditions. The SPI of
-/// the previous release (N-1) has none: the input is declared as INPUT there, without that protection.
-inline constexpr ov::intel_gpu::ext::ArgKind inout_arg_kind() {
-#if OV_GPU_EXTENSION_SPI_VERSION >= 3
-    return ov::intel_gpu::ext::ArgKind::INOUT;
-#else
-    return ov::intel_gpu::ext::ArgKind::INPUT;
-#endif
-}
-
-/// @brief Registers every GPU kernel provider and GPU plugin pass of the runtime extension.
-class GpuExtensionBinder final : public ov::intel_gpu::ext::IGpuExtensionBinder_v1 {
+/// @brief Registers the GPU kernel providers shipped by libopenvino_runtime_extension.
+///
+/// The FlashVSR operations (ve1::*) bind their providers here; see src/gpu/ve1/registrations.hpp.
+class GpuKernelBinder final : public ov::intel_gpu::ext::IGpuKernelBinder_v1 {
 public:
-    bool bind_kernels(ov::intel_gpu::ext::IGpuKernelRegistry& registry) const override;
-    bool bind_passes(ov::intel_gpu::ext::IGpuPassRegistry& registry) const override;
+    bool bind_kernels(ov::intel_gpu::ext::IGpuKernelRegistry& registry, std::string& error) const override;
+};
+
+/// @brief Registers the GPU plugin passes shipped by libopenvino_runtime_extension.
+class GpuPassBinder final : public ov::intel_gpu::ext::IGpuPassBinder_v1 {
+public:
+    const char* content_hash() const noexcept override;
+    bool bind_passes(ov::intel_gpu::ext::IGpuPassRegistry& registry, std::string& error) const override;
 };
 
 /// @brief KernelProviderExtension("GPU") exported by the runtime extension library.
@@ -33,10 +39,12 @@ public:
     const char* get_target_device() const noexcept override {
         return "GPU";
     }
-    const void* query_interface(const char* interface_id, uint32_t version) const noexcept override;
+
+    const void* query_interface(const char* interface_id) const noexcept override;
 
 private:
-    GpuExtensionBinder m_binder;
+    GpuKernelBinder m_kernel_binder;
+    GpuPassBinder m_pass_binder;
 };
 
 }  // namespace ov::op::extension::gpu

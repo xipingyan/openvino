@@ -1884,18 +1884,19 @@ void ov::CoreImpl::set_property_for_device(const ov::AnyMap& config, const std::
 }
 void ov::CoreImpl::add_extensions_unsafe(const std::vector<ov::Extension::Ptr>& exts) const {
     // Runtime extension libraries are registered once per core: loading the same library again through
-    // add_extension is idempotent.
-    std::unordered_set<const void*> new_runtime_handles;
+    // add_extension is idempotent. The process-wide registry already returns one set of extension objects per module,
+    // so the same module may be added to several cores. A library that does not go through the two-phase handshake
+    // (legacy entry) has no module base and is not deduplicated here.
+    std::unordered_set<const void*> new_runtime_bases;
     bool added = false;
     for (const auto& ext : exts) {
         auto ext_obj = ext;
         if (auto so_ext = std::dynamic_pointer_cast<ov::detail::SOExtension>(ext_obj)) {
-            const auto so = so_ext->shared_object();
-            if (so && ov::detail::has_runtime_extension_entry(so)) {
-                if (m_loaded_runtime_extension_handles.count(so.get())) {
+            if (const auto runtime_base = so_ext->runtime_module_base()) {
+                if (m_loaded_runtime_extension_bases.count(runtime_base)) {
                     continue;
                 }
-                new_runtime_handles.insert(so.get());
+                new_runtime_bases.insert(runtime_base);
             }
             ext_obj = so_ext->extension();
         }
@@ -1907,14 +1908,14 @@ void ov::CoreImpl::add_extensions_unsafe(const std::vector<ov::Extension::Ptr>& 
             }
         }
     }
-    m_loaded_runtime_extension_handles.insert(new_runtime_handles.begin(), new_runtime_handles.end());
+    m_loaded_runtime_extension_bases.insert(new_runtime_bases.begin(), new_runtime_bases.end());
     if (added) {
         ++m_extensions_epoch;
     }
 }
 
 std::vector<ov::Extension::Ptr> ov::CoreImpl::get_extensions_for_device(const std::string& device_name) const {
-    const auto base_device = device_name.substr(0, device_name.find('.'));
+    // No device name normalization: a plugin asks with a literal device name (the GPU plugin asks for exactly "GPU").
     std::vector<ov::Extension::Ptr> result;
     for (const auto& ext : get_extensions_copy()) {
         auto ext_obj = ext;
@@ -1923,7 +1924,7 @@ std::vector<ov::Extension::Ptr> ov::CoreImpl::get_extensions_for_device(const st
         }
         if (auto provider = ov::as_type_ptr<ov::KernelProviderExtension>(ext_obj)) {
             const char* target = provider->get_target_device();
-            if (target && base_device == target) {
+            if (target && device_name == target) {
                 result.emplace_back(ext);
             }
         }
