@@ -46,6 +46,14 @@ struct ExecutionConfig : public ov::PluginConfig {
     const std::shared_ptr<const GpuExtensionRegistry>& get_extension_registry() const {
         return m_extension_registry;
     }
+    // Why the snapshot above failed to bind (empty if binding succeeded or nothing is loaded). It travels with the
+    // snapshot so that a compilation that does not reach a provider can still report the root cause.
+    void set_extension_registry_error(std::string error) {
+        m_extension_registry_error = std::move(error);
+    }
+    const std::string& get_extension_registry_error() const {
+        return m_extension_registry_error;
+    }
 
 protected:
     void finalize_impl(const IRemoteContext* context) override;
@@ -62,6 +70,7 @@ protected:
 
 private:
     std::shared_ptr<const GpuExtensionRegistry> m_extension_registry;
+    std::string m_extension_registry_error;
 };
 
 }  // namespace ov::intel_gpu

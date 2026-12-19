@@ -245,7 +245,8 @@ TEST(RuntimeExtensionHandshake, GeneratedCreateHonoursTheHostPayloadSize) {
 
 TEST(RuntimeExtensionHandshake, IncompleteEntryPointsAreRejectedWithATargetedDiagnostic) {
     auto pre_release = ov::util::load_shared_object(mock_library("pre_release_create_only"));
-    EXPECT_TRUE(ov::detail::has_runtime_extension_entry(pre_release));
+    // A library that exports one of the two entry points is not a legacy library: load_extensions() routes it through
+    // the runtime extension path, so neither an incomplete set nor the pre-release ABI is ever mistaken for a fallback.
     try {
         ov::detail::load_extensions(pre_release);
         FAIL() << "a create-only library must be rejected";
@@ -258,7 +259,14 @@ TEST(RuntimeExtensionHandshake, IncompleteEntryPointsAreRejectedWithATargetedDia
     EXPECT_EQ(create_calls(pre_release), 0u);
 
     auto query_only = ov::util::load_shared_object(mock_library("query_only"));
-    EXPECT_TRUE(ov::detail::has_runtime_extension_entry(query_only));
+    try {
+        ov::detail::load_extensions(query_only);
+        FAIL() << "a query-only library must not fall back to the legacy entry point";
+    } catch (const ov::Exception& e) {
+        const std::string msg = e.what();
+        EXPECT_NE(msg.find(OV_RUNTIME_EXTENSION_CREATE_ENTRY_NAME), std::string::npos) << msg;
+        EXPECT_EQ(msg.find("Cannot find entry point"), std::string::npos) << msg;
+    }
     EXPECT_THROW(ov::detail::load_runtime_extensions(query_only), ov::Exception);
     EXPECT_THROW(ov::detail::load_extensions(query_only), ov::Exception);
 }
@@ -331,7 +339,7 @@ TEST(RuntimeExtensionHandshake, PrevReleaseInfoMatchesOnlyAPrevReleaseHost) {
 
 TEST(RuntimeExtensionHandshake, LegacyEntryFallback) {
     auto so = ov::util::load_shared_object(mock_library("legacy"));
-    EXPECT_FALSE(ov::detail::has_runtime_extension_entry(so));
+    // Only the legacy create_extensions entry point: the runtime extension path refuses it, the legacy loader takes it.
     EXPECT_THROW(ov::detail::load_runtime_extensions(so), ov::Exception);
     std::vector<ov::Extension::Ptr> exts;
     EXPECT_NO_THROW(exts = ov::detail::load_extensions(so));
@@ -375,14 +383,14 @@ TEST(RuntimeExtensionRegistry, PhaseTwoRunsOncePerModuleAcrossLoadsAndCores) {
     EXPECT_EQ(exts.size(), 1u);
     EXPECT_EQ(create_calls(ov::util::load_shared_object(mock_library("ok"))), calls_after_first);
 
-    // The extension objects carry the canonical module base of the library, whatever path was used.
+    // Repeated loads return the exact same underlying extension objects (process-wide module-base dedup).
+    auto exts2 = ov::detail::load_extensions(mock_library("ok"));
+    ASSERT_EQ(exts2.size(), 1u);
     auto so_ext = std::dynamic_pointer_cast<ov::detail::SOExtension>(exts.front());
+    auto so_ext2 = std::dynamic_pointer_cast<ov::detail::SOExtension>(exts2.front());
     ASSERT_NE(so_ext, nullptr);
-    ASSERT_NE(so_ext->runtime_module_base(), nullptr);
-    EXPECT_EQ(so_ext->runtime_module_base(),
-              ov::util::get_shared_object_base(
-                  ov::util::get_symbol(ov::util::load_shared_object(mock_library("ok")),
-                                       OV_RUNTIME_EXTENSION_QUERY_ENTRY_NAME)));
+    ASSERT_NE(so_ext2, nullptr);
+    EXPECT_EQ(so_ext->extension().get(), so_ext2->extension().get());
 }
 
 TEST(RuntimeExtensionRegistry, ConcurrentLoadsCreateOnce) {
@@ -485,6 +493,132 @@ TEST(RuntimeExtensionRegistry, SameFileBySymlinkIsTheSameModule) {
     EXPECT_EQ(create_calls(ov::util::load_shared_object(path)), 1u);
 }
 #endif
+
+//
+// Issue #3: a phase 1 / phase 2 result the host cannot trust is rejected before anything is adopted. Neither a rejected
+// phase 1 nor a rejected payload pins the module, so each library is loaded afresh here.
+//
+
+TEST(RuntimeExtensionValidation, RejectsNonZeroReservedFields) {
+    // The library declares the ABI 1.0 size and leaves a field the host does not know at a non-zero value.
+    auto info = make_valid_info();
+    info.reserved = 1;
+    EXPECT_THROW(validate(info), ov::Exception);
+    try {
+        auto so = ov::util::load_shared_object(mock_library("reserved_non_null"));
+        ov::detail::load_extensions(so);
+        FAIL() << "an info with reserved != 0 must be rejected";
+    } catch (const ov::Exception& e) {
+        const std::string msg = e.what();
+        EXPECT_NE(msg.find("reserved"), std::string::npos) << msg;
+        EXPECT_NE(msg.find("ov_runtime_ext_mock_reserved_non_null"), std::string::npos) << msg;
+    }
+    expect_not_pinned(mock_library("reserved_non_null"));
+
+    try {
+        auto so = ov::util::load_shared_object(mock_library("payload_reserved"));
+        ov::detail::load_extensions(so);
+        FAIL() << "a payload with reserved != 0 must be rejected";
+    } catch (const ov::Exception& e) {
+        const std::string msg = e.what();
+        EXPECT_NE(msg.find("reserved payload field"), std::string::npos) << msg;
+        EXPECT_NE(msg.find("ov_runtime_ext_mock_payload_reserved"), std::string::npos) << msg;
+    }
+    expect_pinned(mock_library("payload_reserved"));
+}
+
+TEST(RuntimeExtensionValidation, RejectsAStructSizeLargerThanTheHostLayout) {
+    // The library writes back the size of its own, larger info: the fields beyond the host layout cannot be read, so the
+    // library is rejected instead of being accepted on the strength of a size the host never passed.
+    auto bigger = make_valid_info();
+    bigger.struct_size = static_cast<uint32_t>(sizeof(OvRuntimeExtensionInfo)) + 1;
+    try {
+        validate(bigger);
+        FAIL() << "an info larger than the host layout must be rejected";
+    } catch (const ov::Exception& e) {
+        const std::string msg = e.what();
+        EXPECT_NE(msg.find("exceeds the host OvRuntimeExtensionInfo size"), std::string::npos) << msg;
+    }
+
+    auto so = ov::util::load_shared_object(mock_library("struct_size_too_large"));
+    EXPECT_THROW(ov::detail::load_extensions(so), ov::Exception);
+    EXPECT_EQ(create_calls(so), 0u) << "phase 2 must never run for a rejected phase 1";
+    so.reset();
+    expect_not_pinned(mock_library("struct_size_too_large"));
+}
+
+TEST(RuntimeExtensionValidation, RejectsAnExtensionCountAboveTheUpperBound) {
+    // extension_count is what the host reserves and iterates: it is bounded before anything is allocated.
+    auto so = ov::util::load_shared_object(mock_library("payload_count_overflow"));
+    const int destroyed_before = destroy_count(so);
+    try {
+        ov::detail::load_extensions(so);
+        FAIL() << "an extension_count above the supported maximum must be rejected";
+    } catch (const ov::Exception& e) {
+        const std::string msg = e.what();
+        EXPECT_NE(msg.find("more than the supported maximum"), std::string::npos) << msg;
+        EXPECT_NE(msg.find(std::to_string(OV_RUNTIME_EXTENSION_MAX_COUNT)), std::string::npos) << msg;
+    }
+    // The payload is released by the library itself: nothing is leaked and nothing is adopted.
+    EXPECT_EQ(destroy_count(so), destroyed_before + 1);
+    so.reset();
+    expect_pinned(mock_library("payload_count_overflow"));
+}
+
+TEST(RuntimeExtensionValidation, RejectsAPayloadWithoutDestroyCallback) {
+    // Extensions without a way to release their payload: taking them over would leak them inside the library.
+    auto so = ov::util::load_shared_object(mock_library("payload_no_destroy"));
+    const int destroyed_before = destroy_count(so);
+    try {
+        ov::detail::load_extensions(so);
+        FAIL() << "a payload without destroy_payload must be rejected";
+    } catch (const ov::Exception& e) {
+        const std::string msg = e.what();
+        EXPECT_NE(msg.find("without a destroy callback"), std::string::npos) << msg;
+        EXPECT_NE(msg.find("ov_runtime_ext_mock_payload_no_destroy"), std::string::npos) << msg;
+    }
+    EXPECT_EQ(destroy_count(so), destroyed_before) << "a payload the host cannot destroy must not be touched";
+    so.reset();
+    expect_pinned(mock_library("payload_no_destroy"));
+}
+
+//
+// Issue #6: a phase 2 entry point that loads a library again gets a clear reentrancy exception instead of a deadlock
+// (the registry serializes the whole handshake of a module under one non-recursive mutex). A silent deadlock instead of
+// a diagnostic fails these tests by timeout; the mocks record the attempt before they call the loader.
+//
+
+namespace {
+
+void expect_reentrancy_diagnostic(const std::shared_ptr<void>& so) {
+    EXPECT_EQ(mock_function<uint32_t (*)()>(so, "ov_runtime_ext_mock_reentrant_load_attempts")(), 1u)
+        << "phase 2 must have attempted the nested load exactly once";
+    const std::string msg = mock_function<const char* (*)()>(so, "ov_runtime_ext_mock_reentrant_load_error")();
+    EXPECT_NE(msg.find("re-entrant extension loading is not supported"), std::string::npos) << msg;
+    EXPECT_NE(msg.find("ov_create_runtime_extensions"), std::string::npos) << msg;
+}
+
+}  // namespace
+
+TEST(RuntimeExtensionReentrancy, NestedLoadOfTheSameLibraryThrows) {
+    auto so = ov::util::load_shared_object(mock_library("reentrant_load"));
+    EXPECT_EQ(create_calls(so), 0u);
+    // Only the nested load is rejected: phase 2 of the library completes and the outer load succeeds.
+    std::vector<ov::Extension::Ptr> exts;
+    EXPECT_NO_THROW(exts = ov::detail::load_extensions(so));
+    EXPECT_EQ(exts.size(), 1u);
+    EXPECT_EQ(create_calls(so), 1u);
+    expect_reentrancy_diagnostic(so);
+}
+
+TEST(RuntimeExtensionReentrancy, CoreAddExtensionFromPhaseTwoOfAnExtensionThrows) {
+    auto so = ov::util::load_shared_object(mock_library("reentrant_core"));
+    EXPECT_EQ(create_calls(so), 0u);
+    ov::Core core;
+    EXPECT_NO_THROW(core.add_extension(mock_library("reentrant_core")));
+    EXPECT_EQ(create_calls(so), 1u);
+    expect_reentrancy_diagnostic(so);
+}
 
 TEST(RuntimeExtensionRegistry, LoadedModuleStaysPinnedAfterHandlesReleased) {
     // A library of its own, so that phase 2 has not run yet whatever the order of the tests.

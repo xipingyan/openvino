@@ -1027,9 +1027,10 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
     }
     ext::GpuPassContext ext_pass_ctx;
     if (ext_registry) {
-        ext_pass_ctx.inference_precision = infer_precision;
         const bool use_cm = config.get_use_cm();
-        ext_pass_ctx.device = make_ext_device_caps(device_info, use_cm, use_cm && check_cm_jit_support(m_context->get_engine(), config));
+        ext_pass_ctx.inference_precision = infer_precision;
+        ext_pass_ctx.device =
+            make_ext_device_caps(device_info, use_cm, use_cm && check_cm_jit_support(m_context->get_engine(), config));
         if (ext_registry->run_passes(ext::GpuPassStage::PRE_GPU_TRANSFORMATIONS, func, ext_pass_ctx)) {
             is_model_quantized = ov::pass::low_precision::LowPrecision::isFunctionQuantized(func);
         }

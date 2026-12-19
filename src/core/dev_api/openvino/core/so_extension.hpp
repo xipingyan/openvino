@@ -16,29 +16,15 @@ class OPENVINO_API SOExtension : public Extension {
 public:
     virtual ~SOExtension() override;
 
-    SOExtension(const Extension::Ptr& ext,
-                const std::shared_ptr<void>& so,
-                const void* runtime_module_base = nullptr)
-        : m_ext(ext),
-          m_so(so),
-          m_runtime_module_base(runtime_module_base) {}
+    SOExtension(const Extension::Ptr& ext, const std::shared_ptr<void>& so) : m_ext(ext), m_so(so) {}
 
     const Extension::Ptr& extension() const;
 
     const std::shared_ptr<void> shared_object() const;
 
-    /**
-     * @brief Canonical OS module base of the runtime extension library the extension was created by, or nullptr for
-     * every other library (legacy `create_extensions` entry, an extension object added directly).
-     */
-    const void* runtime_module_base() const noexcept {
-        return m_runtime_module_base;
-    }
-
 private:
     Extension::Ptr m_ext;
     std::shared_ptr<void> m_so;
-    const void* m_runtime_module_base = nullptr;
 };
 
 inline std::filesystem::path resolve_extension_path(const std::filesystem::path& path) {
@@ -52,8 +38,9 @@ inline std::filesystem::path resolve_extension_path(const std::filesystem::path&
 
 /**
  * @brief Validates the phase 1 result of a runtime extension library against host parameters.
- * The checks run in this order and never read beyond the size declared by the library: frozen prefix -> ABI major/minor
- * -> full ABI 1.0 size -> toolchain flags -> OpenVINO major/minor -> extension name/version.
+ * The checks run in this order and never read beyond the size declared by the library: frozen prefix -> size upper
+ * bound -> ABI major/minor -> full ABI 1.0 size -> toolchain flags -> OpenVINO major/minor -> extension name/version ->
+ * reserved field.
  * Exposed separately so that version/toolchain combinations can be unit tested without rebuilding OpenVINO.
  * @throws ov::Exception if the info is not acceptable.
  */
@@ -63,12 +50,6 @@ OPENVINO_API void validate_runtime_extension_info(const OvRuntimeExtensionInfo& 
                                                   uint32_t host_ov_major,
                                                   uint32_t host_ov_minor,
                                                   uint32_t expected_toolchain_flags);
-
-/**
- * @brief Returns true if the library exports at least one runtime extension entry point
- * (`ov_query_runtime_extension` or `ov_create_runtime_extensions`).
- */
-OPENVINO_API bool has_runtime_extension_entry(const std::shared_ptr<void>& so);
 
 /**
  * @brief Loads extensions from a runtime extension library through the two-phase C ABI handshake.
@@ -82,6 +63,8 @@ OPENVINO_API std::vector<Extension::Ptr> load_runtime_extensions(std::shared_ptr
 /**
  * @brief Loads extensions from a library. Runtime extension libraries go through the two-phase handshake and any
  * failure is reported; otherwise the legacy `create_extensions` entry is used.
+ * @throws ov::Exception with e.g. "Cannot find entry point to the extension library" if the library exports neither
+ * the runtime extension entry points nor `create_extensions`.
  */
 OPENVINO_API std::vector<Extension::Ptr> load_extensions(std::shared_ptr<void>& so);
 

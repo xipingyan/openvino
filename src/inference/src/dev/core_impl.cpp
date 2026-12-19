@@ -4,6 +4,7 @@
 
 #include "core_impl.hpp"
 
+#include <cstring>
 #include <filesystem>
 #include <memory>
 #include <optional>
@@ -386,6 +387,15 @@ std::filesystem::path get_cache_model_path(const ov::AnyMap& config) {
 std::vector<ov::Extension::Ptr> try_get_extensions(std::shared_ptr<void>& so) {
     try {
         return ov::detail::load_extensions(so);
+    } catch (const ov::Exception& e) {
+        // A plugin that does not export any extension entry point is expected: it simply has no extensions. Any other
+        // failure comes from the loading itself (e.g. a runtime extension handshake or validation error) and is
+        // reported, never silently reduced to "no extensions".
+        static constexpr const char* no_entry_point = "Cannot add extension. Cannot find entry point";
+        if (std::string{e.what()}.find(no_entry_point) == std::string::npos) {
+            throw;
+        }
+        return {};
     } catch (const std::runtime_error&) {
         return {};
     }
@@ -1883,22 +1893,20 @@ void ov::CoreImpl::set_property_for_device(const ov::AnyMap& config, const std::
     }
 }
 void ov::CoreImpl::add_extensions_unsafe(const std::vector<ov::Extension::Ptr>& exts) const {
-    // Runtime extension libraries are registered once per core: loading the same library again through
-    // add_extension is idempotent. The process-wide registry already returns one set of extension objects per module,
-    // so the same module may be added to several cores. A library that does not go through the two-phase handshake
-    // (legacy entry) has no module base and is not deduplicated here.
-    std::unordered_set<const void*> new_runtime_bases;
+    // Registered once per core, by identity of the underlying extension object: the process-wide runtime extension
+    // registry returns the same ov::Extension objects on every load of a module, so adding the same library again
+    // (through add_extension, or to several cores) is idempotent. A legacy `create_extensions` library builds new
+    // objects on every load, so its extensions are never deduplicated.
     bool added = false;
     for (const auto& ext : exts) {
         auto ext_obj = ext;
+        bool seen = false;
         if (auto so_ext = std::dynamic_pointer_cast<ov::detail::SOExtension>(ext_obj)) {
-            if (const auto runtime_base = so_ext->runtime_module_base()) {
-                if (m_loaded_runtime_extension_bases.count(runtime_base)) {
-                    continue;
-                }
-                new_runtime_bases.insert(runtime_base);
-            }
             ext_obj = so_ext->extension();
+            seen = !m_registered_extensions.emplace(ext_obj.get()).second;
+        }
+        if (seen) {
+            continue;
         }
         m_extensions.emplace_back(ext);
         added = true;
@@ -1908,7 +1916,6 @@ void ov::CoreImpl::add_extensions_unsafe(const std::vector<ov::Extension::Ptr>& 
             }
         }
     }
-    m_loaded_runtime_extension_bases.insert(new_runtime_bases.begin(), new_runtime_bases.end());
     if (added) {
         ++m_extensions_epoch;
     }

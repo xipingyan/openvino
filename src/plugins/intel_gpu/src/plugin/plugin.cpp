@@ -290,9 +290,12 @@ Plugin::Plugin() {
     m_compiled_model_runtime_properties["OV_VERSION"] = ov_version.buildNumber;
 }
 
-std::shared_ptr<const GpuExtensionRegistry> Plugin::get_extension_registry() const {
+std::shared_ptr<const GpuExtensionRegistry> Plugin::get_extension_registry(std::string* error) const {
     auto core = get_core();
     if (!core) {
+        if (error != nullptr) {
+            error->clear();
+        }
         return nullptr;
     }
     std::lock_guard<std::mutex> lock(m_extension_registry_mutex);
@@ -305,6 +308,10 @@ std::shared_ptr<const GpuExtensionRegistry> Plugin::get_extension_registry() con
             OPENVINO_WARN("[GPU] Runtime extension binding failed: ", m_extension_registry_error);
         }
         m_extension_registry_epoch = epoch;
+    }
+    // Reported under the same lock as the snapshot, so the two always describe the same binding attempt.
+    if (error != nullptr) {
+        *error = m_extension_registry_error;
     }
     return m_extension_registry;
 }
@@ -323,13 +330,15 @@ std::string Plugin::get_extension_registry_error() const {
 
 ExecutionConfig Plugin::get_config_for_device(const std::string& device_id) const {
     ExecutionConfig config = m_configs_map.at(device_id);
-    config.set_extension_registry(get_extension_registry());
+    std::string extension_registry_error;
+    config.set_extension_registry(get_extension_registry(&extension_registry_error));
     // A runtime extension that cannot be bound does not fail compilations that do not request extension passes
     // (the binding failure is logged via OPENVINO_WARN once per epoch); compilations that enable extension passes
     // fail fast here.
     if (config.get_enable_runtime_extension_passes()) {
-        throw_if_extension_registry_failed();
+        OPENVINO_ASSERT(extension_registry_error.empty(), "[GPU] ", extension_registry_error);
     }
+    config.set_extension_registry_error(std::move(extension_registry_error));
     return config;
 }
 

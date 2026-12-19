@@ -35,15 +35,12 @@ ext::TensorDesc to_tensor_desc(const ov::element::Type& type, const ov::PartialS
     return desc;
 }
 
-// Input indices that any stage of the provider declares ArgKind::INOUT (sorted, unique).
+// Input indices that the provider declares as written in place by one of its stages (sorted, unique). The declaration
+// is independent of make_stages(), which is only affordable at implementation creation.
 std::vector<uint32_t> get_inout_inputs(const ext::IGpuKernelProvider& provider, const ext::NodeView& view) {
     std::set<uint32_t> indices;
-    for (const auto& stage : provider.make_stages(view)) {
-        for (const auto& arg : stage.args) {
-            if (arg.kind == ext::ArgKind::INOUT) {
-                indices.insert(arg.index);
-            }
-        }
+    for (const auto idx : provider.inout_inputs(view)) {
+        indices.insert(idx);
     }
     return {indices.begin(), indices.end()};
 }
@@ -145,7 +142,9 @@ void CreateExternalOp(ProgramBuilder& p, const std::shared_ptr<ov::Node>& op, co
         view.outputs.push_back(to_tensor_desc(op->get_output_element_type(i), op->get_output_partial_shape(i)));
     }
     const bool use_cm = p.get_config().get_use_cm();
-    view.device = make_ext_device_caps(p.get_engine().get_device_info(), use_cm, use_cm && cldnn::check_cm_jit_support(p.get_engine(), p.get_config()));
+    view.device = make_ext_device_caps(p.get_engine().get_device_info(),
+                                       use_cm,
+                                       use_cm && cldnn::check_cm_jit_support(p.get_engine(), p.get_config()));
     // Rejected here (not only at implementation selection) so that query_model reports the node as unsupported.
     OPENVINO_ASSERT(provider->validate(view),
                     "[GPU] ",

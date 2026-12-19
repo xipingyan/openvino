@@ -17,7 +17,7 @@ been removed:
 - the rest carried out-of-line definitions, which a snapshot must never contain (see the rule below).
 
 The `OV_GPU_EXTENSION_SPI_VERSION 0` mechanism (no `ArgKind::INOUT`, no `IGpuPassBinder_v1`) is exercised by the
-**synthetic** snapshot next to it, [../sdk_synthetic_v0](../../../tests/mocks/sdk_synthetic_v0/README.md). The two
+**synthetic** snapshot next to it, [../sdk_synthetic_v0/README.md](../sdk_synthetic_v0/README.md). The two
 snapshots never merge: `sdk_prev` is the truth of a release, `sdk_synthetic_v0` is a test of the mechanism.
 
 ## When the Baseline B release branch is cut

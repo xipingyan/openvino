@@ -7,7 +7,6 @@
 #include <map>
 #include <memory>
 #include <string>
-#include <tuple>
 #include <vector>
 
 #include "intel_gpu/runtime/device_info.hpp"
@@ -69,12 +68,20 @@ public:
     std::string pass_fingerprint() const;
 
 private:
+    /// @brief One committed pass: the extension content hash it came from, its name, stage and register function.
+    struct RegisteredPass {
+        std::string ext_hash;
+        std::string name;
+        ext::GpuPassStage stage = ext::GpuPassStage::PRE_GPU_TRANSFORMATIONS;
+        ext::GpuPassRegisterFn fn;
+    };
+
     GpuExtensionRegistry();
 
     std::map<ov::DiscreteTypeInfo, std::shared_ptr<const ext::IGpuKernelProvider>> m_by_type;
     std::map<std::string, std::shared_ptr<const ext::IGpuKernelProvider>> m_by_id;
     // Registration order is the execution order and therefore part of pass_fingerprint()
-    std::vector<std::tuple<std::string, std::string, ext::GpuPassStage, ext::GpuPassRegisterFn>> m_passes;  // ext hash, name, stage, fn
+    std::vector<RegisteredPass> m_passes;
     std::vector<ov::Extension::Ptr> m_owners;
 };
 

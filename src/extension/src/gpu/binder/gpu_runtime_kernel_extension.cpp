@@ -13,8 +13,9 @@ namespace ov::op::extension::gpu {
 using namespace ov::intel_gpu::ext;
 
 // PR #30 ships the framework only: no operation of the library has a GPU provider or a plugin-side pass yet. An
-// operation added by a later PR binds its provider and pass in this file (see docs/add_new_op.md), and its own sources
-// are then covered by kernels::sources_hash (embed_kernels.py --hash-dir), so no file needs to be listed here.
+// operation added by a later PR binds its provider in GpuKernelBinder::bind_kernels() and its passes in
+// GpuPassBinder::bind_passes() below (see docs/add_new_op.md), and its own sources are then covered by
+// kernels::sources_hash (embed_kernels.py --hash-dir), so no file needs to be listed here.
 
 bool GpuKernelBinder::bind_kernels(IGpuKernelRegistry& /*registry*/, std::string& /*error*/) const {
     return true;

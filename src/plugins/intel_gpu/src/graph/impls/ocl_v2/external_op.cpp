@@ -151,7 +151,13 @@ public:
     [[nodiscard]] KernelData get_kernel_data(const RuntimeParams& params) const override {
         OPENVINO_ASSERT(m_spec.has_value(), "[GPU] external_op: stage specification is not available");
         const auto& spec = *m_spec;
-        const bool is_cm = spec.language == gpu_ext::KernelLanguage::CM;
+        OPENVINO_ASSERT(spec.language == gpu_ext::KernelLanguage::OCL,
+                        "[GPU] external_op ",
+                        m_ctx->provider_id,
+                        ": stage '",
+                        spec.name,
+                        "' uses an unsupported kernel language ",
+                        static_cast<uint32_t>(spec.language));
 
         const std::string entry_point = "ext_" + sanitize(m_ctx->provider_id) + "_" + sanitize(spec.name) + "_s" + std::to_string(m_stage_idx) + "_" +
                                         std::to_string(params.hash()) + (params.is_dynamic() ? "__sa" : "");
@@ -169,18 +175,13 @@ public:
         }
         code += "#undef KERNEL_NAME\n";
 
-        std::string options = spec.build_options;
-        if (is_cm && options.find("-cmc") == std::string::npos) {
-            options = " -cmc " + options;
-        }
-
         KernelData kd;
         kd.code = std::make_shared<KernelString>();
-        kd.code->language = is_cm ? KernelLanguage::CM : KernelLanguage::OCLC_V2;
+        kd.code->language = KernelLanguage::OCLC_V2;
         kd.code->entry_point = entry_point;
         kd.code->jit = "";
         kd.code->undefs = "";
-        kd.code->options = options;
+        kd.code->options = spec.build_options;
         // Extension sources may define helper functions with arbitrary names: compile each stage as a separate program
         kd.code->batch_compilation = false;
         kd.code->has_microkernels = false;
@@ -469,6 +470,25 @@ std::unique_ptr<primitive_impl> ExternalOpImpl::create_impl(const program_node& 
                         ": stage names must be non-empty and unique, got '",
                         spec.name,
                         "'");
+    }
+    // The in-place writes are only routed to the caller for the inputs declared by inout_inputs() (the declaration is
+    // fixed at compilation, the bindings are created here): an undeclared binding would write a buffer nobody reads.
+    const auto inout_inputs = params.typed_desc<external_op>()->inout_inputs;
+    for (const auto& spec : specs) {
+        for (const auto& arg : spec.args) {
+            if (arg.kind != gpu_ext::ArgKind::INOUT) {
+                continue;
+            }
+            OPENVINO_ASSERT(std::find(inout_inputs.begin(), inout_inputs.end(), arg.index) != inout_inputs.end(),
+                            "[GPU] external_op ",
+                            ctx->provider_id,
+                            ": stage '",
+                            spec.name,
+                            "' binds input ",
+                            arg.index,
+                            " as ArgKind::INOUT, but IGpuKernelProvider::inout_inputs() does not declare it: the in-place "
+                            "write would not reach the caller's buffer");
+        }
     }
     return std::make_unique<ExternalImpl>(std::move(ctx), specs, params);
 }

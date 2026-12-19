@@ -462,17 +462,17 @@ TEST(extension_registry, pass_fingerprint_change_rejects_the_cached_blob) {
         EXPECT_NO_THROW(core.import_model(in, device, config));
     }
     // The same blob imported by a compilation that does not use the extension passes: the blob carries the fingerprint of
-    // the pass set that produced it, the expected one is empty, so GpuPassFingerprintMismatch is raised before any graph
-    // is read (a plugin exception, not an internal "no throw" failure).
+    // the pass set that produced it, the expected one is empty, so import_model rejects it before any graph is read.
+    // Note: ov::Plugin wraps plugin exceptions into ov::Exception across the plugin boundary.
     {
         std::istringstream in(blob.str());
         try {
             core.import_model(in, device, ov::AnyMap{ov::hint::inference_precision(ov::element::f32)});
             ADD_FAILURE() << "a blob of a pass-enabled compilation was imported without the passes";
-        } catch (const ov::intel_gpu::GpuPassFingerprintMismatch&) {
-            // expected
         } catch (const ov::Exception& e) {
-            ADD_FAILURE() << "expected GpuPassFingerprintMismatch, got: " << e.what();
+            const std::string msg = e.what();
+            EXPECT_NE(msg.find("pass fingerprint"), std::string::npos) << msg;
+            EXPECT_NE(msg.find("expected ''"), std::string::npos) << msg;
         }
     }
     // The same blob imported with a pass-providing extension loaded whose passes are registered in the reversed order: the
@@ -484,12 +484,21 @@ TEST(extension_registry, pass_fingerprint_change_rejects_the_cached_blob) {
             "Op",
             std::vector<std::string>{"pass.second.PRE_GPU_TRANSFORMATIONS", "pass.first.PRE_GPU_TRANSFORMATIONS"},
             other_counters);
-        ASSERT_NE(GpuExtensionRegistry::create({reversed}), nullptr);
-        EXPECT_NE(GpuExtensionRegistry::create({reversed})->pass_fingerprint(), registered_fingerprint);
+        const auto reversed_registry = GpuExtensionRegistry::create({reversed});
+        ASSERT_NE(reversed_registry, nullptr);
+        const auto reversed_fingerprint = reversed_registry->pass_fingerprint();
+        EXPECT_NE(reversed_fingerprint, registered_fingerprint);
         ov::Core other;
         other.add_extension(reversed);
         std::istringstream in(blob.str());
-        EXPECT_THROW(other.import_model(in, device, config), ov::intel_gpu::GpuPassFingerprintMismatch);
+        try {
+            other.import_model(in, device, config);
+            ADD_FAILURE() << "a blob with a different pass fingerprint was imported";
+        } catch (const ov::Exception& e) {
+            const std::string msg = e.what();
+            EXPECT_NE(msg.find("pass fingerprint"), std::string::npos) << msg;
+            EXPECT_NE(msg.find(reversed_fingerprint), std::string::npos) << msg;
+        }
     }
 
     // The fingerprint is a private field of the blob and not a caching property: the compiled file of the pass-enabled

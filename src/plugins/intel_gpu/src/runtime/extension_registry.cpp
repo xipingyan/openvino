@@ -195,8 +195,8 @@ GpuExtensionRegistry::Ptr GpuExtensionRegistry::create(const std::vector<ov::Ext
         }
         if (conflict.empty()) {
             for (const auto& pass : staging.passes) {
-                const auto clash = std::find_if(registry->m_passes.begin(), registry->m_passes.end(), [&pass](const auto& committed) {
-                    return std::get<1>(committed) == pass.name;
+                const auto clash = std::find_if(registry->m_passes.begin(), registry->m_passes.end(), [&pass](const RegisteredPass& committed) {
+                    return committed.name == pass.name;
                 });
                 if (clash != registry->m_passes.end()) {
                     conflict = "pass '" + pass.name + "' is already registered by another extension";
@@ -215,7 +215,7 @@ GpuExtensionRegistry::Ptr GpuExtensionRegistry::create(const std::vector<ov::Ext
             registry->m_by_type.emplace(kernel.op_type, std::move(kernel.provider));
         }
         for (auto& pass : staging.passes) {
-            registry->m_passes.emplace_back(pass_content_hash, pass.name, pass.stage, std::move(pass.register_fn));
+            registry->m_passes.push_back({pass_content_hash, pass.name, pass.stage, std::move(pass.register_fn)});
         }
         registry->m_owners.push_back(ext);
     }
@@ -250,12 +250,12 @@ std::string GpuExtensionRegistry::pass_fingerprint() const {
         }
     };
     // Registration order is the execution order: reordering the passes changes the fingerprint.
-    for (const auto& entry : m_passes) {
-        const auto& ext_hash = std::get<0>(entry);
-        const auto& name = std::get<1>(entry);
-        // '\0' termination of both components prevents "ab" + "c" colliding with "a" + "bc".
-        mix(ext_hash + '\0');
-        mix(name + '\0');
+    for (const auto& pass : m_passes) {
+        // '\0' termination of every component prevents "ab" + "c" colliding with "a" + "bc".
+        mix(pass.ext_hash + '\0');
+        mix(pass.name + '\0');
+        // The stage selects where the pass runs: moving a pass between stages must invalidate the cache too.
+        mix(std::string(1, static_cast<char>(static_cast<uint8_t>(pass.stage))));
     }
     char buffer[17];
     std::snprintf(buffer, sizeof(buffer), "%016llx", static_cast<unsigned long long>(hash));
@@ -283,9 +283,9 @@ bool GpuExtensionRegistry::run_passes(ext::GpuPassStage stage, const std::shared
 
 bool GpuExtensionRegistry::register_passes(ext::GpuPassStage stage, ov::pass::Manager& manager, const ext::GpuPassContext& ctx) const {
     bool any = false;
-    for (const auto& entry : m_passes) {
-        if (std::get<2>(entry) == stage) {
-            std::get<3>(entry)(manager, ctx);
+    for (const auto& pass : m_passes) {
+        if (pass.stage == stage) {
+            pass.fn(manager, ctx);
             any = true;
         }
     }

@@ -325,6 +325,9 @@ public:
     std::vector<TensorDesc> infer_outputs(const NodeView& view) const override {
         return {view.inputs.at(0)};
     }
+    std::vector<uint32_t> inout_inputs(const NodeView&) const override {
+        return {0};
+    }
     std::vector<StageSpec> make_stages(const NodeView& view) const override {
         StageSpec stage;
         stage.name = "inplace";
