@@ -13,6 +13,17 @@ ops:
     gpu_provider: src/gpu/ve1/providers/block_sparse_attention_provider.cpp
     spec: docs/ops/block_sparse_attention.md
     tests: [tests/test_flashvsr_ops.cpp, tests/test_flashvsr_ops_gpu.cpp]
+  - type: DualSourceBlockSparseAttention
+    ve: 1
+    base: ov::op::Op
+    min_ov: 2027.0
+    devices: [GPU]
+    status: flashvsr
+    header: include/openvino/extension/dev/ops/ve1/dual_source_block_sparse_attention.hpp
+    source: src/ops/ve1/dual_source_block_sparse_attention.cpp
+    gpu_provider: src/gpu/ve1/providers/block_sparse_attention_provider.cpp
+    spec: docs/ops/block_sparse_attention.md
+    tests: [tests/test_flashvsr_ops.cpp, tests/test_flashvsr_ops_gpu.cpp]
   - type: BlockSparseAttentionWithCacheWrite
     ve: 1
     base: ov::op::Op

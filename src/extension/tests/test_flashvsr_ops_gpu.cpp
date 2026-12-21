@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-// L2: ve1::BlockSparseAttention / ve1::DraftBlockMask on GPU (CM providers) against the host reference.
+// L2: ve1::BlockSparseAttention / ve1::DualSourceBlockSparseAttention / ve1::BlockSparseAttentionWithCacheWrite /
+// ve1::DraftBlockMask on GPU (CM providers) against the host reference.
 // Ported from the FlashVSR fork's cldnn unit tests to the public OpenVINO API.
 
 #include <gtest/gtest.h>
@@ -10,12 +11,17 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <iostream>
 #include <optional>
+#include <vector>
 
+#include "flashvsr_pytorch_golden.hpp"
 #include "flashvsr_test_utils.hpp"
 #include "openvino/extension/dev/ops/ve1/block_sparse_attention.hpp"
 #include "openvino/extension/dev/ops/ve1/block_sparse_attention_cache_write.hpp"
 #include "openvino/extension/dev/ops/ve1/draft_block_mask.hpp"
+#include "openvino/extension/dev/ops/ve1/dual_source_block_sparse_attention.hpp"
+#include "openvino/op/constant.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/relu.hpp"
 #include "openvino/runtime/core.hpp"
@@ -29,6 +35,7 @@ using namespace ov_ext_test;
 using ov::op::extension::ve1::BlockSparseAttention;
 using ov::op::extension::ve1::BlockSparseAttentionWithCacheWrite;
 using ov::op::extension::ve1::DraftBlockMask;
+using ov::op::extension::ve1::DualSourceBlockSparseAttention;
 
 namespace {
 
@@ -113,8 +120,17 @@ void expect_equal_mask(const ov::Tensor& out, const std::vector<char>& ref) {
     }
 }
 
+// Bitwise comparison of two outputs produced by the same kernels from the same data.
+void expect_same_tensor(const ov::Tensor& a, const ov::Tensor& b) {
+    ASSERT_EQ(a.get_element_type(), b.get_element_type());
+    ASSERT_EQ(a.get_shape(), b.get_shape());
+    ASSERT_EQ(0, std::memcmp(a.data(), b.data(), a.get_byte_size()));
+}
+
 // ------------------------------------------------------------------------------------------------------------------
-// BlockSparseAttention
+// BlockSparseAttention (single source), DualSourceBlockSparseAttention (read-only dual source) and
+// BlockSparseAttentionWithCacheWrite (dual source with the fused cache write-back): one case description drives all
+// three; the op is selected by `multisource` and a non-empty `write_indices`.
 // ------------------------------------------------------------------------------------------------------------------
 
 struct BsaCase {
@@ -129,8 +145,9 @@ struct BsaCase {
     size_t E = 64;
     size_t block = 128;
     std::vector<uint8_t> mask;  // empty: all ones
+    size_t mask_batch = 0;      // block_mask batch dim (Bm), 0: B; the GPU kernels accept 1 (broadcast) or B
     size_t mask_heads = 0;      // block_mask head dim (Hm), 0: Hq (the only layout the GPU kernels support)
-    bool has_scale = false;
+    bool has_scale = false;     // scale is a runtime Parameter (otherwise a 1/sqrt(E) Constant)
     bool dyn_tokens = false;
     std::vector<int32_t> write_indices;  // non-empty: fused cache write-back
     bool compressed = false;
@@ -148,35 +165,46 @@ struct BsaData {
     float scale = 0.f;
 };
 
+size_t mask_batch_of(const BsaCase& c) {
+    return c.mask_batch == 0 ? c.B : c.mask_batch;
+}
+
 std::shared_ptr<ov::Model> make_bsa_model(const BsaCase& c) {
     const bool write = !c.write_indices.empty();
     const bool dyn = c.dyn_tokens;
     const size_t mask_heads = c.mask_heads == 0 ? c.Hq : c.mask_heads;
+    const auto mask_b = static_cast<int64_t>(mask_batch_of(c));
     auto q = param(c.data_et, {static_cast<int64_t>(c.B), dim(dyn, c.Lq), c.Hq, c.E}, "q");
     std::shared_ptr<Param> mask;
     ov::ParameterVector params{q};
     std::shared_ptr<ov::Node> op;
+    // `scale` is a mandatory input of every op: a runtime Parameter or the default 1/sqrt(E) Constant.
+    std::shared_ptr<ov::Node> s;
+    if (c.has_scale) {
+        auto sp = param(c.data_et, ov::PartialShape{}, "scale");
+        params.push_back(sp);
+        s = sp;
+    } else {
+        s = ov::op::v0::Constant::create(c.data_et,
+                                         ov::Shape{},
+                                         std::vector<float>{1.0f / std::sqrt(static_cast<float>(c.E))});
+    }
     if (!c.multisource) {
         const size_t nqb = ceil_div(c.Lq, c.block);
         const size_t nkb = ceil_div(c.Lk, c.block);
-        mask = param(ov::element::u8, {static_cast<int64_t>(c.B), mask_heads, dim(dyn, nqb), dim(dyn, nkb)}, "mask");
+        mask = param(ov::element::u8, {mask_b, mask_heads, dim(dyn, nqb), dim(dyn, nkb)}, "mask");
         auto k = param(ov::element::f16, {static_cast<int64_t>(c.B), dim(dyn, c.Lk), c.Hkv, c.E}, "k");
         auto v = param(ov::element::f16, {static_cast<int64_t>(c.B), dim(dyn, c.Lk), c.Hkv, c.E}, "v");
         params.insert(params.end(), {k, v, mask});
-        if (c.has_scale) {
-            auto s = param(ov::element::f16, ov::PartialShape{}, "scale");
-            params.push_back(s);
-            op = std::make_shared<BlockSparseAttention>(q, k, v, mask, s, c.block, c.block, c.causal);
-        } else {
-            op = std::make_shared<BlockSparseAttention>(q, k, v, mask, c.block, c.block, c.causal);
-        }
+        op = std::make_shared<BlockSparseAttention>(q, k, v, mask, s, c.block, c.block, c.causal);
     } else {
         const auto cache_et = c.compressed ? ov::element::u8 : c.data_et;
-        const int64_t k_last = BlockSparseAttention::get_packed_cache_last_dim(c.E, c.compressed, c.by_channel);
-        const int64_t v_last = BlockSparseAttention::get_packed_cache_last_dim(c.E, c.compressed, false);
+        const int64_t k_last =
+            BlockSparseAttentionWithCacheWrite::get_packed_cache_last_dim(c.E, c.compressed, c.by_channel);
+        const int64_t v_last = BlockSparseAttentionWithCacheWrite::get_packed_cache_last_dim(c.E, c.compressed, false);
         const size_t nqb = ceil_div(c.Lq, c.block);
         const size_t nkb = ceil_div(c.Lk_cache, c.block) + ceil_div(c.Lk_cur, c.block);
-        mask = param(ov::element::u8, {static_cast<int64_t>(c.B), mask_heads, dim(dyn, nqb), dim(dyn, nkb)}, "mask");
+        mask = param(ov::element::u8, {mask_b, mask_heads, dim(dyn, nqb), dim(dyn, nkb)}, "mask");
         auto kc = param(cache_et, {static_cast<int64_t>(c.B), dim(dyn, c.Lk_cache), c.Hkv, k_last}, "k_cache");
         auto vc = param(cache_et, {static_cast<int64_t>(c.B), dim(dyn, c.Lk_cache), c.Hkv, v_last}, "v_cache");
         auto kn = param(c.data_et, {static_cast<int64_t>(c.B), dim(dyn, c.Lk_cur), c.Hkv, c.E}, "k_cur");
@@ -188,16 +216,9 @@ std::shared_ptr<ov::Model> make_bsa_model(const BsaCase& c) {
             kc_in = std::make_shared<ov::op::v0::Relu>(kc);
             vc_in = std::make_shared<ov::op::v0::Relu>(vc);
         }
-        std::shared_ptr<Param> s, wi;
-        if (c.has_scale) {
-            s = param(ov::element::f16, ov::PartialShape{}, "scale");
-            params.push_back(s);
-        }
         if (write) {
-            wi = param(ov::element::i32, {static_cast<int64_t>(c.write_indices.size())}, "write_indices");
+            auto wi = param(ov::element::i32, {static_cast<int64_t>(c.write_indices.size())}, "write_indices");
             params.push_back(wi);
-        }
-        if (write && s) {
             op = std::make_shared<BlockSparseAttentionWithCacheWrite>(q,
                                                                      kc_in,
                                                                      vc_in,
@@ -210,24 +231,18 @@ std::shared_ptr<ov::Model> make_bsa_model(const BsaCase& c) {
                                                                      c.block,
                                                                      false,
                                                                      c.by_channel);
-        } else if (write) {
-            op = std::make_shared<BlockSparseAttentionWithCacheWrite>(q,
-                                                                     kc_in,
-                                                                     vc_in,
-                                                                     kn,
-                                                                     vn,
-                                                                     mask,
-                                                                     wi,
-                                                                     c.block,
-                                                                     c.block,
-                                                                     false,
-                                                                     c.by_channel);
-        } else if (s) {
-            op = std::make_shared<
-                BlockSparseAttention>(q, kc_in, vc_in, kn, vn, mask, s, c.block, c.block, c.causal, c.by_channel);
         } else {
-            op = std::make_shared<
-                BlockSparseAttention>(q, kc_in, vc_in, kn, vn, mask, c.block, c.block, c.causal, c.by_channel);
+            // Read-only dual source: the cache is never compressed and never written.
+            op = std::make_shared<DualSourceBlockSparseAttention>(q,
+                                                                 kc_in,
+                                                                 vc_in,
+                                                                 kn,
+                                                                 vn,
+                                                                 mask,
+                                                                 s,
+                                                                 c.block,
+                                                                 c.block,
+                                                                 c.causal);
         }
     }
     return std::make_shared<ov::Model>(ov::OutputVector{op}, params);
@@ -240,14 +255,14 @@ BsaData make_bsa_data(const BsaCase& c) {
     if (!c.multisource) {
         d.k = random_f16(c.B * c.Lk * c.Hkv * c.E, c.seed + 1);
         d.v = random_f16(c.B * c.Lk * c.Hkv * c.E, c.seed + 2);
-        d.mask = c.mask.empty() ? std::vector<uint8_t>(c.B * c.Hq * nqb * ceil_div(c.Lk, c.block), 1) : c.mask;
+        d.mask = c.mask.empty() ? std::vector<uint8_t>(mask_batch_of(c) * c.Hq * nqb * ceil_div(c.Lk, c.block), 1) : c.mask;
     } else {
         d.k = random_f16(c.B * c.Lk_cache * c.Hkv * c.E, c.seed + 1);
         d.v = random_f16(c.B * c.Lk_cache * c.Hkv * c.E, c.seed + 2);
         d.k_cur = random_f16(c.B * c.Lk_cur * c.Hkv * c.E, c.seed + 3);
         d.v_cur = random_f16(c.B * c.Lk_cur * c.Hkv * c.E, c.seed + 4);
         const size_t nkb = ceil_div(c.Lk_cache, c.block) + ceil_div(c.Lk_cur, c.block);
-        d.mask = c.mask.empty() ? std::vector<uint8_t>(c.B * c.Hq * nqb * nkb, 1) : c.mask;
+        d.mask = c.mask.empty() ? std::vector<uint8_t>(mask_batch_of(c) * c.Hq * nqb * nkb, 1) : c.mask;
         if (c.compressed) {
             d.k_packed = c.by_channel ? quantize_cache_packed_by_channel(d.k, c.Lk_cache, c.Hkv, c.E)
                                       : quantize_cache_packed(d.k, c.Lk_cache, c.Hkv, c.E);
@@ -310,8 +325,10 @@ protected:
             req.set_tensor("mask", make_tensor(ov::element::u8, {c.B, c.Hq, nqb, ceil_div(c.Lk, c.block)}, d.mask));
         } else {
             const size_t nkb = ceil_div(c.Lk_cache, c.block) + ceil_div(c.Lk_cur, c.block);
-            const size_t k_last = BlockSparseAttention::get_packed_cache_last_dim(c.E, c.compressed, c.by_channel);
-            const size_t v_last = BlockSparseAttention::get_packed_cache_last_dim(c.E, c.compressed, false);
+            const size_t k_last =
+                BlockSparseAttentionWithCacheWrite::get_packed_cache_last_dim(c.E, c.compressed, c.by_channel);
+            const size_t v_last =
+                BlockSparseAttentionWithCacheWrite::get_packed_cache_last_dim(c.E, c.compressed, false);
             const ov::Shape ks{c.B, c.Lk_cache, c.Hkv, k_last}, vs{c.B, c.Lk_cache, c.Hkv, v_last};
             const auto k_host =
                 c.compressed ? make_tensor(ov::element::u8, ks, d.k_packed) : make_tensor(ov::element::f16, ks, d.k);
@@ -342,6 +359,63 @@ protected:
         if (!c.write_indices.empty()) {
             check_cache_write(c, d, to_host(*k_dev), to_host(*v_dev));
         }
+    }
+
+    // Compiles and runs a read-only case (single source or DualSourceBlockSparseAttention) with any batch and block_mask
+    // batch; returns a copy of the output.
+    ov::Tensor infer_read_only(const BsaCase& c, const BsaData& d) {
+        auto compiled = compile(make_bsa_model(c));
+        auto req = compiled.create_infer_request();
+        const size_t nqb = ceil_div(c.Lq, c.block);
+        const size_t mb = mask_batch_of(c);
+        req.set_tensor("q", make_tensor(ov::element::f16, {c.B, c.Lq, c.Hq, c.E}, d.q));
+        if (!c.multisource) {
+            const ov::Shape kv{c.B, c.Lk, c.Hkv, c.E};
+            req.set_tensor("k", make_tensor(ov::element::f16, kv, d.k));
+            req.set_tensor("v", make_tensor(ov::element::f16, kv, d.v));
+            req.set_tensor("mask", make_tensor(ov::element::u8, {mb, c.Hq, nqb, ceil_div(c.Lk, c.block)}, d.mask));
+        } else {
+            const size_t nkb = ceil_div(c.Lk_cache, c.block) + ceil_div(c.Lk_cur, c.block);
+            const ov::Shape cache{c.B, c.Lk_cache, c.Hkv, c.E}, cur{c.B, c.Lk_cur, c.Hkv, c.E};
+            req.set_tensor("k_cache", make_tensor(ov::element::f16, cache, d.k));
+            req.set_tensor("v_cache", make_tensor(ov::element::f16, cache, d.v));
+            req.set_tensor("k_cur", make_tensor(ov::element::f16, cur, d.k_cur));
+            req.set_tensor("v_cur", make_tensor(ov::element::f16, cur, d.v_cur));
+            req.set_tensor("mask", make_tensor(ov::element::u8, {mb, c.Hq, nqb, nkb}, d.mask));
+        }
+        if (c.has_scale) {
+            req.set_tensor("scale",
+                           make_tensor(ov::element::f16, ov::Shape{}, std::vector<ov::float16>{ov::float16(d.scale)}));
+        }
+        req.infer();
+        const auto out = req.get_output_tensor(0);
+        ov::Tensor copy(out.get_element_type(), out.get_shape());
+        out.copy_to(copy);
+        return copy;
+    }
+
+    // A block_mask of batch 1 is broadcast across the batch of the attention: the result must be identical to the one
+    // computed from the same mask replicated to every batch element.
+    void expect_batch_broadcast_mask_matches_replicated(const BsaCase& broadcast) {
+        ASSERT_EQ(broadcast.mask_batch, 1u);
+        ASSERT_GT(broadcast.B, 1u);
+        ASSERT_FALSE(broadcast.mask.empty());
+        BsaCase replicated = broadcast;
+        replicated.mask_batch = broadcast.B;
+        replicated.mask.clear();
+        for (size_t b = 0; b < broadcast.B; b++) {
+            replicated.mask.insert(replicated.mask.end(), broadcast.mask.begin(), broadcast.mask.end());
+        }
+        const auto d_broadcast = make_bsa_data(broadcast);
+        auto d_replicated = d_broadcast;  // identical q/k/v, only the mask differs
+        d_replicated.mask = replicated.mask;
+        const auto out_broadcast = infer_read_only(broadcast, d_broadcast);
+        const auto out_replicated = infer_read_only(replicated, d_replicated);
+        ASSERT_NO_FATAL_FAILURE(expect_same_tensor(out_broadcast, out_replicated));
+        // The batch elements have different q/k/v: a kernel that ignored the batch index would not reproduce them.
+        const size_t half = out_broadcast.get_byte_size() / broadcast.B;
+        const auto* p = static_cast<const uint8_t*>(out_broadcast.data());
+        EXPECT_NE(0, std::memcmp(p, p + half, half)) << "batch elements 0 and 1 are expected to differ";
     }
 
     // Binds every input of a write-back case except the caches.
@@ -392,24 +466,25 @@ protected:
 // DraftBlockMask
 // ------------------------------------------------------------------------------------------------------------------
 
+// DraftBlockMask has a fixed arity of 6 inputs [q, k_ring, k_cur, local_mask, topk, valid_slots]; topk and valid_slots
+// are scalar Constants unless the case asks for runtime Parameters. The output is always [1, num_heads, Nq, Nk].
 struct DbmCase {
-    bool multisource = false;
     size_t num_heads = 2;
     size_t head_dim = 8;
     size_t block_s = 4;
     size_t hw = 6;
     size_t seqlen = 2;
-    size_t k_groups = 2;  // single source K temporal groups
     size_t num_slots = 3;
-    size_t windows_per_slot = 2;  // multisource ring
-    size_t k_cur_groups = 1;
+    size_t windows_per_slot = 2;  // Nk_ring = num_slots * windows_per_slot
+    size_t k_cur_groups = 1;      // Nk_cur = k_cur_groups * hw
     size_t topk = 4;
     bool runtime_topk = false;
     bool dyn_tokens = false;
-    bool valid_slots_input = false;
-    int64_t valid_slots = 0;
-    bool compressed = false;
+    bool runtime_valid_slots = false;
+    std::optional<int64_t> valid_slots;  // empty: every ring slot holds history (num_slots)
+    bool compressed = false;             // k_ring is the raw u8 cache (u8_by_token / u8_by_channel)
     bool by_channel = false;
+    bool expect_infer_error = false;  // infer() must throw (invalid runtime valid_slots)
     uint32_t seed = 11;
 };
 
@@ -418,9 +493,10 @@ protected:
     void run(const DbmCase& c) {
         const size_t D = c.num_heads * c.head_dim;
         const size_t Nq = c.seqlen * c.hw;
-        const size_t nk_cache = c.multisource ? c.num_slots * c.windows_per_slot : c.k_groups * c.hw;
-        const size_t nk_cur = c.multisource ? c.k_cur_groups * c.hw : 0;
+        const size_t nk_cache = c.num_slots * c.windows_per_slot;
+        const size_t nk_cur = c.k_cur_groups * c.hw;
         const size_t Nk = nk_cache + nk_cur;
+        const int64_t valid_slots = c.valid_slots.value_or(static_cast<int64_t>(c.num_slots));
         const size_t Lk_cache = nk_cache * c.block_s;
         const bool dyn = c.dyn_tokens;
 
@@ -440,8 +516,9 @@ protected:
         auto q = param(ov::element::f16, {dim(dyn, Nq), static_cast<int64_t>(c.block_s), static_cast<int64_t>(D)}, "q");
         auto mask = param(ov::element::u8, {dim(dyn, c.hw), dim(dyn, c.hw)}, "local_mask");
         ov::ParameterVector params{q};
-        std::shared_ptr<Param> k, k_cur, seqlen_p, topk_p, valid_p;
-        const int64_t k_last = BlockSparseAttention::get_packed_cache_last_dim(c.head_dim, c.compressed, c.by_channel);
+        std::shared_ptr<Param> k;
+        const int64_t k_last =
+            BlockSparseAttentionWithCacheWrite::get_packed_cache_last_dim(c.head_dim, c.compressed, c.by_channel);
         if (c.compressed) {
             k = param(ov::element::u8,
                       {1, static_cast<int64_t>(Lk_cache), static_cast<int64_t>(c.num_heads), k_last},
@@ -452,47 +529,39 @@ protected:
                       "k");
         }
         params.push_back(k);
-        if (c.multisource) {
-            k_cur = param(ov::element::f16,
-                          {dim(dyn, nk_cur), static_cast<int64_t>(c.block_s), static_cast<int64_t>(D)},
-                          "k_cur");
-            params.push_back(k_cur);
-        }
+        auto k_cur = param(ov::element::f16,
+                           {dim(dyn, nk_cur), static_cast<int64_t>(c.block_s), static_cast<int64_t>(D)},
+                           "k_cur");
+        params.push_back(k_cur);
         params.push_back(mask);
+        // topk / valid_slots: runtime scalar Parameters (rank 1) or scalar Constants.
+        std::shared_ptr<ov::Node> topk_in, valid_in;
         if (c.runtime_topk) {
-            // Scheme B: the runtime forms keep a `seqlen` placeholder in front of `topk`, so the port count and order
-            // match the legacy "extension" IR. The kernel derives seqlen from Nq / HW and never reads this input.
-            seqlen_p = param(ov::element::i64, {1}, "seqlen");
-            params.push_back(seqlen_p);
-            topk_p = param(ov::element::i64, {1}, "topk");
+            auto topk_p = param(ov::element::i64, {1}, "topk");
             params.push_back(topk_p);
-        }
-        if (c.valid_slots_input) {
-            valid_p = param(ov::element::i64, {1}, "valid_slots");
-            params.push_back(valid_p);
-        }
-        std::shared_ptr<ov::Node> op;
-        const auto H = static_cast<int64_t>(c.num_heads);
-        if (!c.multisource) {
-            op = c.runtime_topk ? std::make_shared<DraftBlockMask>(q, k, mask, seqlen_p, topk_p, H, 1)
-                                : std::make_shared<DraftBlockMask>(q, k, mask, H, c.seqlen, c.topk, 1);
-        } else if (c.valid_slots_input) {
-            op = std::make_shared<DraftBlockMask>(q,
-                                                  k,
-                                                  k_cur,
-                                                  mask,
-                                                  seqlen_p,
-                                                  topk_p,
-                                                  valid_p,
-                                                  H,
-                                                  c.num_slots,
-                                                  1,
-                                                  c.by_channel);
-        } else if (c.runtime_topk) {
-            op = std::make_shared<DraftBlockMask>(q, k, k_cur, mask, seqlen_p, topk_p, H, 1, c.by_channel);
+            topk_in = topk_p;
         } else {
-            op = std::make_shared<DraftBlockMask>(q, k, k_cur, mask, H, c.seqlen, c.topk, 1, c.by_channel);
+            topk_in = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, {static_cast<int64_t>(c.topk)});
         }
+        if (c.runtime_valid_slots) {
+            auto valid_p = param(ov::element::i64, {1}, "valid_slots");
+            params.push_back(valid_p);
+            valid_in = valid_p;
+        } else {
+            valid_in = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, {valid_slots});
+        }
+        const char* layout = !c.compressed ? DraftBlockMask::kLayoutUncompressed
+                             : c.by_channel ? DraftBlockMask::kLayoutU8ByChannel
+                                            : DraftBlockMask::kLayoutU8ByToken;
+        auto op = std::make_shared<DraftBlockMask>(q,
+                                                   k,
+                                                   k_cur,
+                                                   mask,
+                                                   topk_in,
+                                                   valid_in,
+                                                   static_cast<int64_t>(c.num_heads),
+                                                   static_cast<int64_t>(c.num_slots),
+                                                   layout);
         auto compiled = compile(std::make_shared<ov::Model>(ov::OutputVector{op}, params));
 
         // Inference
@@ -505,29 +574,33 @@ protected:
         } else {
             req.set_tensor("k", make_tensor(ov::element::f16, {nk_cache, c.block_s, D}, k_data));
         }
-        if (c.multisource) {
-            req.set_tensor("k_cur", make_tensor(ov::element::f16, {nk_cur, c.block_s, D}, k_cur_data));
-        }
+        req.set_tensor("k_cur", make_tensor(ov::element::f16, {nk_cur, c.block_s, D}, k_cur_data));
         req.set_tensor("local_mask", make_tensor(ov::element::u8, {c.hw, c.hw}, local_mask));
         if (c.runtime_topk) {
-            // The placeholder value is validated but ignored by the kernel (seqlen = Nq / HW), so a consistent value is
-            // set to keep the graph realistic.
-            req.set_tensor("seqlen", make_tensor(ov::element::i64, {1}, std::vector<int64_t>{c.seqlen}));
             req.set_tensor("topk",
                            make_tensor(ov::element::i64, {1}, std::vector<int64_t>{static_cast<int64_t>(c.topk)}));
         }
-        if (c.valid_slots_input) {
-            req.set_tensor("valid_slots", make_tensor(ov::element::i64, {1}, std::vector<int64_t>{c.valid_slots}));
+        if (c.runtime_valid_slots) {
+            req.set_tensor("valid_slots", make_tensor(ov::element::i64, {1}, std::vector<int64_t>{valid_slots}));
+        }
+        if (c.expect_infer_error) {
+            // The provider asserts valid_slots in [0, num_slots] at run time.
+            EXPECT_THROW(req.infer(), ov::Exception) << "valid_slots=" << valid_slots;
+            return;
         }
         req.infer();
+
+        // The mask is computed once: batch 1 regardless of any consumer batch.
+        const auto out_shape = req.get_output_tensor(0).get_shape();
+        ASSERT_EQ(out_shape, (ov::Shape{1, c.num_heads, Nq, Nk}));
 
         // Reference over concat(cache, cur)
         std::vector<ov::float16> k_all = k_data;
         k_all.insert(k_all.end(), k_cur_data.begin(), k_cur_data.end());
         std::vector<char> mask_ref(local_mask.begin(), local_mask.end());
         std::vector<char> ref(c.num_heads * Nq * Nk);
-        const size_t ring = c.valid_slots_input ? nk_cache : 0;
-        const size_t valid_ring = c.valid_slots_input ? static_cast<size_t>(c.valid_slots) * c.windows_per_slot : 0;
+        const size_t ring = nk_cache;
+        const size_t valid_ring = static_cast<size_t>(valid_slots) * c.windows_per_slot;
         ov::op::extension::reference::draft_block_mask<ov::float16>(q_data.data(),
                                                                     k_all.data(),
                                                                     mask_ref.data(),
@@ -628,16 +701,49 @@ TEST_F(BlockSparseAttentionGpu, MultiSourceCausalIsRejected) {
     EXPECT_THROW(compile(make_bsa_model(c)), ov::Exception);
 }
 
-// The op and its reference accept a broadcast block_mask (Bm in {1, B}, Hm in {1, Hkv, Hq}), the GPU kernels only index
-// a dense [B, Hq] mask: the node is reported as unsupported at compile time, so the limit cannot silently change.
-TEST_F(BlockSparseAttentionGpu, BroadcastBlockMaskIsRejected) {
+// The op and its reference accept a broadcast block_mask (Bm in {1, B}, Hm in {1, Hkv, Hq}). The GPU kernels index
+// block_mask as [Bm, Hq] with Bm in {1, B}: a batch-broadcast mask is supported (see the *BroadcastBatchMask* tests),
+// a head-broadcast one is reported as unsupported at compile time, so the limit cannot silently change.
+TEST_F(BlockSparseAttentionGpu, HeadBroadcastBlockMaskIsRejected) {
     for (const bool multisource : {false, true}) {
         BsaCase c;
         c.multisource = multisource;
         c.mask_heads = 1;  // Hm = 1 with Hq = 2
         EXPECT_NO_THROW(make_bsa_model(c)) << "the op itself accepts a broadcast block_mask";
         EXPECT_THROW(compile(make_bsa_model(c)), ov::Exception) << "multisource=" << multisource;
+
+        BsaCase gqa;
+        gqa.multisource = multisource;
+        gqa.Hq = 4;
+        gqa.Hkv = 2;
+        gqa.mask_heads = gqa.Hkv;  // Hm = Hkv != Hq
+        EXPECT_NO_THROW(make_bsa_model(gqa)) << "the op itself accepts a per-KV-head block_mask";
+        EXPECT_THROW(compile(make_bsa_model(gqa)), ov::Exception) << "gqa multisource=" << multisource;
     }
+}
+
+// block_mask of batch 1 (what DraftBlockMask produces) is broadcast across B on the GPU: the result equals the one of
+// the mask replicated to every batch element.
+TEST_F(BlockSparseAttentionGpu, SingleSourceBroadcastBatchMaskMatchesReplicated) {
+    BsaCase c;
+    c.multisource = false;
+    c.B = 2;
+    c.Lq = 256;
+    c.Lk = 256;
+    c.mask_batch = 1;
+    c.mask = {1, 0, 1, 1, 1, 1, 0, 1};  // [Bm=1, Hq=2, 2, 2]
+    expect_batch_broadcast_mask_matches_replicated(c);
+}
+
+TEST_F(BlockSparseAttentionGpu, DualSourceBroadcastBatchMaskMatchesReplicated) {
+    BsaCase c;
+    c.B = 2;
+    c.Lq = 128;
+    c.Lk_cache = 128;
+    c.Lk_cur = 256;
+    c.mask_batch = 1;
+    c.mask = {1, 0, 1, 1, 1, 0};  // [Bm=1, Hq=2, 1, 3]: 1 cache block + 2 cur blocks per head
+    expect_batch_broadcast_mask_matches_replicated(c);
 }
 
 TEST_F(BlockSparseAttentionGpu, SingleSourceDynamicRuntimeScale) {
@@ -886,11 +992,12 @@ TEST_F(BlockSparseAttentionGpu, CacheWriteToPlainHostTensorIsRejected) {
     }
 }
 
-TEST_F(DraftBlockMaskGpu, SingleSourceStatic) {
+// topk and valid_slots are Constants, a fully populated uncompressed ring.
+TEST_F(DraftBlockMaskGpu, StaticConstantTopkAndValidSlots) {
     run(DbmCase{});
 }
 
-TEST_F(DraftBlockMaskGpu, SingleSourceDynamicRuntimeTopk) {
+TEST_F(DraftBlockMaskGpu, DynamicRuntimeTopk) {
     DbmCase c;
     c.dyn_tokens = true;
     c.runtime_topk = true;
@@ -899,17 +1006,22 @@ TEST_F(DraftBlockMaskGpu, SingleSourceDynamicRuntimeTopk) {
 
 TEST_F(DraftBlockMaskGpu, MultiSourceDense) {
     DbmCase c;
-    c.multisource = true;
     c.num_slots = 2;
     c.windows_per_slot = 6;
     run(c);
 }
 
+TEST_F(DraftBlockMaskGpu, UncompressedRuntimeValidSlots) {
+    DbmCase c;
+    c.runtime_valid_slots = true;
+    c.valid_slots = 1;  // one of three ring slots holds history
+    run(c);
+}
+
 TEST_F(DraftBlockMaskGpu, MultiSourceInt8ValidSlots) {
     DbmCase c;
-    c.multisource = true;
     c.runtime_topk = true;
-    c.valid_slots_input = true;
+    c.runtime_valid_slots = true;
     c.valid_slots = 3;
     c.compressed = true;
     c.dyn_tokens = true;
@@ -918,20 +1030,36 @@ TEST_F(DraftBlockMaskGpu, MultiSourceInt8ValidSlots) {
 
 TEST_F(DraftBlockMaskGpu, MultiSourceInt8ValidSlotsZero) {
     DbmCase c;
-    c.multisource = true;
     c.runtime_topk = true;
-    c.valid_slots_input = true;
+    c.runtime_valid_slots = true;
     c.valid_slots = 0;  // warm-up: the cache pooling stage is skipped
     c.compressed = true;
     c.dyn_tokens = true;
     run(c);
 }
 
+// valid_slots is a runtime value: the provider rejects one outside [0, num_slots] at infer time, a value inside the
+// range (the bounds included) succeeds.
+TEST_F(DraftBlockMaskGpu, ValidSlotsOutOfRangeThrowsAtInfer) {
+    DbmCase base;
+    base.runtime_valid_slots = true;
+    for (const int64_t v : {int64_t{-1}, static_cast<int64_t>(base.num_slots) + 1}) {
+        DbmCase c = base;
+        c.valid_slots = v;
+        c.expect_infer_error = true;
+        run(c);
+    }
+    for (const int64_t v : {int64_t{0}, int64_t{1}, static_cast<int64_t>(base.num_slots)}) {
+        DbmCase c = base;
+        c.valid_slots = v;
+        EXPECT_NO_THROW(run(c)) << "valid_slots=" << v;
+    }
+}
+
 TEST_F(DraftBlockMaskGpu, MultiSourceInt8ByChannelValidSlots) {
     DbmCase c;
-    c.multisource = true;
     c.runtime_topk = true;
-    c.valid_slots_input = true;
+    c.runtime_valid_slots = true;
     c.compressed = true;
     c.by_channel = true;
     c.block_s = 16;
@@ -943,4 +1071,221 @@ TEST_F(DraftBlockMaskGpu, MultiSourceInt8ByChannelValidSlots) {
     c.topk = 2;
     c.dyn_tokens = true;
     run(c);
+}
+
+// ------------------------------------------------------------------------------------------------------------------
+// PyTorch golden fixtures (src/extension/tools/generate_flashvsr_golden.py -> flashvsr_pytorch_golden.hpp)
+// ------------------------------------------------------------------------------------------------------------------
+
+namespace {
+
+namespace golden = ov::extension::test::golden;
+
+struct GoldenMetrics {
+    double cosine;
+    double mean_abs;
+    double max_abs;
+};
+
+template <size_t N>
+std::vector<ov::float16> golden_f16(const uint16_t (&bits)[N]) {
+    std::vector<ov::float16> v(N);
+    for (size_t i = 0; i < N; i++) {
+        v[i] = ov::float16::from_bits(bits[i]);
+    }
+    return v;
+}
+
+template <size_t N>
+std::vector<uint8_t> golden_u8(const uint8_t (&data)[N]) {
+    return std::vector<uint8_t>(data, data + N);
+}
+
+// out: f16 device result, ref: float PyTorch result.
+template <size_t N>
+GoldenMetrics golden_metrics(const ov::Tensor& out, const float (&ref)[N]) {
+    GoldenMetrics m{0.0, 0.0, 0.0};
+    if (out.get_size() != N || out.get_element_type() != ov::element::f16) {
+        ADD_FAILURE() << "unexpected output size " << out.get_size() << " or type " << out.get_element_type();
+        return m;
+    }
+    const auto* o = out.data<const ov::float16>();
+    double dot = 0.0, na = 0.0, nb = 0.0, sum_abs = 0.0;
+    for (size_t i = 0; i < N; i++) {
+        const double a = static_cast<double>(static_cast<float>(o[i]));
+        const double b = static_cast<double>(ref[i]);
+        dot += a * b;
+        na += a * a;
+        nb += b * b;
+        const double d = std::abs(a - b);
+        sum_abs += d;
+        m.max_abs = std::max(m.max_abs, d);
+    }
+    m.cosine = dot / (std::sqrt(na) * std::sqrt(nb) + 1e-30);
+    m.mean_abs = sum_abs / static_cast<double>(N);
+    return m;
+}
+
+void print_golden_metrics(const std::string& name, const GoldenMetrics& m) {
+    std::cout << "[golden] " << name << ": cosine=" << m.cosine << " mean_abs=" << m.mean_abs
+              << " max_abs=" << m.max_abs << std::endl;
+}
+
+void expect_golden_metrics(const GoldenMetrics& m) {
+    EXPECT_GE(m.cosine, 0.999);
+    EXPECT_LE(m.mean_abs, 1e-2);
+    EXPECT_LE(m.max_abs, 5e-2);
+}
+
+BsaCase golden_cache_write_case(bool by_channel) {
+    BsaCase c;
+    c.B = 1;
+    c.Lq = 128;
+    c.Lk_cache = 256;
+    c.Lk_cur = 128;
+    c.Hq = 1;
+    c.Hkv = 1;
+    c.E = 64;
+    c.block = 128;
+    c.compressed = true;
+    c.by_channel = by_channel;
+    c.write_indices = {0};
+    return c;
+}
+
+// Two consecutive chunks on the same persistent int8 cache RemoteTensors (INOUT arguments).
+void run_golden_cache_write_two_chunk(ov::CompiledModel& compiled, bool by_channel) {
+    const auto c = golden_cache_write_case(by_channel);
+    const auto k0 = golden_f16(golden::kCwCacheK0);
+    const auto v0 = golden_f16(golden::kCwCacheV0);
+    const auto k_packed = by_channel ? quantize_cache_packed_by_channel(k0, c.Lk_cache, c.Hkv, c.E)
+                                     : quantize_cache_packed(k0, c.Lk_cache, c.Hkv, c.E);
+    const auto v_packed = quantize_cache_packed(v0, c.Lk_cache, c.Hkv, c.E);
+    const size_t k_last =
+        static_cast<size_t>(BlockSparseAttentionWithCacheWrite::get_packed_cache_last_dim(c.E, true, by_channel));
+    const size_t v_last =
+        static_cast<size_t>(BlockSparseAttentionWithCacheWrite::get_packed_cache_last_dim(c.E, true, false));
+    const ov::Shape k_shape{c.B, c.Lk_cache, c.Hkv, k_last}, v_shape{c.B, c.Lk_cache, c.Hkv, v_last};
+
+    auto context = compiled.get_context();
+    auto k_dev = context.create_tensor(ov::element::u8, k_shape);
+    auto v_dev = context.create_tensor(ov::element::u8, v_shape);
+    k_dev.copy_from(make_tensor(ov::element::u8, k_shape, k_packed));
+    v_dev.copy_from(make_tensor(ov::element::u8, v_shape, v_packed));
+
+    auto req = compiled.create_infer_request();
+    req.set_tensor("k_cache", k_dev);
+    req.set_tensor("v_cache", v_dev);
+
+    const size_t nkb = ceil_div(c.Lk_cache, c.block) + ceil_div(c.Lk_cur, c.block);
+    const ov::Shape cur_shape{c.B, c.Lk_cur, c.Hkv, c.E};
+    const auto run_chunk = [&](const std::vector<ov::float16>& q,
+                               const std::vector<ov::float16>& k_cur,
+                               const std::vector<ov::float16>& v_cur,
+                               const std::vector<uint8_t>& mask,
+                               int32_t write_index) {
+        const std::vector<int32_t> wi{write_index};
+        req.set_tensor("q", make_tensor(ov::element::f16, {c.B, c.Lq, c.Hq, c.E}, q));
+        req.set_tensor("k_cur", make_tensor(ov::element::f16, cur_shape, k_cur));
+        req.set_tensor("v_cur", make_tensor(ov::element::f16, cur_shape, v_cur));
+        req.set_tensor("mask", make_tensor(ov::element::u8, {c.B, c.Hq, ceil_div(c.Lq, c.block), nkb}, mask));
+        req.set_tensor("write_indices", make_tensor(ov::element::i32, {wi.size()}, wi));
+        req.infer();
+    };
+
+    run_chunk(golden_f16(golden::kCwQ1),
+              golden_f16(golden::kCwKCur1),
+              golden_f16(golden::kCwVCur1),
+              golden_u8(golden::kCwMask1),
+              0);
+    const auto m1 = golden_metrics(req.get_output_tensor(0), golden::kCwOut1);
+
+    run_chunk(golden_f16(golden::kCwQ2),
+              golden_f16(golden::kCwKCur2),
+              golden_f16(golden::kCwVCur2),
+              golden_u8(golden::kCwMask2),
+              1);
+    const auto m2 = golden_metrics(req.get_output_tensor(0), golden::kCwOut2);
+
+    const std::string tag = by_channel ? "CacheWrite int8 by_channel" : "CacheWrite int8 by_token";
+    print_golden_metrics(tag + " chunk1", m1);
+    print_golden_metrics(tag + " chunk2", m2);
+    expect_golden_metrics(m1);
+    expect_golden_metrics(m2);
+    EXPECT_LE(m2.mean_abs, std::max(2.0 * m1.mean_abs, 1e-3)) << "chunk 2 error grows beyond 2x chunk 1";
+}
+
+}  // namespace
+
+TEST_F(FlashVsrOpsGpu, PyTorchGolden_BlockSparseAttentionFp16) {
+    BsaCase c;
+    c.multisource = false;
+    c.B = 1;
+    c.Lq = 128;
+    c.Lk = 256;
+    c.Hq = 1;
+    c.Hkv = 1;
+    c.E = 64;
+    c.block = 128;
+    auto compiled = compile(make_bsa_model(c));
+    auto req = compiled.create_infer_request();
+    req.set_tensor("q", make_tensor(ov::element::f16, {c.B, c.Lq, c.Hq, c.E}, golden_f16(golden::kBsaFp16Q)));
+    req.set_tensor("k", make_tensor(ov::element::f16, {c.B, c.Lk, c.Hkv, c.E}, golden_f16(golden::kBsaFp16K)));
+    req.set_tensor("v", make_tensor(ov::element::f16, {c.B, c.Lk, c.Hkv, c.E}, golden_f16(golden::kBsaFp16V)));
+    req.set_tensor("mask",
+                   make_tensor(ov::element::u8,
+                               {c.B, c.Hq, ceil_div(c.Lq, c.block), ceil_div(c.Lk, c.block)},
+                               golden_u8(golden::kBsaFp16Mask)));
+    req.infer();
+    const auto m = golden_metrics(req.get_output_tensor(0), golden::kBsaFp16Out);
+    print_golden_metrics("BlockSparseAttention fp16", m);
+    expect_golden_metrics(m);
+}
+
+TEST_F(FlashVsrOpsGpu, PyTorchGolden_CacheWriteInt8ByTokenTwoChunkStreaming) {
+    auto compiled = compile(make_bsa_model(golden_cache_write_case(false)));
+    ASSERT_NO_FATAL_FAILURE(run_golden_cache_write_two_chunk(compiled, false));
+}
+
+TEST_F(FlashVsrOpsGpu, PyTorchGolden_CacheWriteInt8ByChannelTwoChunkStreaming) {
+    auto compiled = compile(make_bsa_model(golden_cache_write_case(true)));
+    ASSERT_NO_FATAL_FAILURE(run_golden_cache_write_two_chunk(compiled, true));
+}
+
+TEST_F(FlashVsrOpsGpu, PyTorchGolden_DraftBlockMaskDualSourceValidSlots) {
+    constexpr size_t H = 2, hd = 64, D = H * hd, block_s = 8, Nq = 4, Nk_ring = 8, Nk_cur = 4, HW = 2;
+    constexpr size_t Nk = Nk_ring + Nk_cur;
+    constexpr int64_t num_slots = 4, valid_slots = 2, topk = 3;
+
+    auto q = param(ov::element::f16, {Nq, block_s, D}, "q");
+    auto k = param(ov::element::f16, {Nk_ring, block_s, D}, "k");
+    auto k_cur = param(ov::element::f16, {Nk_cur, block_s, D}, "k_cur");
+    auto mask = param(ov::element::u8, {HW, HW}, "local_mask");
+    auto topk_in = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, {topk});
+    auto valid_in = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, {valid_slots});
+    auto op = std::make_shared<DraftBlockMask>(q,
+                                               k,
+                                               k_cur,
+                                               mask,
+                                               topk_in,
+                                               valid_in,
+                                               static_cast<int64_t>(H),
+                                               num_slots,
+                                               DraftBlockMask::kLayoutUncompressed);
+    auto compiled = compile(std::make_shared<ov::Model>(ov::OutputVector{op}, ov::ParameterVector{q, k, k_cur, mask}));
+
+    auto req = compiled.create_infer_request();
+    req.set_tensor("q", make_tensor(ov::element::f16, {Nq, block_s, D}, golden_f16(golden::kDbmQ)));
+    req.set_tensor("k", make_tensor(ov::element::f16, {Nk_ring, block_s, D}, golden_f16(golden::kDbmKRing)));
+    req.set_tensor("k_cur", make_tensor(ov::element::f16, {Nk_cur, block_s, D}, golden_f16(golden::kDbmKCur)));
+    req.set_tensor("local_mask", make_tensor(ov::element::u8, {HW, HW}, golden_u8(golden::kDbmLocalMask)));
+    req.infer();
+
+    const auto out = req.get_output_tensor(0);
+    ASSERT_EQ(out.get_shape(), (ov::Shape{1, H, Nq, Nk}));
+    ASSERT_EQ(out.get_byte_size(), sizeof(golden::kDbmExpectedMask));
+    const auto* o = static_cast<const uint8_t*>(out.data());
+    for (size_t i = 0; i < sizeof(golden::kDbmExpectedMask); i++) {
+        ASSERT_EQ(static_cast<int>(o[i]), static_cast<int>(golden::kDbmExpectedMask[i])) << "index " << i;
+    }
 }

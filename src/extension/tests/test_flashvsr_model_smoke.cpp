@@ -2,9 +2,16 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-// Opt-in acceptance smoke: the FlashVSR dit IR exported by the fork (legacy BlockSparseAttention with
-// write_to_cache=true, upgraded to BlockSparseAttentionWithCacheWrite, and DraftBlockMask with version="extension") is read and compiled on GPU by a public OpenVINO + this runtime extension, and the
-// compiled blob is imported back from the model cache.
+// Opt-in acceptance smoke: the FlashVSR dit IR exported by the fork (legacy "extension" BlockSparseAttention with
+// write_to_cache=true, upgraded to ve1::BlockSparseAttentionWithCacheWrite, and legacy DraftBlockMask with
+// version="extension", upgraded to the fixed 6-input ve1::DraftBlockMask) is read and compiled on GPU by a public
+// OpenVINO + this runtime extension, and the compiled blob is imported back from the model cache.
+// Legacy BlockSparseAttention without write_to_cache would be read as ve1::BlockSparseAttention (4/5 inputs) or
+// ve1::DualSourceBlockSparseAttention (6/7 inputs with a float scale); the dit IR is not expected to contain any, they
+// are only counted for information.
+// Note: the IR deserializer addresses node->input(index) per XML <input><port>, so a legacy DraftBlockMask layer with
+// more input ports than the upgraded node (the old 6/7-input forms with a `seqlen` input) can fail at read time with an
+// "index out of range" error.
 // Enable with OV_EXT_FLASHVSR_IR_DIR=<dir containing dit.xml / dit.bin>.
 
 #include <gtest/gtest.h>
@@ -42,12 +49,16 @@ TEST(FlashVsrModelSmoke, DitReadCompileAndCache) {
         ov::Core core;
         core.add_extension(extension_library());
         auto model = core.read_model(xml.string());
-        size_t bsa = 0, dbm = 0;
+        size_t bsa = 0, dbm = 0, bsa_single = 0, bsa_dual = 0;
         for (const auto& op : model->get_ordered_ops()) {
             const std::string type = op->get_type_name();
             bsa += type == "BlockSparseAttentionWithCacheWrite";
             dbm += type == "DraftBlockMask";
+            bsa_single += type == "BlockSparseAttention";
+            bsa_dual += type == "DualSourceBlockSparseAttention";
         }
+        std::cout << "[ INFO     ] pass " << pass << ": BlockSparseAttention=" << bsa_single
+                  << ", DualSourceBlockSparseAttention=" << bsa_dual << std::endl;
         EXPECT_EQ(bsa, 30u);
         EXPECT_EQ(dbm, 30u);
 

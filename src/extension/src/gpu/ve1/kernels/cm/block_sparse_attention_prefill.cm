@@ -53,6 +53,11 @@ namespace KERNEL_NAME {
 #ifndef KV_CACHE_COMPRESSION
 #define KV_CACHE_COMPRESSION 0
 #endif
+// Batch dimension Bm of block_mask (JIT constant of the provider): 1 broadcasts one mask across the batch, any other
+// value is a dense per-batch mask (Bm == B).
+#ifndef MASK_BATCH
+#define MASK_BATCH 0
+#endif
 
 _GENX_MAIN_ void KERNEL_NAME(
     half* query [[type("svmptr_t")]],
@@ -102,6 +107,7 @@ _GENX_MAIN_ void KERNEL_NAME(
 
     auto bh = cm_group_id(1);           // 0 .. batch*num_heads-1
     auto b = bh / num_heads;
+    auto b_mask = (MASK_BATCH == 1) ? 0 : b;  // block_mask batch index (broadcast when Bm == 1)
     auto h = bh % num_heads;
     auto hkv = h / group_size;
 
@@ -184,7 +190,7 @@ _GENX_MAIN_ void KERNEL_NAME(
     if (sparse_block_mask) {
         int q_block = q_start / SPARSE_BLOCK_SIZE;
         if (q_block < num_q_blocks) {
-            uint mask_row_off = (uint)((b * num_heads + h) * num_q_blocks + q_block) * (uint)num_k_blocks;
+            uint mask_row_off = (uint)((b_mask * num_heads + h) * num_q_blocks + q_block) * (uint)num_k_blocks;
             sparse_mask_ptr = reinterpret_cast<svmptr_t>((bool*)sparse_block_mask + mask_row_off);
         }
     }
@@ -262,11 +268,11 @@ _GENX_MAIN_ void KERNEL_NAME(
         int wg_q_block_lo = wg_id * (wg_seq_len / SPARSE_BLOCK_SIZE);
         int wg_q_block_hi = wg_q_block_lo + 1;
         if (wg_q_block_lo < num_q_blocks) {
-            uint off_lo = (uint)((b * num_heads + h) * num_q_blocks + wg_q_block_lo) * (uint)num_k_blocks;
+            uint off_lo = (uint)((b_mask * num_heads + h) * num_q_blocks + wg_q_block_lo) * (uint)num_k_blocks;
             sparse_mask_wg_lo_ptr = reinterpret_cast<svmptr_t>((bool*)sparse_block_mask + off_lo);
         }
         if (wg_q_block_hi < num_q_blocks) {
-            uint off_hi = (uint)((b * num_heads + h) * num_q_blocks + wg_q_block_hi) * (uint)num_k_blocks;
+            uint off_hi = (uint)((b_mask * num_heads + h) * num_q_blocks + wg_q_block_hi) * (uint)num_k_blocks;
             sparse_mask_wg_hi_ptr = reinterpret_cast<svmptr_t>((bool*)sparse_block_mask + off_hi);
         }
     }

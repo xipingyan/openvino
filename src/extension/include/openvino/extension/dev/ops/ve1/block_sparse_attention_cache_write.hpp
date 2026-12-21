@@ -13,11 +13,12 @@ namespace ov::op::extension::ve1 {
 /// \brief Block-sparse (dual-source) attention fused with the KV-cache write-back, as used by
 ///        FlashVSR's streaming decode path.
 ///
-/// This is the write-back half of the attention op, split out of `BlockSparseAttention` so that both
-/// classes have a fixed, non-overloaded input arity (see `docs/ops/block_sparse_attention.md`,
-/// R31-6). It computes attention over `concat(key_cache, key_cur)` / `concat(value_cache,
-/// value_cur)` exactly like the dual-source `BlockSparseAttention`, and additionally scatters
-/// `key_cur`/`value_cur` into the physical buffers of `key_cache`/`value_cache` at `write_indices`.
+/// This is the write-back form of the attention ops, a separate class so that every attention op has a fixed,
+/// non-overloaded input arity (see `docs/ops/block_sparse_attention.md`). It computes attention over
+/// `concat(key_cache, key_cur)` / `concat(value_cache, value_cur)` exactly like
+/// `DualSourceBlockSparseAttention`, and additionally scatters `key_cur`/`value_cur` into the physical buffers of
+/// `key_cache`/`value_cache` at `write_indices`. It is the only attention op that supports an int8 compressed cache
+/// (`u8` `key_cache`/`value_cache`, see `key_cache_by_channel`).
 ///
 /// `key_cache`/`value_cache` are therefore *both* an attention read source and an in-place write
 /// target (like `PagedAttention`'s `key_cache`/`value_cache`): on GPU each of them is declared
@@ -25,14 +26,14 @@ namespace ov::op::extension::ve1 {
 /// model must bind them to `Parameter`s backed by device tensors. The whole cache is always passed
 /// (never sliced); the amount of valid history is given to `DraftBlockMask` through `valid_slots`.
 ///
-/// Inputs (fixed arity, in order; `scale` is optional -- see `has_scale()`):
+/// Inputs (fixed arity of 8, in order):
 ///   0 query          [B, Lq, Hq, E]
 ///   1 key_cache      [B, Lk_cache, Hkv, E]          (INOUT)
 ///   2 value_cache    [B, Lk_cache, Hkv, Ev]         (INOUT)
 ///   3 key_cur        [B, Lk_cur, Hkv, E]
 ///   4 value_cur      [B, Lk_cur, Hkv, Ev]
-///   5 block_mask     [Bm, Hm, num_q_blocks, num_kv_blocks_cache + num_kv_blocks_cur]
-///   6 scale          scalar, overrides the `1/sqrt(E)` default          (only when has_scale())
+///   5 block_mask     [Bm, Hm, num_q_blocks, num_kv_blocks_cache + num_kv_blocks_cur], `Bm` in {1, B}
+///   6 scale          scalar softmax scale (mandatory)
 ///   7 write_indices  [n_new] i32/i64 slot ids into key_cache/value_cache's leading axis
 ///
 /// \ingroup ov_ops_cpp_api
@@ -49,36 +50,21 @@ public:
         VALUE_CUR = 4,
         BLOCK_MASK = 5,
         SCALE = 6,
-        WRITE_INDICES = 6,  // 7 inputs: without `scale`; 8 inputs: WRITE_INDICES == 7
+        WRITE_INDICES = 7,
     };
 
-    /// \brief Number of inputs without `scale` / with `scale`.
-    static constexpr size_t kInputsNoScale = 7;
-    static constexpr size_t kInputsWithScale = 8;
+    /// \brief Number of inputs.
+    static constexpr size_t kInputs = 8;
 
     BlockSparseAttentionWithCacheWrite() = default;
 
-    /// \brief Constructs the op without an explicit scale input (defaults to `1/sqrt(E)`).
+    /// \brief Constructs the op.
     ///
+    /// \param scale          Scalar softmax scale.
     /// \param write_indices  1-D int32/int64 slot ids into `key_cache`/`value_cache`'s leading
     ///                       (cache-slot) axis, shape `[n_new]` -- `n_new` must equal `key_cur`/
     ///                       `value_cur`'s own leading-axis group count (callers compute wrapped slot
     ///                       indices upstream).
-    BlockSparseAttentionWithCacheWrite(const Output<Node>& query,
-                                       const Output<Node>& key_cache,
-                                       const Output<Node>& value_cache,
-                                       const Output<Node>& key_cur,
-                                       const Output<Node>& value_cur,
-                                       const Output<Node>& block_mask,
-                                       const Output<Node>& write_indices,
-                                       int64_t block_size_q,
-                                       int64_t block_size_kv,
-                                       bool causal = false,
-                                       bool key_cache_by_channel = false);
-
-    /// \brief Constructs the op with an explicit scale input.
-    ///
-    /// \param scale  Scalar softmax scale, overrides the `1/sqrt(E)` default.
     BlockSparseAttentionWithCacheWrite(const Output<Node>& query,
                                        const Output<Node>& key_cache,
                                        const Output<Node>& value_cache,
@@ -109,14 +95,6 @@ public:
     int64_t get_block_size_kv() const {
         return m_block_size_kv;
     }
-    /// \brief True for the 8-input form (explicit `scale` input at index 6).
-    bool has_scale() const {
-        return get_input_size() == kInputsWithScale;
-    }
-    /// \brief Index of the `write_indices` input (`6` without `scale`, `7` with it).
-    size_t write_indices_idx() const {
-        return get_input_size() - 1;
-    }
     /// \brief True selects BY_CHANNEL int8 quantization for `key_cache` (PagedAttention's
     ///        `is_key_by_channel` convention); false (default) selects BY_TOKEN. Only meaningful
     ///        when `key_cache`/`value_cache` are `u8`.
@@ -125,8 +103,11 @@ public:
     }
 
     /// \brief Computes the PHYSICAL (packed) `u8` last-dimension width of a `key_cache`/
-    ///        `value_cache` buffer for a given LOGICAL head size under int8 KV-cache compression;
-    ///        see `BlockSparseAttention::get_packed_cache_last_dim()` (the single source of truth).
+    ///        `value_cache` buffer for a given LOGICAL head size (E/Ev) under int8 KV-cache
+    ///        compression -- the inverse of validate_and_infer_types()'s physical -> logical
+    ///        computation, kept here as the single source of truth for the packing-width formula so
+    ///        callers building `key_cache`/`value_cache` Parameters never need to know the
+    ///        underlying packing constants themselves.
     static int64_t get_packed_cache_last_dim(int64_t head_dim, bool compressed, bool by_channel);
 
 private:

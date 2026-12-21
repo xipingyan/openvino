@@ -2,11 +2,13 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-// L1: ve1::BlockSparseAttention / ve1::DraftBlockMask shape inference, attribute IR round trip and the read-only
-// "extension" alias used by IRs exported with the FlashVSR fork. No device required.
+// L1: ve1::BlockSparseAttention / ve1::DualSourceBlockSparseAttention / ve1::BlockSparseAttentionWithCacheWrite /
+// ve1::DraftBlockMask shape inference, reference evaluation, attribute IR round trip and the legacy "extension"
+// version readers used by IRs exported with the FlashVSR fork. No device required.
 
 #include <gtest/gtest.h>
 
+#include <cmath>
 #include <cstring>
 #include <regex>
 
@@ -15,6 +17,8 @@
 #include "openvino/extension/dev/ops/ve1/block_sparse_attention.hpp"
 #include "openvino/extension/dev/ops/ve1/block_sparse_attention_cache_write.hpp"
 #include "openvino/extension/dev/ops/ve1/draft_block_mask.hpp"
+#include "openvino/extension/dev/ops/ve1/dual_source_block_sparse_attention.hpp"
+#include "openvino/op/constant.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/runtime/core.hpp"
 #include "ov_ops/rms.hpp"
@@ -27,12 +31,61 @@ using ov::PartialShape;
 using ov::op::extension::ve1::BlockSparseAttention;
 using ov::op::extension::ve1::BlockSparseAttentionWithCacheWrite;
 using ov::op::extension::ve1::DraftBlockMask;
+using ov::op::extension::ve1::DualSourceBlockSparseAttention;
 namespace element = ov::element;
 
 namespace {
 
 std::shared_ptr<ov::op::v0::Parameter> P(element::Type et, PartialShape shape) {
     return std::make_shared<ov::op::v0::Parameter>(et, std::move(shape));
+}
+
+// Scalar softmax scale of the attention ops (mandatory fifth/seventh/seventh input).
+std::shared_ptr<ov::op::v0::Parameter> S(element::Type et = element::f16) {
+    return P(et, PartialShape{});
+}
+
+// Deterministic pseudo-random f32 data in [-1, 1).
+std::vector<float> random_f32(size_t n, uint32_t seed) {
+    std::vector<float> v(n);
+    uint32_t state = seed * 2654435761u + 12345u;
+    for (auto& x : v) {
+        state = state * 1664525u + 1013904223u;
+        x = static_cast<float>((state >> 8) & 0xFFFF) / 32768.0f - 1.0f;
+    }
+    return v;
+}
+
+ov::Tensor make_tensor(element::Type et, const ov::Shape& shape, const std::vector<float>& data) {
+    ov::Tensor t(et, shape);
+    OPENVINO_ASSERT(et == element::f32 && t.get_size() == data.size());
+    std::memcpy(t.data(), data.data(), data.size() * sizeof(float));
+    return t;
+}
+
+ov::Tensor make_bool_tensor(const ov::Shape& shape, const std::vector<char>& data) {
+    ov::Tensor t(element::boolean, shape);
+    OPENVINO_ASSERT(t.get_size() == data.size());
+    std::memcpy(t.data(), data.data(), data.size());
+    return t;
+}
+
+ov::Tensor make_i64_scalar(int64_t value) {
+    ov::Tensor t(element::i64, ov::Shape{});
+    *t.data<int64_t>() = value;
+    return t;
+}
+
+ov::Tensor make_f32_scalar(float value) {
+    ov::Tensor t(element::f32, ov::Shape{});
+    *t.data<float>() = value;
+    return t;
+}
+
+// Copies `count` rows of `row_elems` floats starting at `first_row` of a row-major f32 tensor.
+std::vector<float> slice_rows(const ov::Tensor& t, size_t first_row, size_t count, size_t row_elems) {
+    const float* p = t.data<const float>() + first_row * row_elems;
+    return std::vector<float>(p, p + count * row_elems);
 }
 
 template <class F>
@@ -51,14 +104,16 @@ void expect_validation_error(F&& f, const std::string& substr) {
 // BlockSparseAttention
 // ---------------------------------------------------------------------------------------------------------------
 
-TEST(BlockSparseAttentionOp, StaticShapes4Input) {
+TEST(BlockSparseAttentionOp, StaticShapes) {
     auto op = std::make_shared<BlockSparseAttention>(P(element::f16, {1, 256, 8, 64}),
                                                      P(element::f16, {1, 256, 2, 64}),
                                                      P(element::f16, {1, 256, 2, 64}),
                                                      P(element::boolean, {1, 1, 2, 2}),
+                                                     S(),
                                                      128,
                                                      128);
     EXPECT_EQ(op->get_type_info().version_id, std::string("ve1"));
+    EXPECT_EQ(op->get_input_size(), BlockSparseAttention::kInputs);
     EXPECT_EQ(op->get_output_element_type(0), element::f16);
     EXPECT_EQ(op->get_output_partial_shape(0), (PartialShape{1, 256, 8, 64}));
     EXPECT_FALSE(op->get_causal());
@@ -69,6 +124,7 @@ TEST(BlockSparseAttentionOp, U8MaskEvAndBroadcastMaskBatch) {
                                                      P(element::f16, {4, 128, 2, 64}),
                                                      P(element::f16, {4, 128, 2, 96}),
                                                      P(element::u8, {1, 1, 1, 1}),
+                                                     S(),
                                                      128,
                                                      128);
     EXPECT_EQ(op->get_output_partial_shape(0), (PartialShape{4, 128, 2, 96}));
@@ -79,6 +135,7 @@ TEST(BlockSparseAttentionOp, TailBlockAccepted) {
                                                      P(element::f16, {1, 200, 2, 64}),
                                                      P(element::f16, {1, 200, 2, 64}),
                                                      P(element::boolean, {1, 1, 2, 2}),
+                                                     S(),
                                                      128,
                                                      128);
     EXPECT_EQ(op->get_output_partial_shape(0), (PartialShape{1, 200, 2, 64}));
@@ -92,6 +149,7 @@ TEST(BlockSparseAttentionOp, ValidationErrors) {
                                  P(element::f16, {1, 128, 2, 64}),
                                  P(element::f16, {1, 128, 2, 64}),
                                  mask,
+                                 S(),
                                  128,
                                  128);
         },
@@ -102,6 +160,7 @@ TEST(BlockSparseAttentionOp, ValidationErrors) {
                                  P(element::f16, {1, 128, 2, 64}),
                                  P(element::f16, {4, 128, 2, 64}),
                                  P(element::boolean, {4, 1, 1, 1}),
+                                 S(),
                                  128,
                                  128);
         },
@@ -112,6 +171,7 @@ TEST(BlockSparseAttentionOp, ValidationErrors) {
                                  P(element::f16, {4, 128, 2, 64}),
                                  P(element::f16, {4, 128, 2, 64}),
                                  P(element::boolean, {2, 1, 1, 1}),
+                                 S(),
                                  128,
                                  128);
         },
@@ -122,6 +182,7 @@ TEST(BlockSparseAttentionOp, ValidationErrors) {
                                  P(element::f16, {1, 200, 2, 64}),
                                  P(element::f16, {1, 200, 2, 64}),
                                  P(element::boolean, {1, 1, 1, 2}),
+                                 S(),
                                  128,
                                  128);
         },
@@ -132,6 +193,7 @@ TEST(BlockSparseAttentionOp, ValidationErrors) {
                                  P(element::i32, {1, 128, 2, 64}),
                                  P(element::i32, {1, 128, 2, 64}),
                                  mask,
+                                 S(element::i32),
                                  128,
                                  128);
         },
@@ -142,10 +204,47 @@ TEST(BlockSparseAttentionOp, ValidationErrors) {
                                  P(element::f16, {1, 128, 2, 64}),
                                  P(element::f16, {1, 128, 2, 64}),
                                  mask,
+                                 S(),
                                  0,
                                  128);
         },
         "block_size_q must be positive");
+    // The scale is a scalar of the compute type.
+    expect_validation_error(
+        [&] {
+            BlockSparseAttention(P(element::f16, {1, 128, 2, 64}),
+                                 P(element::f16, {1, 128, 2, 64}),
+                                 P(element::f16, {1, 128, 2, 64}),
+                                 mask,
+                                 P(element::f16, {1}),
+                                 128,
+                                 128);
+        },
+        "Rank of `scale` input");
+    expect_validation_error(
+        [&] {
+            BlockSparseAttention(P(element::f16, {1, 128, 2, 64}),
+                                 P(element::f16, {1, 128, 2, 64}),
+                                 P(element::f16, {1, 128, 2, 64}),
+                                 mask,
+                                 S(element::f32),
+                                 128,
+                                 128);
+        },
+        "Mixed input types");
+}
+
+// The arity is fixed: a node cloned onto a different input count is rejected (the dual-source forms are separate ops).
+TEST(BlockSparseAttentionOp, FixedArityIsEnforced) {
+    auto op = std::make_shared<BlockSparseAttention>(P(element::f16, {1, 128, 2, 64}),
+                                                     P(element::f16, {1, 128, 2, 64}),
+                                                     P(element::f16, {1, 128, 2, 64}),
+                                                     P(element::boolean, {1, 2, 1, 1}),
+                                                     S(),
+                                                     128,
+                                                     128);
+    ov::OutputVector too_few{op->input_value(0), op->input_value(1), op->input_value(2), op->input_value(3)};
+    EXPECT_THROW(op->clone_with_new_inputs(too_few), ov::Exception);
 }
 
 TEST(BlockSparseAttentionOp, DynamicWithScaleAndClone) {
@@ -161,12 +260,12 @@ TEST(BlockSparseAttentionOp, DynamicWithScaleAndClone) {
     EXPECT_EQ(cloned->get_input_size(), 5u);
 }
 
-// FlashVSR form: int8 by-channel K cache, by-token V cache, fused write-back (7 inputs, no scale).
-// R31-6: the write-back is its own op class with a fixed arity, so 7 inputs is not ambiguous any more.
+// FlashVSR form: int8 by-channel K cache, by-token V cache, fused write-back (8 inputs, scale mandatory).
+// The write-back is its own op class with a fixed arity; the packing-width formula lives on this class only.
 TEST(BlockSparseAttentionWithCacheWriteOp, MultiSourceInt8WriteBack) {
     const int64_t E = 128;
-    const auto k_last = BlockSparseAttention::get_packed_cache_last_dim(E, true, true);
-    const auto v_last = BlockSparseAttention::get_packed_cache_last_dim(E, true, false);
+    const auto k_last = BlockSparseAttentionWithCacheWrite::get_packed_cache_last_dim(E, true, true);
+    const auto v_last = BlockSparseAttentionWithCacheWrite::get_packed_cache_last_dim(E, true, false);
     EXPECT_EQ(k_last, 160);
     EXPECT_EQ(v_last, 132);
     auto op = std::make_shared<BlockSparseAttentionWithCacheWrite>(P(element::f16, {1, -1, 12, E}),
@@ -175,13 +274,14 @@ TEST(BlockSparseAttentionWithCacheWriteOp, MultiSourceInt8WriteBack) {
                                                                    P(element::f16, {1, -1, 12, E}),
                                                                    P(element::f16, {1, -1, 12, E}),
                                                                    P(element::boolean, {1, 12, -1, -1}),
+                                                                   S(),
                                                                    P(element::i64, {-1}),
                                                                    128,
                                                                    128,
                                                                    false,
                                                                    true);
-    EXPECT_EQ(op->get_input_size(), 7u);
-    EXPECT_FALSE(op->has_scale());
+    EXPECT_EQ(op->get_input_size(), BlockSparseAttentionWithCacheWrite::kInputs);
+    EXPECT_EQ(op->get_input_size(), 8u);
     EXPECT_EQ(op->get_output_partial_shape(0), (PartialShape{1, -1, 12, E}));
     auto cloned = ov::as_type_ptr<BlockSparseAttentionWithCacheWrite>(op->clone_with_new_inputs(op->input_values()));
     ASSERT_NE(cloned, nullptr);
@@ -192,47 +292,40 @@ TEST(BlockSparseAttentionWithCacheWriteOp, MultiSourceInt8WriteBack) {
 // a floating point cache, otherwise a reference execution would silently leave the cache stale.
 TEST(BlockSparseAttentionWithCacheWriteOp, WriteBackHasNoEvaluate) {
     const int64_t E = 64;
-    auto make = [&](bool write) -> std::shared_ptr<ov::Node> {
-        auto q = P(element::f16, {1, 128, 2, E});
-        auto kc = P(element::f16, {1, 128, 2, E});
-        auto vc = P(element::f16, {1, 128, 2, E});
-        auto kn = P(element::f16, {1, 128, 2, E});
-        auto vn = P(element::f16, {1, 128, 2, E});
-        auto mask = P(element::boolean, {1, 2, 1, 2});
-        if (write) {
-            return std::make_shared<BlockSparseAttentionWithCacheWrite>(q,
-                                                                       kc,
-                                                                       vc,
-                                                                       kn,
-                                                                       vn,
-                                                                       mask,
-                                                                       P(element::i32, {1}),
-                                                                       128,
-                                                                       128);
-        }
-        return std::make_shared<BlockSparseAttention>(q, kc, vc, kn, vn, mask, 128, 128);
-    };
-    EXPECT_TRUE(make(false)->has_evaluate());
-    EXPECT_FALSE(make(true)->has_evaluate());
+    auto q = P(element::f16, {1, 128, 2, E});
+    auto kc = P(element::f16, {1, 128, 2, E});
+    auto vc = P(element::f16, {1, 128, 2, E});
+    auto kn = P(element::f16, {1, 128, 2, E});
+    auto vn = P(element::f16, {1, 128, 2, E});
+    auto mask = P(element::boolean, {1, 2, 1, 2});
+    BlockSparseAttentionWithCacheWrite write(q, kc, vc, kn, vn, mask, S(), P(element::i32, {1}), 128, 128);
+    EXPECT_FALSE(write.has_evaluate());
+    // The read-only dual-source sibling does have the host reference.
+    DualSourceBlockSparseAttention read(q, kc, vc, kn, vn, mask, S(), 128, 128);
+    EXPECT_TRUE(read.has_evaluate());
 }
 
-// Form table (R31-6): each op class has a fixed arity, so the input count alone identifies the form and there is no
+// Form table: each op class has a fixed arity, so the class alone identifies the form and there is no
 // `write_to_cache` attribute to keep in step with it (docs/ops/block_sparse_attention.md).
 TEST(BlockSparseAttentionOp, FormTableLegalForms) {
     const int64_t E = 64;
     auto q = P(element::f16, {1, 128, 2, E});
     auto kc = P(element::f16, {1, 128, 2, E});
     auto vc = P(element::f16, {1, 128, 2, E});
-    auto scale = P(element::f16, {});
-    // One 128-token key block: Lk = 128 (single source) and Lk_cache + Lk_cur = 256 (dual source) both give the
-    // key-block column count the mask has to carry.
+    // One 128-token key block: Lk = 128.
     auto single_mask = P(element::boolean, {1, 2, 1, 1});
-    auto dual_mask = P(element::boolean, {1, 2, 1, 2});
-    // Read only: 4/5 (single source) and 6/7 (dual source) inputs.
-    EXPECT_NO_THROW(BlockSparseAttention(q, kc, vc, single_mask, 128, 128));
-    EXPECT_NO_THROW(BlockSparseAttention(q, kc, vc, single_mask, scale, 128, 128));
-    EXPECT_NO_THROW(BlockSparseAttention(q, kc, vc, kc, vc, dual_mask, 128, 128));
-    EXPECT_NO_THROW(BlockSparseAttention(q, kc, vc, kc, vc, dual_mask, scale, 128, 128));
+    EXPECT_NO_THROW(BlockSparseAttention(q, kc, vc, single_mask, S(), 128, 128));
+    EXPECT_NO_THROW(BlockSparseAttention(q, kc, vc, single_mask, S(), 128, 128, true));
+}
+
+TEST(DualSourceBlockSparseAttentionOp, FormTableLegalForms) {
+    const int64_t E = 64;
+    auto q = P(element::f16, {1, 128, 2, E});
+    auto kc = P(element::f16, {1, 128, 2, E});
+    auto vc = P(element::f16, {1, 128, 2, E});
+    auto mask = P(element::boolean, {1, 2, 1, 2});  // ceil(128/128) + ceil(128/128) key blocks
+    EXPECT_NO_THROW(DualSourceBlockSparseAttention(q, kc, vc, kc, vc, mask, S(), 128, 128));
+    EXPECT_NO_THROW(DualSourceBlockSparseAttention(q, kc, vc, kc, vc, mask, S(), 128, 128, true));
 }
 
 TEST(BlockSparseAttentionWithCacheWriteOp, FormTableLegalForms) {
@@ -241,35 +334,74 @@ TEST(BlockSparseAttentionWithCacheWriteOp, FormTableLegalForms) {
     auto kc = P(element::f16, {1, 128, 2, E});
     auto vc = P(element::f16, {1, 128, 2, E});
     auto mask = P(element::boolean, {1, 2, 1, 2});  // ceil(128/128) + ceil(128/128) key blocks
-    auto scale = P(element::f16, {});
-    auto write_indices = P(element::i64, {1});
-    // Write back: 7 inputs (no scale) and 8 inputs (scale before write_indices).
-    EXPECT_NO_THROW(BlockSparseAttentionWithCacheWrite(q, kc, vc, kc, vc, mask, write_indices, 128, 128));
-    EXPECT_NO_THROW(BlockSparseAttentionWithCacheWrite(q, kc, vc, kc, vc, mask, scale, write_indices, 128, 128));
+    // Write back: 8 inputs (scale before write_indices), both index types.
+    EXPECT_NO_THROW(BlockSparseAttentionWithCacheWrite(q, kc, vc, kc, vc, mask, S(), P(element::i64, {1}), 128, 128));
+    EXPECT_NO_THROW(BlockSparseAttentionWithCacheWrite(q, kc, vc, kc, vc, mask, S(), P(element::i32, {1}), 128, 128));
 }
 
-// int8 key_cache/value_cache stays in the shared shape-inference layout for the read-only op too (the reference
-// evaluation has no CPU kernel for it, but the node is well formed).
-TEST(BlockSparseAttentionOp, Int8CacheReadOnlyFormIsWellFormed) {
+// Read-only dual-source op: shape inference, clone and attributes.
+TEST(DualSourceBlockSparseAttentionOp, StaticShapesAndClone) {
     const int64_t E = 64;
-    const auto k_last = BlockSparseAttention::get_packed_cache_last_dim(E, true, false);
-    auto op = std::make_shared<BlockSparseAttention>(P(element::f16, {1, 128, 2, E}),
-                                                     P(element::u8, {1, 128, 2, k_last}),
-                                                     P(element::u8, {1, 128, 2, k_last}),
-                                                     P(element::f16, {1, 128, 2, E}),
-                                                     P(element::f16, {1, 128, 2, E}),
-                                                     P(element::boolean, {1, 2, 1, 2}),
-                                                     128,
-                                                     128);
-    EXPECT_EQ(op->get_output_partial_shape(0), (PartialShape{1, 128, 2, E}));
-    // No host reference for the compressed cache layout: a reference execution would silently be wrong.
-    EXPECT_FALSE(op->has_evaluate());
+    auto op = std::make_shared<DualSourceBlockSparseAttention>(P(element::f16, {1, 256, 8, E}),
+                                                               P(element::f16, {1, 384, 2, E}),
+                                                               P(element::f16, {1, 384, 2, 96}),
+                                                               P(element::f16, {1, 128, 2, E}),
+                                                               P(element::f16, {1, 128, 2, 96}),
+                                                               P(element::boolean, {1, 1, 2, 4}),
+                                                               S(),
+                                                               128,
+                                                               128,
+                                                               true);
+    EXPECT_EQ(op->get_type_info().version_id, std::string("ve1"));
+    EXPECT_EQ(op->get_input_size(), DualSourceBlockSparseAttention::kInputs);
+    EXPECT_EQ(op->get_input_size(), 7u);
+    EXPECT_EQ(op->get_output_element_type(0), element::f16);
+    EXPECT_EQ(op->get_output_partial_shape(0), (PartialShape{1, 256, 8, 96}));
+    auto cloned = ov::as_type_ptr<DualSourceBlockSparseAttention>(op->clone_with_new_inputs(op->input_values()));
+    ASSERT_NE(cloned, nullptr);
+    EXPECT_TRUE(cloned->get_causal());
+    EXPECT_EQ(cloned->get_block_size_q(), 128);
+    EXPECT_EQ(cloned->get_block_size_kv(), 128);
+    // Mask key-block columns must equal cache blocks + cur blocks.
+    expect_validation_error(
+        [&] {
+            DualSourceBlockSparseAttention(P(element::f16, {1, 256, 8, E}),
+                                           P(element::f16, {1, 384, 2, E}),
+                                           P(element::f16, {1, 384, 2, E}),
+                                           P(element::f16, {1, 128, 2, E}),
+                                           P(element::f16, {1, 128, 2, E}),
+                                           P(element::boolean, {1, 1, 2, 3}),
+                                           S(),
+                                           128,
+                                           128);
+        },
+        "key-block dim");
+}
+
+// The read-only dual-source op has no int8 compressed-cache mode (that belongs to BlockSparseAttentionWithCacheWrite):
+// a u8 cache next to float key_cur/value_cur is a mixed-type node and is rejected.
+TEST(DualSourceBlockSparseAttentionOp, Int8CacheIsRejected) {
+    const int64_t E = 64;
+    const auto k_last = BlockSparseAttentionWithCacheWrite::get_packed_cache_last_dim(E, true, false);
+    expect_validation_error(
+        [&] {
+            DualSourceBlockSparseAttention(P(element::f16, {1, 128, 2, E}),
+                                           P(element::u8, {1, 128, 2, k_last}),
+                                           P(element::u8, {1, 128, 2, k_last}),
+                                           P(element::f16, {1, 128, 2, E}),
+                                           P(element::f16, {1, 128, 2, E}),
+                                           P(element::boolean, {1, 2, 1, 2}),
+                                           S(),
+                                           128,
+                                           128);
+        },
+        "Mixed input types");
 }
 
 // A key_cache that is u8 while value_cache is not is rejected (the two are compressed together).
 TEST(BlockSparseAttentionWithCacheWriteOp, MixedCacheDtypeIsRejected) {
     const int64_t E = 64;
-    const auto k_last = BlockSparseAttention::get_packed_cache_last_dim(E, true, false);
+    const auto k_last = BlockSparseAttentionWithCacheWrite::get_packed_cache_last_dim(E, true, false);
     expect_validation_error(
         [&] {
             BlockSparseAttentionWithCacheWrite(P(element::f16, {1, 128, 2, E}),
@@ -278,6 +410,7 @@ TEST(BlockSparseAttentionWithCacheWriteOp, MixedCacheDtypeIsRejected) {
                                                P(element::f16, {1, 128, 2, E}),
                                                P(element::f16, {1, 128, 2, E}),
                                                P(element::boolean, {1, 2, 1, 2}),
+                                               S(),
                                                P(element::i64, {1}),
                                                128,
                                                128);
@@ -296,6 +429,7 @@ TEST(BlockSparseAttentionWithCacheWriteOp, WriteIndicesMustBeInteger) {
                                                P(element::f16, {1, 128, 2, E}),
                                                P(element::f16, {1, 128, 2, E}),
                                                P(element::boolean, {1, 2, 1, 2}),
+                                               S(),
                                                P(element::f16, {1}),
                                                128,
                                                128);
@@ -304,50 +438,290 @@ TEST(BlockSparseAttentionWithCacheWriteOp, WriteIndicesMustBeInteger) {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// Reference evaluation (CPU, f32): BlockSparseAttention / DualSourceBlockSparseAttention
+// ---------------------------------------------------------------------------------------------------------------
+
+namespace {
+
+// Runs Node::evaluate on a statically shaped node and returns its single output.
+ov::Tensor evaluate_op(const ov::Node& op, const ov::TensorVector& inputs) {
+    ov::TensorVector outputs{ov::Tensor(op.get_output_element_type(0), op.get_output_shape(0))};
+    EXPECT_TRUE(op.has_evaluate());
+    EXPECT_TRUE(op.evaluate(outputs, inputs));
+    return outputs[0];
+}
+
+void expect_tensors_near(const ov::Tensor& a, const ov::Tensor& b, float tol) {
+    ASSERT_EQ(a.get_shape(), b.get_shape());
+    ASSERT_EQ(a.get_element_type(), element::f32);
+    for (size_t i = 0; i < a.get_size(); ++i) {
+        ASSERT_NEAR(a.data<const float>()[i], b.data<const float>()[i], tol) << "at element " << i;
+    }
+}
+
+}  // namespace
+
+// DualSourceBlockSparseAttention attends over concat(cache, cur): its evaluate() equals the single-source
+// BlockSparseAttention over the manually concatenated K/V with the same mask and scale.
+TEST(DualSourceBlockSparseAttentionOp, EvaluateEqualsSingleSourceOverConcatenatedKV) {
+    const size_t B = 1, Lq = 8, Hq = 2, Hkv = 1, E = 4, Ev = 6, Lc = 8, Ln = 4;
+    const int64_t bs = 4;
+    const float scale = 0.5f;
+    // 2 query blocks x (2 cache blocks + 1 cur block); every row keeps at least one block.
+    const std::vector<char> mask_data{1, 0, 1, 0, 1, 1};
+    const auto q = make_tensor(element::f32, {B, Lq, Hq, E}, random_f32(B * Lq * Hq * E, 1));
+    const auto kc = random_f32(B * Lc * Hkv * E, 2);
+    const auto vc = random_f32(B * Lc * Hkv * Ev, 3);
+    const auto kn = random_f32(B * Ln * Hkv * E, 4);
+    const auto vn = random_f32(B * Ln * Hkv * Ev, 5);
+    auto cat = [](std::vector<float> a, const std::vector<float>& b) {
+        a.insert(a.end(), b.begin(), b.end());
+        return a;
+    };
+
+    DualSourceBlockSparseAttention dual(P(element::f32, {B, Lq, Hq, E}),
+                                        P(element::f32, {B, Lc, Hkv, E}),
+                                        P(element::f32, {B, Lc, Hkv, Ev}),
+                                        P(element::f32, {B, Ln, Hkv, E}),
+                                        P(element::f32, {B, Ln, Hkv, Ev}),
+                                        P(element::boolean, {1, 1, 2, 3}),
+                                        S(element::f32),
+                                        bs,
+                                        bs);
+    EXPECT_EQ(dual.get_output_shape(0), (ov::Shape{B, Lq, Hq, Ev}));
+    const auto dual_out = evaluate_op(dual,
+                                      {q,
+                                       make_tensor(element::f32, {B, Lc, Hkv, E}, kc),
+                                       make_tensor(element::f32, {B, Lc, Hkv, Ev}, vc),
+                                       make_tensor(element::f32, {B, Ln, Hkv, E}, kn),
+                                       make_tensor(element::f32, {B, Ln, Hkv, Ev}, vn),
+                                       make_bool_tensor({1, 1, 2, 3}, mask_data),
+                                       make_f32_scalar(scale)});
+
+    BlockSparseAttention single(P(element::f32, {B, Lq, Hq, E}),
+                                P(element::f32, {B, Lc + Ln, Hkv, E}),
+                                P(element::f32, {B, Lc + Ln, Hkv, Ev}),
+                                P(element::boolean, {1, 1, 2, 3}),
+                                S(element::f32),
+                                bs,
+                                bs);
+    const auto single_out = evaluate_op(single,
+                                        {q,
+                                         make_tensor(element::f32, {B, Lc + Ln, Hkv, E}, cat(kc, kn)),
+                                         make_tensor(element::f32, {B, Lc + Ln, Hkv, Ev}, cat(vc, vn)),
+                                         make_bool_tensor({1, 1, 2, 3}, mask_data),
+                                         make_f32_scalar(scale)});
+    expect_tensors_near(dual_out, single_out, 1e-6f);
+}
+
+// Same parity for the causal flag and a batch of 2 (the sources are concatenated per batch element).
+TEST(DualSourceBlockSparseAttentionOp, EvaluateParityBatchAndCausal) {
+    const size_t B = 2, Lq = 4, Hq = 2, Hkv = 2, E = 4, Lc = 4, Ln = 4;
+    const int64_t bs = 4;
+    const std::vector<char> mask_data{1, 1};  // Bm = 1, Hm = 1, 1 query block, 2 key blocks
+    const auto q = make_tensor(element::f32, {B, Lq, Hq, E}, random_f32(B * Lq * Hq * E, 11));
+    const auto kc = random_f32(B * Lc * Hkv * E, 12);
+    const auto vc = random_f32(B * Lc * Hkv * E, 13);
+    const auto kn = random_f32(B * Ln * Hkv * E, 14);
+    const auto vn = random_f32(B * Ln * Hkv * E, 15);
+    // Per-batch concatenation of the two sources along the sequence axis.
+    std::vector<float> k_cat, v_cat;
+    for (size_t b = 0; b < B; ++b) {
+        const auto append = [&](std::vector<float>& dst, const std::vector<float>& src, size_t len) {
+            dst.insert(dst.end(),
+                       src.begin() + b * len * Hkv * E,
+                       src.begin() + (b + 1) * len * Hkv * E);
+        };
+        append(k_cat, kc, Lc);
+        append(k_cat, kn, Ln);
+        append(v_cat, vc, Lc);
+        append(v_cat, vn, Ln);
+    }
+    for (const bool causal : {false, true}) {
+        SCOPED_TRACE(causal ? "causal" : "non-causal");
+        DualSourceBlockSparseAttention dual(P(element::f32, {B, Lq, Hq, E}),
+                                            P(element::f32, {B, Lc, Hkv, E}),
+                                            P(element::f32, {B, Lc, Hkv, E}),
+                                            P(element::f32, {B, Ln, Hkv, E}),
+                                            P(element::f32, {B, Ln, Hkv, E}),
+                                            P(element::boolean, {1, 1, 1, 2}),
+                                            S(element::f32),
+                                            bs,
+                                            bs,
+                                            causal);
+        const auto dual_out = evaluate_op(dual,
+                                          {q,
+                                           make_tensor(element::f32, {B, Lc, Hkv, E}, kc),
+                                           make_tensor(element::f32, {B, Lc, Hkv, E}, vc),
+                                           make_tensor(element::f32, {B, Ln, Hkv, E}, kn),
+                                           make_tensor(element::f32, {B, Ln, Hkv, E}, vn),
+                                           make_bool_tensor({1, 1, 1, 2}, mask_data),
+                                           make_f32_scalar(0.5f)});
+        BlockSparseAttention single(P(element::f32, {B, Lq, Hq, E}),
+                                    P(element::f32, {B, Lc + Ln, Hkv, E}),
+                                    P(element::f32, {B, Lc + Ln, Hkv, E}),
+                                    P(element::boolean, {1, 1, 1, 2}),
+                                    S(element::f32),
+                                    bs,
+                                    bs,
+                                    causal);
+        const auto single_out = evaluate_op(single,
+                                            {q,
+                                             make_tensor(element::f32, {B, Lc + Ln, Hkv, E}, k_cat),
+                                             make_tensor(element::f32, {B, Lc + Ln, Hkv, E}, v_cat),
+                                             make_bool_tensor({1, 1, 1, 2}, mask_data),
+                                             make_f32_scalar(0.5f)});
+        expect_tensors_near(dual_out, single_out, 1e-6f);
+    }
+}
+
+// A block_mask of batch 1 broadcasts across B: evaluating B=2 with one mask equals evaluating each batch element
+// separately with that same mask and equals evaluating with the mask explicitly replicated to Bm == B.
+TEST(BlockSparseAttentionOp, EvaluateBroadcastsMaskBatch) {
+    const size_t B = 2, Lq = 8, Lk = 8, Hq = 2, Hkv = 2, E = 4;
+    const int64_t bs = 4;
+    const float scale = 0.5f;
+    // Hm = 2: per-head patterns over 2x2 blocks, every row keeps at least one block.
+    const std::vector<char> mask1{1, 0, 1, 1, /* head 1 */ 0, 1, 1, 1};
+    std::vector<char> mask_rep = mask1;
+    mask_rep.insert(mask_rep.end(), mask1.begin(), mask1.end());
+    const auto q_data = random_f32(B * Lq * Hq * E, 21);
+    const auto k_data = random_f32(B * Lk * Hkv * E, 22);
+    const auto v_data = random_f32(B * Lk * Hkv * E, 23);
+
+    BlockSparseAttention bcast(P(element::f32, {B, Lq, Hq, E}),
+                               P(element::f32, {B, Lk, Hkv, E}),
+                               P(element::f32, {B, Lk, Hkv, E}),
+                               P(element::boolean, {1, 2, 2, 2}),
+                               S(element::f32),
+                               bs,
+                               bs);
+    const auto bcast_out = evaluate_op(bcast,
+                                       {make_tensor(element::f32, {B, Lq, Hq, E}, q_data),
+                                        make_tensor(element::f32, {B, Lk, Hkv, E}, k_data),
+                                        make_tensor(element::f32, {B, Lk, Hkv, E}, v_data),
+                                        make_bool_tensor({1, 2, 2, 2}, mask1),
+                                        make_f32_scalar(scale)});
+
+    // Explicitly replicated mask (Bm == B).
+    BlockSparseAttention replicated(P(element::f32, {B, Lq, Hq, E}),
+                                    P(element::f32, {B, Lk, Hkv, E}),
+                                    P(element::f32, {B, Lk, Hkv, E}),
+                                    P(element::boolean, {2, 2, 2, 2}),
+                                    S(element::f32),
+                                    bs,
+                                    bs);
+    const auto replicated_out = evaluate_op(replicated,
+                                            {make_tensor(element::f32, {B, Lq, Hq, E}, q_data),
+                                             make_tensor(element::f32, {B, Lk, Hkv, E}, k_data),
+                                             make_tensor(element::f32, {B, Lk, Hkv, E}, v_data),
+                                             make_bool_tensor({2, 2, 2, 2}, mask_rep),
+                                             make_f32_scalar(scale)});
+    expect_tensors_near(bcast_out, replicated_out, 1e-6f);
+
+    // Each batch element evaluated on its own with the same single mask.
+    BlockSparseAttention single_batch(P(element::f32, {1, Lq, Hq, E}),
+                                      P(element::f32, {1, Lk, Hkv, E}),
+                                      P(element::f32, {1, Lk, Hkv, E}),
+                                      P(element::boolean, {1, 2, 2, 2}),
+                                      S(element::f32),
+                                      bs,
+                                      bs);
+    const auto q_t = make_tensor(element::f32, {B, Lq, Hq, E}, q_data);
+    const auto k_t = make_tensor(element::f32, {B, Lk, Hkv, E}, k_data);
+    const auto v_t = make_tensor(element::f32, {B, Lk, Hkv, E}, v_data);
+    std::vector<std::vector<float>> per_batch;
+    for (size_t b = 0; b < B; ++b) {
+        const auto out = evaluate_op(single_batch,
+                                     {make_tensor(element::f32, {1, Lq, Hq, E}, slice_rows(q_t, b, 1, Lq * Hq * E)),
+                                      make_tensor(element::f32, {1, Lk, Hkv, E}, slice_rows(k_t, b, 1, Lk * Hkv * E)),
+                                      make_tensor(element::f32, {1, Lk, Hkv, E}, slice_rows(v_t, b, 1, Lk * Hkv * E)),
+                                      make_bool_tensor({1, 2, 2, 2}, mask1),
+                                      make_f32_scalar(scale)});
+        const auto expected = slice_rows(bcast_out, b, 1, Lq * Hq * E);
+        ASSERT_EQ(out.get_size(), expected.size());
+        for (size_t i = 0; i < expected.size(); ++i) {
+            ASSERT_NEAR(out.data<const float>()[i], expected[i], 1e-6f) << "batch " << b << " element " << i;
+        }
+        per_batch.push_back(expected);
+    }
+    // The batch elements carry different data, so a mask accidentally reading only batch 0 would be caught above.
+    EXPECT_NE(per_batch[0], per_batch[1]);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
 // DraftBlockMask
 // ---------------------------------------------------------------------------------------------------------------
 
-TEST(DraftBlockMaskOp, StaticShapes3Input) {
+namespace {
+
+std::shared_ptr<ov::op::v0::Constant> I32(int32_t value) {
+    return ov::op::v0::Constant::create(element::i32, ov::Shape{}, std::vector<int32_t>{value});
+}
+
+}  // namespace
+
+TEST(DraftBlockMaskOp, StaticShapes) {
     auto op = std::make_shared<DraftBlockMask>(P(element::f16, {4, 128, 4}),
                                                P(element::f16, {4, 128, 4}),
+                                               P(element::f16, {2, 128, 4}),
                                                P(element::u8, {2, 2}),
+                                               I32(3),
+                                               I32(2),
                                                2,
-                                               2,
-                                               3);
+                                               2);
     EXPECT_EQ(op->get_type_info().version_id, std::string("ve1"));
+    EXPECT_EQ(op->get_input_size(), DraftBlockMask::kInputs);
     EXPECT_EQ(op->get_output_element_type(0), element::boolean);
-    EXPECT_EQ(op->get_output_partial_shape(0), (PartialShape{1, 2, 4, 4}));
+    // Nk = Nk_ring + Nk_cur; the mask is computed once, so the batch dim is always 1.
+    EXPECT_EQ(op->get_output_partial_shape(0), (PartialShape{1, 2, 4, 6}));
+    EXPECT_EQ(op->get_k_ring_layout(), DraftBlockMask::kLayoutUncompressed);
+    EXPECT_FALSE(op->is_k_ring_compressed());
 }
 
 TEST(DraftBlockMaskOp, StreamingCacheShapes) {
     auto op = std::make_shared<DraftBlockMask>(P(element::f16, {8, 128, 4}),
                                                P(element::f16, {16, 128, 4}),
+                                               P(element::f16, {4, 128, 4}),
                                                P(element::boolean, {4, 4}),
+                                               I32(3),
+                                               P(element::i64, {}),
                                                2,
-                                               2,
-                                               3);
-    EXPECT_EQ(op->get_output_partial_shape(0), (PartialShape{1, 2, 8, 16}));
+                                               4);
+    EXPECT_EQ(op->get_output_partial_shape(0), (PartialShape{1, 2, 8, 20}));
 }
 
-// Scheme B: the runtime forms keep a `seqlen` placeholder input in front of `topk`, so the port count and order are
-// identical to the legacy "extension" IR (docs/ops/draft_block_mask.md). The value is validated, the semantics derive
-// it from Nq / HW.
-TEST(DraftBlockMaskOp, RuntimeSeqlenAndTopk) {
+// `topk` and `valid_slots` are runtime scalars (rank 0 or 1, i32 or i64); fully dynamic inputs are accepted.
+TEST(DraftBlockMaskOp, RuntimeTopkAndValidSlots) {
     auto op = std::make_shared<DraftBlockMask>(P(element::f16, PartialShape::dynamic(3)),
+                                               P(element::f16, PartialShape::dynamic(3)),
                                                P(element::f16, PartialShape::dynamic(3)),
                                                P(element::boolean, PartialShape::dynamic(2)),
                                                P(element::i64, PartialShape::dynamic()),
                                                P(element::i64, PartialShape::dynamic()),
-                                               2);
-    EXPECT_EQ(op->get_input_size(), 5u);
+                                               2,
+                                               1);
+    EXPECT_EQ(op->get_input_size(), 6u);
     EXPECT_EQ(op->get_output_partial_shape(0), (PartialShape{1, 2, Dimension::dynamic(), Dimension::dynamic()}));
-    EXPECT_EQ(op->get_seqlen(), -1);
-    EXPECT_EQ(op->get_topk(), -1);
-    EXPECT_EQ(op->clone_with_new_inputs(op->input_values())->get_input_size(), 5u);
+    auto cloned = ov::as_type_ptr<DraftBlockMask>(op->clone_with_new_inputs(op->input_values()));
+    ASSERT_NE(cloned, nullptr);
+    EXPECT_EQ(cloned->get_input_size(), 6u);
+    EXPECT_EQ(cloned->get_num_heads(), 2);
+    EXPECT_EQ(cloned->get_num_slots(), 1);
+    EXPECT_EQ(cloned->get_k_ring_layout(), DraftBlockMask::kLayoutUncompressed);
+    // rank-1 scalars are accepted as well
+    EXPECT_NO_THROW(DraftBlockMask(P(element::f16, PartialShape::dynamic(3)),
+                                   P(element::f16, PartialShape::dynamic(3)),
+                                   P(element::f16, PartialShape::dynamic(3)),
+                                   P(element::boolean, PartialShape::dynamic(2)),
+                                   P(element::i32, {1}),
+                                   P(element::i32, {1}),
+                                   2,
+                                   1));
 }
 
 TEST(DraftBlockMaskOp, ValidationErrors) {
-    // Dual-source runtime form: [q, k_ring, k_cur, local_mask, seqlen, topk].
+    // Inputs: [q, k_ring, k_cur, local_mask, topk, valid_slots].
     expect_validation_error(
         [] {
             DraftBlockMask(P(element::f16, {Dimension::dynamic(), 128, 5}),
@@ -356,74 +730,138 @@ TEST(DraftBlockMaskOp, ValidationErrors) {
                            P(element::boolean, PartialShape::dynamic(2)),
                            P(element::i64, {1}),
                            P(element::i64, {1}),
-                           2);
+                           2,
+                           1);
         },
         "must be divisible by num_heads");
-    // The runtime `topk` and `seqlen` placeholders must be integer scalars (checked below with the rank cases).
-    // The runtime `seqlen` placeholder is validated like `topk`.
+    // The runtime `topk` and `valid_slots` must be integer scalars (checked below with the rank cases).
     expect_validation_error(
         [] {
             DraftBlockMask(P(element::f16, PartialShape::dynamic(3)),
                            P(element::f16, PartialShape::dynamic(3)),
-                           P(element::boolean, PartialShape::dynamic(2)),
-                           P(element::f32, {1}),
-                           P(element::i64, {1}),
-                           2);
-        },
-        "expects an i32 or i64 seqlen element type");
-    expect_validation_error(
-        [] {
-            DraftBlockMask(P(element::f16, PartialShape::dynamic(3)),
                            P(element::f16, PartialShape::dynamic(3)),
                            P(element::boolean, PartialShape::dynamic(2)),
-                           P(element::i64, {1}),
                            P(element::f32, {1}),
-                           2);
+                           P(element::i64, {1}),
+                           2,
+                           1);
         },
         "expects an i32 or i64 topk element type");
     expect_validation_error(
         [] {
             DraftBlockMask(P(element::f16, PartialShape::dynamic(3)),
                            P(element::f16, PartialShape::dynamic(3)),
+                           P(element::f16, PartialShape::dynamic(3)),
                            P(element::boolean, PartialShape::dynamic(2)),
-                           P(element::i64, {1, 1}),
                            P(element::i64, {1}),
-                           2);
+                           P(element::f32, {1}),
+                           2,
+                           1);
         },
-        "Rank of `seqlen` input");
+        "expects an i32 or i64 valid_slots element type");
     expect_validation_error(
         [] {
             DraftBlockMask(P(element::f16, PartialShape::dynamic(3)),
                            P(element::f16, PartialShape::dynamic(3)),
+                           P(element::f16, PartialShape::dynamic(3)),
                            P(element::boolean, PartialShape::dynamic(2)),
-                           P(element::i64, {1}),
                            P(element::i64, {1, 1}),
-                           2);
+                           P(element::i64, {1}),
+                           2,
+                           1);
         },
         "Rank of `topk` input");
     expect_validation_error(
         [] {
+            DraftBlockMask(P(element::f16, PartialShape::dynamic(3)),
+                           P(element::f16, PartialShape::dynamic(3)),
+                           P(element::f16, PartialShape::dynamic(3)),
+                           P(element::boolean, PartialShape::dynamic(2)),
+                           P(element::i64, {1}),
+                           P(element::i64, {1, 1}),
+                           2,
+                           1);
+        },
+        "Rank of `valid_slots` input");
+    // Nk_ring must be a whole number of ring slots (5 % 3 != 0) ...
+    expect_validation_error(
+        [] {
             DraftBlockMask(P(element::f16, {4, 128, 4}),
                            P(element::f16, {5, 128, 4}),
-                           P(element::boolean, {2, 2}),
-                           2,
+                           P(element::f16, {2, 128, 4}),
+                           P(element::boolean, {1, 1}),
+                           I32(3),
+                           I32(1),
                            2,
                            3);
         },
-        "k_windows block count");
+        "k_ring_windows block count (5) must be divisible by num_slots");
+    // ... and of local_mask's HW (5 % 2 != 0), independently of the slot count.
+    expect_validation_error(
+        [] {
+            DraftBlockMask(P(element::f16, {4, 128, 4}),
+                           P(element::f16, {5, 128, 4}),
+                           P(element::f16, {2, 128, 4}),
+                           P(element::boolean, {2, 2}),
+                           I32(3),
+                           I32(1),
+                           2,
+                           5);
+        },
+        "k_ring_windows block count (5) must be divisible by local_mask's HW");
+    // Each source independently: k_cur of 3 windows with HW == 2.
     expect_validation_error(
         [] {
             DraftBlockMask(P(element::f16, {4, 128, 4}),
                            P(element::f16, {4, 128, 4}),
+                           P(element::f16, {3, 128, 4}),
+                           P(element::boolean, {2, 2}),
+                           I32(3),
+                           I32(1),
+                           2,
+                           2);
+        },
+        "k_cur_windows block count");
+    expect_validation_error(
+        [] {
+            DraftBlockMask(P(element::f16, {4, 128, 4}),
+                           P(element::f16, {4, 128, 4}),
+                           P(element::f16, {2, 128, 4}),
                            P(element::boolean, {2, 3}),
+                           I32(3),
+                           I32(1),
                            2,
-                           2,
-                           3);
+                           2);
         },
         "local_mask must be square");
+    // num_slots / num_heads must be positive.
+    expect_validation_error(
+        [] {
+            DraftBlockMask(P(element::f16, PartialShape::dynamic(3)),
+                           P(element::f16, PartialShape::dynamic(3)),
+                           P(element::f16, PartialShape::dynamic(3)),
+                           P(element::boolean, PartialShape::dynamic(2)),
+                           I32(1),
+                           I32(1),
+                           2,
+                           0);
+        },
+        "num_slots must be positive");
+    expect_validation_error(
+        [] {
+            DraftBlockMask(P(element::f16, PartialShape::dynamic(3)),
+                           P(element::f16, PartialShape::dynamic(3)),
+                           P(element::f16, PartialShape::dynamic(3)),
+                           P(element::boolean, PartialShape::dynamic(2)),
+                           I32(1),
+                           I32(1),
+                           0,
+                           1);
+        },
+        "num_heads must be positive");
 }
 
-// FlashVSR form: raw int8 by-channel ring cache + valid_slots (7 inputs).
+// FlashVSR form: raw int8 by-channel ring cache (layout u8_by_channel) + runtime valid_slots.
 TEST(DraftBlockMaskOp, MultiSourceInt8ValidSlots) {
     auto op = std::make_shared<DraftBlockMask>(P(element::f16, {-1, 128, 1536}),
                                                P(element::u8, {1, 3 * 128 * 4, 12, 160}),
@@ -431,45 +869,259 @@ TEST(DraftBlockMaskOp, MultiSourceInt8ValidSlots) {
                                                P(element::u8, {-1, -1}),
                                                P(element::i64, {1}),
                                                P(element::i64, {1}),
-                                               P(element::i64, {1}),
                                                12,
                                                3,
-                                               1,
-                                               true);
-    EXPECT_EQ(op->get_input_size(), 7u);
-    EXPECT_TRUE(op->has_valid_slots());
+                                               DraftBlockMask::kLayoutU8ByChannel);
+    EXPECT_EQ(op->get_input_size(), 6u);
+    EXPECT_TRUE(op->is_k_ring_compressed());
     EXPECT_EQ(op->get_output_partial_shape(0), (PartialShape{1, 12, -1, -1}));
     auto cloned = ov::as_type_ptr<DraftBlockMask>(op->clone_with_new_inputs(op->input_values()));
     ASSERT_NE(cloned, nullptr);
-    EXPECT_EQ(cloned->get_input_size(), 7u);
+    EXPECT_EQ(cloned->get_input_size(), 6u);
     EXPECT_EQ(cloned->get_num_slots(), 3);
-    EXPECT_TRUE(cloned->get_key_cache_by_channel());
-    EXPECT_TRUE(cloned->has_valid_slots());
-    EXPECT_TRUE(cloned->is_multisource());
+    EXPECT_EQ(cloned->get_num_heads(), 12);
+    EXPECT_EQ(cloned->get_k_ring_layout(), "u8_by_channel");
+    EXPECT_TRUE(cloned->is_k_ring_compressed());
+    // The raw u8 cache has no host reference.
+    EXPECT_FALSE(cloned->has_evaluate());
 }
 
-// Form table: every input count is one form and the attributes must agree with it (docs/ops/draft_block_mask.md).
+// Layout "u8_by_token"/"u8_by_channel": k_ring is the RAW rank-4 cache [1, Lk_cache, Hkv, E(+meta)] and
+// Nk_ring = Lk_cache / block_s.
+TEST(DraftBlockMaskOp, RawU8CacheWindowCount) {
+    const auto make = [](int64_t lk_cache, const char* layout) {
+        return std::make_shared<DraftBlockMask>(P(element::f16, {4, 4, 8}),                  // block_s = 4
+                                                P(element::u8, {1, lk_cache, 2, 12}),        // raw cache
+                                                P(element::f16, {2, 4, 8}),                  // Nk_cur = 2
+                                                P(element::boolean, {2, 2}),                 // HW = 2
+                                                I32(2),
+                                                I32(1),
+                                                2,
+                                                2,
+                                                layout);
+    };
+    for (const char* layout : {DraftBlockMask::kLayoutU8ByToken, DraftBlockMask::kLayoutU8ByChannel}) {
+        SCOPED_TRACE(layout);
+        // Lk_cache = 16 -> 4 ring windows; Nk = 4 + 2.
+        auto ok = make(16, layout);
+        EXPECT_EQ(ok->get_output_partial_shape(0), (PartialShape{1, 2, 4, 6}));
+        EXPECT_EQ(ok->get_k_ring_layout(), layout);
+        // Lk_cache is not a multiple of block_s.
+        expect_validation_error([&] { make(18, layout); }, "must be divisible by block_s");
+    }
+    // A dynamic Lk_cache leaves Nk dynamic but is accepted.
+    EXPECT_NO_THROW(DraftBlockMask(P(element::f16, {4, 4, 8}),
+                                   P(element::u8, {1, -1, 2, 12}),
+                                   P(element::f16, {2, 4, 8}),
+                                   P(element::boolean, {2, 2}),
+                                   I32(2),
+                                   I32(1),
+                                   2,
+                                   2,
+                                   DraftBlockMask::kLayoutU8ByToken));
+}
+
+// A rank-4 k_ring_windows is the raw int8 cache and must be u8, whatever the layout attribute says.
+TEST(DraftBlockMaskOp, Rank4KRingMustBeU8) {
+    for (const char* layout : {DraftBlockMask::kLayoutUncompressed, DraftBlockMask::kLayoutU8ByToken}) {
+        SCOPED_TRACE(layout);
+        expect_validation_error(
+            [&] {
+                DraftBlockMask(P(element::f16, {4, 4, 8}),
+                               P(element::f16, {1, 16, 2, 12}),
+                               P(element::f16, {2, 4, 8}),
+                               P(element::boolean, {2, 2}),
+                               I32(2),
+                               I32(1),
+                               2,
+                               2,
+                               layout);
+            },
+            "must be u8");
+    }
+}
+
+TEST(DraftBlockMaskOp, InvalidLayoutAndLayoutRankMismatchAreRejected) {
+    // Unknown layout string.
+    expect_validation_error(
+        [] {
+            DraftBlockMask(P(element::f16, {4, 4, 8}),
+                           P(element::f16, {4, 4, 8}),
+                           P(element::f16, {2, 4, 8}),
+                           P(element::boolean, {2, 2}),
+                           I32(2),
+                           I32(1),
+                           2,
+                           2,
+                           "u8_per_token");
+        },
+        "k_ring_layout must be");
+    // "uncompressed" with a rank-4 u8 raw cache: the ring must be the rank-3 float view of the query type.
+    EXPECT_THROW(DraftBlockMask(P(element::f16, {4, 4, 8}),
+                                P(element::u8, {1, 16, 2, 12}),
+                                P(element::f16, {2, 4, 8}),
+                                P(element::boolean, {2, 2}),
+                                I32(2),
+                                I32(1),
+                                2,
+                                2,
+                                DraftBlockMask::kLayoutUncompressed),
+                 ov::NodeValidationFailure);
+    // "u8_by_token" with a rank-3 f16 ring: the layout requires a u8 ring ...
+    expect_validation_error(
+        [] {
+            DraftBlockMask(P(element::f16, {4, 4, 8}),
+                           P(element::f16, {4, 4, 8}),
+                           P(element::f16, {2, 4, 8}),
+                           P(element::boolean, {2, 2}),
+                           I32(2),
+                           I32(1),
+                           2,
+                           2,
+                           DraftBlockMask::kLayoutU8ByToken);
+        },
+        "requires a u8 k_ring_windows");
+    // ... and a u8 ring of rank 3 is not the raw rank-4 cache either.
+    expect_validation_error(
+        [] {
+            DraftBlockMask(P(element::f16, {4, 4, 8}),
+                           P(element::u8, {4, 4, 8}),
+                           P(element::f16, {2, 4, 8}),
+                           P(element::boolean, {2, 2}),
+                           I32(2),
+                           I32(1),
+                           2,
+                           2,
+                           DraftBlockMask::kLayoutU8ByToken);
+        },
+        "must be rank 4");
+}
+
+// Form table: one fixed arity; layout/slots/heads attributes are validated at construction.
 TEST(DraftBlockMaskOp, FormTableConstructorsAreConsistent) {
     auto q = P(element::f16, PartialShape::dynamic(3));
     auto k = P(element::f16, PartialShape::dynamic(3));
     auto k_cur = P(element::f16, PartialShape::dynamic(3));
     auto mask = P(element::boolean, PartialShape::dynamic(2));
-    auto seqlen = P(element::i64, {1});
     auto topk = P(element::i64, {1});
     auto valid = P(element::i64, {1});
-    // 3/4 inputs: static seqlen/topk.
-    EXPECT_NO_THROW(DraftBlockMask(q, k, mask, 2, 2, 3));
-    EXPECT_NO_THROW(DraftBlockMask(q, k, k_cur, mask, 2, 2, 3, 1, false));
-    // 5/6 inputs: runtime seqlen + topk (attributes are -1 by construction).
-    EXPECT_NO_THROW(DraftBlockMask(q, k, mask, seqlen, topk, 2));
-    EXPECT_NO_THROW(DraftBlockMask(q, k, k_cur, mask, seqlen, topk, 2, 1, false));
-    // 7 inputs: runtime seqlen + topk plus valid_slots, num_slots must be positive.
-    EXPECT_NO_THROW(DraftBlockMask(q, k, k_cur, mask, seqlen, topk, valid, 2, 3, 1, false));
+    EXPECT_NO_THROW(DraftBlockMask(q, k, k_cur, mask, topk, valid, 2, 1));
+    EXPECT_NO_THROW(DraftBlockMask(q, k, k_cur, mask, topk, valid, 2, 3, DraftBlockMask::kLayoutUncompressed));
+    EXPECT_NO_THROW(DraftBlockMask(q, P(element::u8, PartialShape::dynamic(4)), k_cur, mask, topk, valid, 2, 3,
+                                   DraftBlockMask::kLayoutU8ByChannel));
     expect_validation_error(
         [&] {
-            DraftBlockMask(q, k, k_cur, mask, seqlen, topk, valid, 2, 0, 1, false);
+            DraftBlockMask(q, k, k_cur, mask, topk, valid, 2, 0);
         },
         "num_slots must be positive");
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// DraftBlockMask reference evaluation (CPU, f32)
+// ---------------------------------------------------------------------------------------------------------------
+
+namespace {
+
+// block_s = 4, D = 4, 2 heads, HW = 2: Nq = 4 query windows, a 4-window ring split into 2 slots and 2 cur windows.
+struct DbmEvalCase {
+    std::shared_ptr<DraftBlockMask> op;
+    ov::TensorVector inputs;  // [q, k_ring, k_cur, local_mask, topk, valid_slots]
+};
+
+DbmEvalCase make_dbm_eval_case(int64_t valid_slots) {
+    DbmEvalCase c;
+    c.op = std::make_shared<DraftBlockMask>(P(element::f32, {4, 4, 4}),
+                                            P(element::f32, {4, 4, 4}),
+                                            P(element::f32, {2, 4, 4}),
+                                            P(element::boolean, {2, 2}),
+                                            P(element::i64, {}),
+                                            P(element::i64, {}),
+                                            2,
+                                            2);
+    c.inputs = {make_tensor(element::f32, {4, 4, 4}, random_f32(4 * 4 * 4, 31)),
+                make_tensor(element::f32, {4, 4, 4}, random_f32(4 * 4 * 4, 32)),
+                make_tensor(element::f32, {2, 4, 4}, random_f32(2 * 4 * 4, 33)),
+                make_bool_tensor({2, 2}, {1, 1, 1, 1}),
+                make_i64_scalar(2),
+                make_i64_scalar(valid_slots)};
+    return c;
+}
+
+}  // namespace
+
+// valid_slots is a runtime value: negative or beyond num_slots is rejected, 0 and num_slots are legal.
+TEST(DraftBlockMaskOp, EvaluateValidSlotsRange) {
+    for (const int64_t bad : {int64_t{-1}, int64_t{3}}) {
+        SCOPED_TRACE("valid_slots = " + std::to_string(bad));
+        auto c = make_dbm_eval_case(bad);
+        ASSERT_TRUE(c.op->has_evaluate());
+        ov::TensorVector outputs{ov::Tensor(element::boolean, ov::Shape{1, 2, 4, 6})};
+        EXPECT_THROW(c.op->evaluate(outputs, c.inputs), ov::Exception);
+    }
+    for (const int64_t good : {int64_t{0}, int64_t{2}}) {
+        SCOPED_TRACE("valid_slots = " + std::to_string(good));
+        auto c = make_dbm_eval_case(good);
+        ov::TensorVector outputs{ov::Tensor(element::boolean, ov::Shape{1, 2, 4, 6})};
+        ASSERT_NO_THROW(EXPECT_TRUE(c.op->evaluate(outputs, c.inputs)));
+        EXPECT_EQ(outputs[0].get_shape(), (ov::Shape{1, 2, 4, 6}));
+        const char* m = outputs[0].data<const char>();
+        bool any = false;
+        bool ring_selected = false;
+        for (size_t row = 0; row < 2 * 4; ++row) {
+            for (size_t col = 0; col < 6; ++col) {
+                any = any || m[row * 6 + col] != 0;
+                ring_selected = ring_selected || (col < 4 && m[row * 6 + col] != 0);
+            }
+        }
+        EXPECT_TRUE(any);
+        if (good == 0) {
+            // No valid ring slot: no ring window can be selected.
+            EXPECT_FALSE(ring_selected);
+        }
+    }
+}
+
+// The mask is computed once: the output batch dim is always 1 and BlockSparseAttention-family ops broadcast it, so it
+// is accepted as block_mask of a batch-2 attention at shape-inference level.
+TEST(DraftBlockMaskOp, OutputBatchIsOneAndBroadcastsIntoBatchedAttention) {
+    const int64_t bs = 128, E = 64;
+    auto dbm = std::make_shared<DraftBlockMask>(P(element::f16, {4, bs, 2 * E}),    // Nq = 4
+                                                P(element::f16, {4, bs, 2 * E}),    // Nk_ring = 4
+                                                P(element::f16, {2, bs, 2 * E}),    // Nk_cur = 2
+                                                P(element::boolean, {2, 2}),        // HW = 2
+                                                I32(2),
+                                                I32(1),
+                                                2,
+                                                2);
+    EXPECT_EQ(dbm->get_output_partial_shape(0), (PartialShape{1, 2, 4, 6}));
+    EXPECT_EQ(dbm->get_output_element_type(0), element::boolean);
+
+    const int64_t B = 2;
+    std::shared_ptr<DualSourceBlockSparseAttention> attn;
+    ASSERT_NO_THROW(attn = std::make_shared<DualSourceBlockSparseAttention>(P(element::f16, {B, 4 * bs, 2, E}),
+                                                                             P(element::f16, {B, 4 * bs, 2, E}),
+                                                                             P(element::f16, {B, 4 * bs, 2, E}),
+                                                                             P(element::f16, {B, 2 * bs, 2, E}),
+                                                                             P(element::f16, {B, 2 * bs, 2, E}),
+                                                                             dbm,
+                                                                             S(),
+                                                                             bs,
+                                                                             bs));
+    EXPECT_EQ(attn->get_output_partial_shape(0), (PartialShape{B, 4 * bs, 2, E}));
+    // An explicit mask of batch B != 1 and != B is still rejected by the consumer.
+    expect_validation_error(
+        [&] {
+            DualSourceBlockSparseAttention(P(element::f16, {B + 2, 4 * bs, 2, E}),
+                                           P(element::f16, {B + 2, 4 * bs, 2, E}),
+                                           P(element::f16, {B + 2, 4 * bs, 2, E}),
+                                           P(element::f16, {B + 2, 2 * bs, 2, E}),
+                                           P(element::f16, {B + 2, 2 * bs, 2, E}),
+                                           P(element::boolean, {B, 2, 4, 6}),
+                                           S(),
+                                           bs,
+                                           bs);
+        },
+        "block_mask batch dim");
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -484,14 +1136,21 @@ std::shared_ptr<ov::Model> make_flashvsr_like_model() {
     auto v_cache = P(element::u8, {1, -1, 2, 132});
     auto k_cur_win = P(element::f16, {-1, 128, 256});
     auto local_mask = P(element::u8, {-1, -1});
-    auto seqlen = P(element::i64, {1});
     auto topk = P(element::i64, {1});
     auto valid = P(element::i64, {1});
-    auto dbm =
-        std::make_shared<DraftBlockMask>(q_win, k_cache, k_cur_win, local_mask, seqlen, topk, valid, 2, 3, 1, true);
+    auto dbm = std::make_shared<DraftBlockMask>(q_win,
+                                                k_cache,
+                                                k_cur_win,
+                                                local_mask,
+                                                topk,
+                                                valid,
+                                                2,
+                                                3,
+                                                DraftBlockMask::kLayoutU8ByChannel);
     auto q = P(element::f16, {1, -1, 2, 128});
     auto k_cur = P(element::f16, {1, -1, 2, 128});
     auto v_cur = P(element::f16, {1, -1, 2, 128});
+    auto scale = S();
     auto wi = P(element::i64, {-1});
     auto bsa = std::make_shared<BlockSparseAttentionWithCacheWrite>(q,
                                                                    k_cache,
@@ -499,6 +1158,7 @@ std::shared_ptr<ov::Model> make_flashvsr_like_model() {
                                                                    k_cur,
                                                                    v_cur,
                                                                    dbm,
+                                                                   scale,
                                                                    wi,
                                                                    128,
                                                                    128,
@@ -510,12 +1170,12 @@ std::shared_ptr<ov::Model> make_flashvsr_like_model() {
                                                            v_cache,
                                                            k_cur_win,
                                                            local_mask,
-                                                           seqlen,
                                                            topk,
                                                            valid,
                                                            q,
                                                            k_cur,
                                                            v_cur,
+                                                           scale,
                                                            wi});
 }
 
@@ -545,18 +1205,51 @@ TEST(FlashVsrOpsIr, RoundTripKeepsAttributes) {
     ASSERT_NE(dbm, nullptr);
     EXPECT_TRUE(bsa->get_key_cache_by_channel());
     EXPECT_EQ(bsa->get_block_size_q(), 128);
-    EXPECT_EQ(bsa->get_input_size(), 7u);
-    EXPECT_EQ(bsa->write_indices_idx(), 6u);
+    EXPECT_EQ(bsa->get_input_size(), BlockSparseAttentionWithCacheWrite::kInputs);
+    EXPECT_EQ(bsa->input_value(BlockSparseAttentionWithCacheWrite::WRITE_INDICES).get_element_type(), element::i64);
     EXPECT_EQ(dbm->get_num_slots(), 3);
     EXPECT_EQ(dbm->get_num_heads(), 2);
-    EXPECT_TRUE(dbm->get_key_cache_by_channel());
-    EXPECT_TRUE(dbm->has_valid_slots());
-    EXPECT_EQ(dbm->get_input_size(), 7u);
+    EXPECT_EQ(dbm->get_k_ring_layout(), DraftBlockMask::kLayoutU8ByChannel);
+    EXPECT_TRUE(dbm->is_k_ring_compressed());
+    EXPECT_EQ(dbm->get_input_size(), DraftBlockMask::kInputs);
+}
+
+// Read-only dual-source and single-source ops keep their attributes through the IR round trip too.
+TEST(FlashVsrOpsIr, RoundTripReadOnlyAttentionOps) {
+    ov::Core core;
+    core.add_extension(extension_library());
+    auto q = P(element::f16, {1, 256, 2, 64});
+    auto k = P(element::f16, {1, 256, 2, 64});
+    auto v = P(element::f16, {1, 256, 2, 64});
+    auto mask1 = P(element::boolean, {1, 2, 2, 2});
+    auto scale = S();
+    auto single = std::make_shared<BlockSparseAttention>(q, k, v, mask1, scale, 128, 128, false);
+    auto mask2 = P(element::boolean, {1, 2, 2, 4});
+    auto dual = std::make_shared<DualSourceBlockSparseAttention>(q, k, v, k, v, mask2, scale, 128, 128, true);
+    const auto model_in = std::make_shared<ov::Model>(ov::OutputVector{single, dual},
+                                                      ov::ParameterVector{q, k, v, mask1, mask2, scale});
+    const auto ir = serialize(model_in);
+    EXPECT_NE(ir.xml.find("type=\"BlockSparseAttention\" version=\"ve1\""), std::string::npos);
+    EXPECT_NE(ir.xml.find("type=\"DualSourceBlockSparseAttention\" version=\"ve1\""), std::string::npos);
+
+    auto model = core.read_model(ir.xml, ir.weights());
+    auto single_out = find_op<BlockSparseAttention>(model);
+    auto dual_out = find_op<DualSourceBlockSparseAttention>(model);
+    ASSERT_NE(single_out, nullptr);
+    ASSERT_NE(dual_out, nullptr);
+    EXPECT_FALSE(single_out->get_causal());
+    EXPECT_EQ(single_out->get_block_size_q(), 128);
+    EXPECT_EQ(single_out->get_input_size(), BlockSparseAttention::kInputs);
+    EXPECT_TRUE(dual_out->get_causal());
+    EXPECT_EQ(dual_out->get_block_size_q(), 128);
+    EXPECT_EQ(dual_out->get_block_size_kv(), 128);
+    EXPECT_EQ(dual_out->get_input_size(), DualSourceBlockSparseAttention::kInputs);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
 // Legacy IRs (version "extension") read through LegacyUpgradeOpExtension: one ve1 node per legacy node, same output
-// count and order, and saved back as ve1. Covered for BOTH arities of each op (R31-4, R31-6).
+// count and order, and saved back as ve1. Forms that cannot be expressed as an XML layer of the new fixed-arity node
+// (fewer legacy ports than the new node has inputs, or more) are driven through create_from_legacy() directly.
 // ---------------------------------------------------------------------------------------------------------------
 
 namespace {
@@ -624,264 +1317,441 @@ private:
     ov::AnyMap m_values;
 };
 
-// Rewrites the version of the operations the FlashVSR fork exported under its legacy `"extension"` opset version.
-// Only those two types have a legacy reader (`LegacyUpgradeOpExtension`); every other node keeps `ve1`.
-SerializedModel to_legacy_version(SerializedModel ir) {
-    for (const char* type : {"BlockSparseAttention", "DraftBlockMask"}) {
-        ir.xml = std::regex_replace(ir.xml,
-                                    std::regex(std::string("type=\"") + type + "\" version=\"ve1\""),
-                                    std::string("type=\"") + type + "\" version=\"extension\"");
-    }
-    EXPECT_NE(ir.xml.find("version=\"extension\""), std::string::npos);
+// Rewrites a ve1 layer of an already-serialized IR into the legacy `("BlockSparseAttention"|"DraftBlockMask",
+// "extension")` layer the FlashVSR fork exported. Only those two types have a legacy reader
+// (`LegacyUpgradeOpExtension`); every other node keeps `ve1`. The new ve1 attributes that the fork never wrote are
+// simply absent from the legacy layer (the reader keeps the default).
+SerializedModel to_legacy_version(SerializedModel ir, const std::string& ve1_type, const std::string& legacy_type) {
+    ir.xml = std::regex_replace(ir.xml,
+                                std::regex("type=\"" + ve1_type + "\" version=\"ve1\""),
+                                "type=\"" + legacy_type + "\" version=\"extension\"");
+    EXPECT_NE(ir.xml.find("type=\"" + legacy_type + "\" version=\"extension\""), std::string::npos);
     return ir;
 }
 
-// Read-only BlockSparseAttention in both arities: 6 inputs (dual source) and 7 (dual source + scale).
-std::shared_ptr<ov::Model> make_bsa_read_model(bool with_scale) {
+// Read-only attention models. Legacy BlockSparseAttention layers with 5 inputs (single source, scale given) and 7
+// inputs (dual source, scale given) are expressed with the ve1 classes that have the same port layout.
+std::shared_ptr<ov::Model> make_bsa_model() {
     auto q = P(element::f16, PartialShape::dynamic(4));
-    auto kc = P(element::f16, PartialShape::dynamic(4));
-    auto vc = P(element::f16, PartialShape::dynamic(4));
-    auto kn = P(element::f16, PartialShape::dynamic(4));
-    auto vn = P(element::f16, PartialShape::dynamic(4));
+    auto k = P(element::f16, PartialShape::dynamic(4));
+    auto v = P(element::f16, PartialShape::dynamic(4));
     auto mask = P(element::boolean, PartialShape::dynamic(4));
-    ov::ParameterVector params{q, kc, vc, kn, vn, mask};
-    std::shared_ptr<BlockSparseAttention> bsa;
-    if (with_scale) {
-        auto scale = P(element::f16, {});
-        params.push_back(scale);
-        bsa = std::make_shared<BlockSparseAttention>(q, kc, vc, kn, vn, mask, scale, 128, 128);
-    } else {
-        bsa = std::make_shared<BlockSparseAttention>(q, kc, vc, kn, vn, mask, 128, 128);
-    }
-    return std::make_shared<ov::Model>(ov::OutputVector{bsa}, params);
+    auto scale = S();
+    auto bsa = std::make_shared<BlockSparseAttention>(q, k, v, mask, scale, 128, 128);
+    return std::make_shared<ov::Model>(ov::OutputVector{bsa}, ov::ParameterVector{q, k, v, mask, scale});
 }
 
-// Cache-write BlockSparseAttention in both arities: 7 inputs (no scale) and 8 (scale + write_indices).
-std::shared_ptr<ov::Model> make_bsa_cache_write_model(bool with_scale) {
+std::shared_ptr<ov::Model> make_dual_source_model() {
     auto q = P(element::f16, PartialShape::dynamic(4));
     auto kc = P(element::f16, PartialShape::dynamic(4));
     auto vc = P(element::f16, PartialShape::dynamic(4));
     auto kn = P(element::f16, PartialShape::dynamic(4));
     auto vn = P(element::f16, PartialShape::dynamic(4));
     auto mask = P(element::boolean, PartialShape::dynamic(4));
+    auto scale = S();
+    auto bsa = std::make_shared<DualSourceBlockSparseAttention>(q, kc, vc, kn, vn, mask, scale, 128, 128);
+    return std::make_shared<ov::Model>(ov::OutputVector{bsa}, ov::ParameterVector{q, kc, vc, kn, vn, mask, scale});
+}
+
+// Cache-write attention (8 inputs: scale + write_indices).
+std::shared_ptr<ov::Model> make_bsa_cache_write_model() {
+    auto q = P(element::f16, PartialShape::dynamic(4));
+    auto kc = P(element::f16, PartialShape::dynamic(4));
+    auto vc = P(element::f16, PartialShape::dynamic(4));
+    auto kn = P(element::f16, PartialShape::dynamic(4));
+    auto vn = P(element::f16, PartialShape::dynamic(4));
+    auto mask = P(element::boolean, PartialShape::dynamic(4));
+    auto scale = S();
     auto wi = P(element::i64, {-1});
-    ov::ParameterVector params{q, kc, vc, kn, vn, mask};
-    std::shared_ptr<BlockSparseAttentionWithCacheWrite> bsa;
-    if (with_scale) {
-        auto scale = P(element::f16, {});
-        params.push_back(scale);
-        params.push_back(wi);
-        bsa = std::make_shared<BlockSparseAttentionWithCacheWrite>(q, kc, vc, kn, vn, mask, scale, wi, 128, 128);
-    } else {
-        params.push_back(wi);
-        bsa = std::make_shared<BlockSparseAttentionWithCacheWrite>(q, kc, vc, kn, vn, mask, wi, 128, 128);
-    }
-    return std::make_shared<ov::Model>(ov::OutputVector{bsa}, params);
+    auto bsa =
+        std::make_shared<BlockSparseAttentionWithCacheWrite>(q, kc, vc, kn, vn, mask, scale, wi, 128, 128);
+    return std::make_shared<ov::Model>(ov::OutputVector{bsa},
+                                       ov::ParameterVector{q, kc, vc, kn, vn, mask, scale, wi});
 }
 
-// DraftBlockMask in the 6-input (runtime seqlen + topk) or 7-input (+ valid_slots) dual-source form.
-std::shared_ptr<ov::Model> make_dbm_model(bool with_valid_slots) {
+// DraftBlockMask with its fixed 6 inputs [q, k_ring, k_cur, local_mask, topk, valid_slots].
+std::shared_ptr<ov::Model> make_dbm_model() {
     auto q = P(element::f16, PartialShape::dynamic(3));
     auto kr = P(element::f16, PartialShape::dynamic(3));
     auto kcur = P(element::f16, PartialShape::dynamic(3));
     auto mask = P(element::boolean, PartialShape::dynamic(2));
-    auto seqlen = P(element::i64, {1});
     auto topk = P(element::i64, {1});
     auto valid = P(element::i64, {1});
-    std::shared_ptr<DraftBlockMask> dbm;
-    ov::ParameterVector params{q, kr, kcur, mask, seqlen, topk};
-    if (with_valid_slots) {
-        dbm = std::make_shared<DraftBlockMask>(q, kr, kcur, mask, seqlen, topk, valid, 2, 3, 1, false);
-        params.push_back(valid);
-    } else {
-        dbm = std::make_shared<DraftBlockMask>(q, kr, kcur, mask, seqlen, topk, 2, 1, false);
+    auto dbm = std::make_shared<DraftBlockMask>(q, kr, kcur, mask, topk, valid, 2, 3);
+    return std::make_shared<ov::Model>(ov::OutputVector{dbm}, ov::ParameterVector{q, kr, kcur, mask, topk, valid});
+}
+
+// Attribute values of a legacy BlockSparseAttention layer, in the visitor map form of the legacy reader.
+ov::AnyMap legacy_bsa_attrs(bool write_to_cache, bool key_cache_by_channel = false) {
+    return {{"causal", false},
+            {"write_to_cache", write_to_cache},
+            {"key_cache_by_channel", key_cache_by_channel},
+            {"block_size_q", int64_t{128}},
+            {"block_size_kv", int64_t{128}}};
+}
+
+ov::OutputVector legacy_bsa_from(const ov::OutputVector& inputs, ov::AnyMap attrs) {
+    MapAttributeVisitor visitor{std::move(attrs)};
+    return BlockSparseAttention::create_from_legacy(inputs, visitor);
+}
+
+// The scale input of an upgraded node, as a scalar Constant value.
+float constant_scale_value(const ov::Output<ov::Node>& scale, element::Type expected_type) {
+    const auto c = ov::as_type_ptr<ov::op::v0::Constant>(scale.get_node_shared_ptr());
+    EXPECT_NE(c, nullptr) << "the scale must be a synthesized Constant";
+    if (c == nullptr) {
+        return 0.0f;
     }
-    return std::make_shared<ov::Model>(ov::OutputVector{dbm}, params);
+    EXPECT_EQ(c->get_element_type(), expected_type);
+    EXPECT_EQ(c->get_shape(), ov::Shape{});
+    return c->cast_vector<float>().at(0);
 }
 
 }  // namespace
 
-// Legacy read-only BlockSparseAttention: 4 inputs (single source) and 5 (single source + scale).
+// Legacy BlockSparseAttention read from a real version="extension" IR: 5 inputs (single source, scale given) become
+// ve1::BlockSparseAttention, 7 inputs with a float input 6 (dual source, scale given) become
+// ve1::DualSourceBlockSparseAttention.
 TEST(FlashVsrOpsIr, LegacyBlockSparseAttentionReadOnly) {
     ov::Core core;
     core.add_extension(extension_library());
-    for (const bool with_scale : {false, true}) {
-        const auto legacy = to_legacy_version(serialize(make_bsa_read_model(with_scale)));
+    {
+        const auto legacy = to_legacy_version(serialize(make_bsa_model()), "BlockSparseAttention", "BlockSparseAttention");
+        ASSERT_NO_FATAL_FAILURE(expect_legacy_upgrade(core, legacy.xml, legacy.weights(), "BlockSparseAttention", 5u));
+    }
+    {
+        const auto legacy = to_legacy_version(serialize(make_dual_source_model()),
+                                              "DualSourceBlockSparseAttention",
+                                              "BlockSparseAttention");
         ASSERT_NO_FATAL_FAILURE(
-            expect_legacy_upgrade(core, legacy.xml, legacy.weights(), "BlockSparseAttention", with_scale ? 7u : 6u));
+            expect_legacy_upgrade(core, legacy.xml, legacy.weights(), "DualSourceBlockSparseAttention", 7u));
+        auto model = core.read_model(legacy.xml, legacy.weights());
+        auto op = find_op<DualSourceBlockSparseAttention>(model);
+        ASSERT_NE(op, nullptr);
+        EXPECT_EQ(op->get_block_size_q(), 128);
+        EXPECT_FALSE(op->get_causal());
     }
 }
 
 // Legacy cache-write BlockSparseAttention: the fork selected this form with `write_to_cache="true"` on the SAME
-// ("BlockSparseAttention", "extension") layer (7/8 inputs). It must come back as the fixed-arity
-// BlockSparseAttentionWithCacheWrite, with the mode attribute set explicitly by the upgrade and no attribute to carry
-// in the new IR.
+// ("BlockSparseAttention", "extension") layer (here the 8-input form). It must come back as the fixed-arity
+// BlockSparseAttentionWithCacheWrite, with no mode attribute to carry in the new IR.
 TEST(FlashVsrOpsIr, LegacyBlockSparseAttentionWithCacheWrite) {
     ov::Core core;
     core.add_extension(extension_library());
-    for (const bool with_scale : {false, true}) {
-        auto ir = serialize(make_bsa_cache_write_model(with_scale));
-        // The legacy layer: same op name and legacy version, plus the write_to_cache marker of the fork.
-        ir.xml = std::regex_replace(ir.xml,
-                                    std::regex("type=\"BlockSparseAttentionWithCacheWrite\" version=\"ve1\""),
-                                    "type=\"BlockSparseAttention\" version=\"extension\"");
-        ASSERT_NE(ir.xml.find("type=\"BlockSparseAttention\" version=\"extension\""), std::string::npos);
-        // Inject the legacy mode attribute right after the opening <data of that layer.
-        const std::string layer_tag = "<data num_heads=";
-        (void)layer_tag;
-        const auto node_pos = ir.xml.find("type=\"BlockSparseAttention\" version=\"extension\"");
-        const auto data_pos = ir.xml.find("<data ", node_pos);
-        ASSERT_NE(data_pos, std::string::npos);
-        ir.xml.insert(data_pos + std::strlen("<data "), "write_to_cache=\"true\" ");
+    auto ir = to_legacy_version(serialize(make_bsa_cache_write_model()),
+                                "BlockSparseAttentionWithCacheWrite",
+                                "BlockSparseAttention");
+    // Inject the legacy mode attribute right after the opening <data of that layer.
+    const auto node_pos = ir.xml.find("type=\"BlockSparseAttention\" version=\"extension\"");
+    ASSERT_NE(node_pos, std::string::npos);
+    const auto data_pos = ir.xml.find("<data ", node_pos);
+    ASSERT_NE(data_pos, std::string::npos);
+    ir.xml.insert(data_pos + std::strlen("<data "), "write_to_cache=\"true\" ");
 
-        ASSERT_NO_FATAL_FAILURE(
-            expect_legacy_upgrade(core, ir.xml, ir.weights(), "BlockSparseAttentionWithCacheWrite", with_scale ? 8u : 7u));
-        auto model = core.read_model(ir.xml, ir.weights());
-        auto op = find_op<BlockSparseAttentionWithCacheWrite>(model);
+    ASSERT_NO_FATAL_FAILURE(
+        expect_legacy_upgrade(core, ir.xml, ir.weights(), "BlockSparseAttentionWithCacheWrite", 8u));
+    auto model = core.read_model(ir.xml, ir.weights());
+    auto op = find_op<BlockSparseAttentionWithCacheWrite>(model);
+    ASSERT_NE(op, nullptr);
+    EXPECT_EQ(op->input_value(BlockSparseAttentionWithCacheWrite::WRITE_INDICES).get_element_type(), element::i64);
+    // `write_to_cache` is the class itself in ve1: the re-serialized IR carries no such attribute.
+    const auto resaved = serialize(model);
+    EXPECT_EQ(resaved.xml.find("write_to_cache="), std::string::npos);
+
+    // A write-back layer that does not say write_to_cache="true" is inconsistent and must not be read.
+    auto inconsistent = to_legacy_version(serialize(make_bsa_cache_write_model()),
+                                          "BlockSparseAttentionWithCacheWrite",
+                                          "BlockSparseAttention");
+    EXPECT_THROW(core.read_model(inconsistent.xml, inconsistent.weights()), ov::Exception);
+}
+
+// Legacy forms without a scale: create_from_legacy() synthesizes the scalar Constant 1/sqrt(E) of the query type.
+TEST(FlashVsrOpsIr, LegacyBlockSparseAttention4InputSynthesizesScale) {
+    for (const auto& [et, E] : {std::pair<element::Type, int64_t>{element::f32, 48},
+                                std::pair<element::Type, int64_t>{element::f16, 64}}) {
+        SCOPED_TRACE(et.get_type_name());
+        auto q = P(et, {1, 128, 2, E});
+        auto k = P(et, {1, 128, 2, E});
+        auto v = P(et, {1, 128, 2, E});
+        auto mask = P(element::boolean, {1, 2, 1, 1});
+        const auto outputs = legacy_bsa_from({q, k, v, mask}, legacy_bsa_attrs(false));
+        ASSERT_EQ(outputs.size(), 1u);
+        auto op = ov::as_type_ptr<BlockSparseAttention>(outputs[0].get_node_shared_ptr());
         ASSERT_NE(op, nullptr);
-        EXPECT_EQ(op->has_scale(), with_scale);
-        // `write_to_cache` is the class itself in ve1: the re-serialized IR carries no such attribute.
-        const auto resaved = serialize(model);
-        EXPECT_EQ(resaved.xml.find("write_to_cache="), std::string::npos);
+        EXPECT_STREQ(op->get_type_info().version_id, "ve1");
+        ASSERT_EQ(op->get_input_size(), 5u);
+        EXPECT_EQ(op->get_block_size_q(), 128);
+        EXPECT_EQ(op->input_value(0).get_node_shared_ptr(), q);
+        EXPECT_NEAR(constant_scale_value(op->input_value(BlockSparseAttention::SCALE), et),
+                    1.0f / std::sqrt(static_cast<float>(E)),
+                    1e-3f);
     }
 }
 
-// Legacy DraftBlockMask, all five forms. Scheme B: `ve1::DraftBlockMask` keeps the runtime `seqlen` placeholder input
-// at its historical position, so every legacy layer upgrades to a node with the SAME number of input ports -- the
-// deserializer walks the XML `<input><port>` list by index and addresses `ovNode->input(index)`, so a shorter node
-// would throw "Input index out of range". Each form is read back through ov::Core::read_model from a real
-// version="extension" XML and must serialize again as version="ve1".
+// A scale that the legacy IR carries is kept as it is (5 inputs), not replaced by a synthesized one.
+TEST(FlashVsrOpsIr, LegacyBlockSparseAttention5InputKeepsScale) {
+    auto q = P(element::f16, {1, 128, 2, 64});
+    auto k = P(element::f16, {1, 128, 2, 64});
+    auto v = P(element::f16, {1, 128, 2, 64});
+    auto mask = P(element::boolean, {1, 2, 1, 1});
+    auto scale = S();
+    const auto outputs = legacy_bsa_from({q, k, v, mask, scale}, legacy_bsa_attrs(false));
+    ASSERT_EQ(outputs.size(), 1u);
+    auto op = ov::as_type_ptr<BlockSparseAttention>(outputs[0].get_node_shared_ptr());
+    ASSERT_NE(op, nullptr);
+    EXPECT_EQ(op->input_value(BlockSparseAttention::SCALE).get_node_shared_ptr(), scale);
+}
+
+// 6 inputs (dual source, no scale) -> DualSourceBlockSparseAttention with a synthesized scale; 7 inputs with a
+// floating-point input 6 -> DualSourceBlockSparseAttention with that scale.
+TEST(FlashVsrOpsIr, LegacyBlockSparseAttentionDualSourceForms) {
+    const int64_t E = 64;
+    auto q = P(element::f16, {1, 128, 2, E});
+    auto kc = P(element::f16, {1, 128, 2, E});
+    auto vc = P(element::f16, {1, 128, 2, E});
+    auto kn = P(element::f16, {1, 128, 2, E});
+    auto vn = P(element::f16, {1, 128, 2, E});
+    auto mask = P(element::boolean, {1, 2, 1, 2});
+    {
+        const auto outputs = legacy_bsa_from({q, kc, vc, kn, vn, mask}, legacy_bsa_attrs(false));
+        ASSERT_EQ(outputs.size(), 1u);
+        auto op = ov::as_type_ptr<DualSourceBlockSparseAttention>(outputs[0].get_node_shared_ptr());
+        ASSERT_NE(op, nullptr);
+        ASSERT_EQ(op->get_input_size(), 7u);
+        EXPECT_NEAR(constant_scale_value(op->input_value(DualSourceBlockSparseAttention::SCALE), element::f16),
+                    1.0f / std::sqrt(static_cast<float>(E)),
+                    1e-3f);
+    }
+    {
+        auto scale = S();
+        const auto outputs = legacy_bsa_from({q, kc, vc, kn, vn, mask, scale}, legacy_bsa_attrs(false));
+        ASSERT_EQ(outputs.size(), 1u);
+        auto op = ov::as_type_ptr<DualSourceBlockSparseAttention>(outputs[0].get_node_shared_ptr());
+        ASSERT_NE(op, nullptr);
+        ASSERT_EQ(op->get_input_size(), 7u);
+        EXPECT_EQ(op->input_value(DualSourceBlockSparseAttention::SCALE).get_node_shared_ptr(), scale);
+    }
+}
+
+// 7 inputs whose input 6 is i32/i64: write_indices (no scale) -> BlockSparseAttentionWithCacheWrite with a synthesized
+// scale; the legacy write_to_cache attribute must say so. 8 inputs -> BlockSparseAttentionWithCacheWrite as is.
+TEST(FlashVsrOpsIr, LegacyBlockSparseAttentionWriteForms) {
+    const int64_t E = 64;
+    auto q = P(element::f16, {1, 128, 2, E});
+    auto kc = P(element::f16, {1, 128, 2, E});
+    auto vc = P(element::f16, {1, 128, 2, E});
+    auto kn = P(element::f16, {1, 128, 2, E});
+    auto vn = P(element::f16, {1, 128, 2, E});
+    auto mask = P(element::boolean, {1, 2, 1, 2});
+    for (const auto index_type : {element::i32, element::i64}) {
+        SCOPED_TRACE(index_type.get_type_name());
+        auto wi = P(index_type, {1});
+        const auto outputs = legacy_bsa_from({q, kc, vc, kn, vn, mask, wi}, legacy_bsa_attrs(true));
+        ASSERT_EQ(outputs.size(), 1u);
+        auto op = ov::as_type_ptr<BlockSparseAttentionWithCacheWrite>(outputs[0].get_node_shared_ptr());
+        ASSERT_NE(op, nullptr);
+        ASSERT_EQ(op->get_input_size(), BlockSparseAttentionWithCacheWrite::kInputs);
+        EXPECT_NEAR(constant_scale_value(op->input_value(BlockSparseAttentionWithCacheWrite::SCALE), element::f16),
+                    1.0f / std::sqrt(static_cast<float>(E)),
+                    1e-3f);
+        EXPECT_EQ(op->input_value(BlockSparseAttentionWithCacheWrite::WRITE_INDICES).get_node_shared_ptr(), wi);
+        EXPECT_FALSE(op->get_key_cache_by_channel());
+    }
+    {
+        // The legacy key_cache_by_channel attribute is carried over (int8 cache, 7 inputs with write_indices).
+        const auto k_last = BlockSparseAttentionWithCacheWrite::get_packed_cache_last_dim(E, true, true);
+        const auto v_last = BlockSparseAttentionWithCacheWrite::get_packed_cache_last_dim(E, true, false);
+        const auto outputs = legacy_bsa_from({q,
+                                              P(element::u8, {1, 128, 2, k_last}),
+                                              P(element::u8, {1, 128, 2, v_last}),
+                                              kn,
+                                              vn,
+                                              mask,
+                                              P(element::i32, {1})},
+                                             legacy_bsa_attrs(true, true));
+        auto op = ov::as_type_ptr<BlockSparseAttentionWithCacheWrite>(outputs.at(0).get_node_shared_ptr());
+        ASSERT_NE(op, nullptr);
+        EXPECT_TRUE(op->get_key_cache_by_channel());
+    }
+    {
+        auto scale = S();
+        auto wi = P(element::i64, {1});
+        const auto outputs = legacy_bsa_from({q, kc, vc, kn, vn, mask, scale, wi}, legacy_bsa_attrs(true));
+        auto op = ov::as_type_ptr<BlockSparseAttentionWithCacheWrite>(outputs.at(0).get_node_shared_ptr());
+        ASSERT_NE(op, nullptr);
+        EXPECT_EQ(op->input_value(BlockSparseAttentionWithCacheWrite::SCALE).get_node_shared_ptr(), scale);
+        EXPECT_EQ(op->input_value(BlockSparseAttentionWithCacheWrite::WRITE_INDICES).get_node_shared_ptr(), wi);
+    }
+}
+
+// The input count and the legacy write_to_cache attribute must agree; unsupported element types and counts throw.
+TEST(FlashVsrOpsIr, LegacyBlockSparseAttentionRejectsInconsistentForms) {
+    const int64_t E = 64;
+    auto q = P(element::f16, {1, 128, 2, E});
+    auto k = P(element::f16, {1, 128, 2, E});
+    auto v = P(element::f16, {1, 128, 2, E});
+    auto mask = P(element::boolean, {1, 2, 1, 2});
+    auto single_mask = P(element::boolean, {1, 2, 1, 1});
+    // Write form (i64 input 6) without write_to_cache="true".
+    EXPECT_THROW(legacy_bsa_from({q, k, v, k, v, mask, P(element::i64, {1})}, legacy_bsa_attrs(false)), ov::Exception);
+    // Read-only form with write_to_cache="true".
+    EXPECT_THROW(legacy_bsa_from({q, k, v, single_mask}, legacy_bsa_attrs(true)), ov::Exception);
+    EXPECT_THROW(legacy_bsa_from({q, k, v, k, v, mask, S()}, legacy_bsa_attrs(true)), ov::Exception);
+    // 7 inputs whose input 6 is neither a floating-point scale nor an integer write_indices.
+    EXPECT_THROW(legacy_bsa_from({q, k, v, k, v, mask, P(element::boolean, {1})}, legacy_bsa_attrs(false)),
+                 ov::Exception);
+    EXPECT_THROW(legacy_bsa_from({q, k, v, k, v, mask, P(element::boolean, {1})}, legacy_bsa_attrs(true)),
+                 ov::Exception);
+    // Unsupported input counts.
+    EXPECT_THROW(legacy_bsa_from({q, k, v}, legacy_bsa_attrs(false)), ov::Exception);
+    // A synthesized scale needs a floating-point query of static shape [B, Lq, Hq, E].
+    EXPECT_THROW(legacy_bsa_from({P(element::f16, PartialShape::dynamic(4)), k, v, single_mask},
+                                 legacy_bsa_attrs(false)),
+                 ov::Exception);
+}
+
+// Legacy DraftBlockMask read from a real version="extension" IR. The legacy 6-input form is
+// [q, k_ring, k_cur, local_mask, seqlen, topk]; the ve1 node drops `seqlen`, so it has 6 inputs again with the legacy
+// `topk` at input 4 and a synthesized valid_slots Constant at input 5. The XML is obtained by renaming the version of
+// a canonical 6-port IR (the legacy `num_heads` attribute is shared; `num_slots` / `k_ring_layout` are ignored or
+// derived by the legacy reader), so its 6 `<input><port>` entries map onto the 6 ports of the new node.
+// NOTE: a legacy layer with 7 input ports (old valid_slots form) cannot be expressed this way: the IR deserializer
+// indexes the XML ports against the new, shorter node; that form is covered through create_from_legacy() below.
+TEST(FlashVsrOpsIr, LegacyDraftBlockMask6InputXmlDropsSeqlen) {
+    ov::Core core;
+    core.add_extension(extension_library());
+    const auto legacy = to_legacy_version(serialize(make_dbm_model()), "DraftBlockMask", "DraftBlockMask");
+    ASSERT_NO_FATAL_FAILURE(expect_legacy_upgrade(core, legacy.xml, legacy.weights(), "DraftBlockMask", 6u));
+    auto model = core.read_model(legacy.xml, legacy.weights());
+    auto dbm = find_op<DraftBlockMask>(model);
+    ASSERT_NE(dbm, nullptr);
+    EXPECT_EQ(dbm->get_num_heads(), 2);
+    // The 6-input legacy form has no valid_slots: one slot, fully valid.
+    EXPECT_EQ(dbm->get_num_slots(), 1);
+    EXPECT_EQ(dbm->get_k_ring_layout(), DraftBlockMask::kLayoutUncompressed);
+    const auto valid = ov::as_type_ptr<ov::op::v0::Constant>(
+        dbm->input_value(DraftBlockMask::VALID_SLOTS).get_node_shared_ptr());
+    ASSERT_NE(valid, nullptr);
+    EXPECT_EQ(valid->get_element_type(), element::i32);
+    EXPECT_EQ(valid->cast_vector<int64_t>().at(0), 1);
+    EXPECT_EQ(dbm->clone_with_new_inputs(dbm->input_values())->get_input_size(), DraftBlockMask::kInputs);
+}
+
 namespace {
 
-std::shared_ptr<ov::Model> make_dbm_legacy_model(size_t n_inputs) {
-    auto q = P(element::f16, PartialShape::dynamic(3));
-    auto k = P(element::f16, PartialShape::dynamic(3));
-    auto kr = P(element::f16, PartialShape::dynamic(3));
-    auto kcur = P(element::f16, PartialShape::dynamic(3));
-    auto mask = P(element::boolean, PartialShape::dynamic(2));
-    auto seqlen = P(element::i64, {1});
-    auto topk = P(element::i64, {1});
-    auto valid = P(element::i64, {1});
-    std::shared_ptr<DraftBlockMask> dbm;
-    ov::ParameterVector params;
-    switch (n_inputs) {
-    case 3:  // single source, attribute seqlen/topk
-        dbm = std::make_shared<DraftBlockMask>(q, k, mask, 2, 2, 3);
-        params = {q, k, mask};
-        break;
-    case 4:  // dual source, attribute seqlen/topk
-        dbm = std::make_shared<DraftBlockMask>(q, kr, kcur, mask, 2, 2, 3, 1, false);
-        params = {q, kr, kcur, mask};
-        break;
-    case 5:  // single source, runtime seqlen + topk
-        dbm = std::make_shared<DraftBlockMask>(q, k, mask, seqlen, topk, 2);
-        params = {q, k, mask, seqlen, topk};
-        break;
-    case 6:  // dual source, runtime seqlen + topk
-        dbm = std::make_shared<DraftBlockMask>(q, kr, kcur, mask, seqlen, topk, 2, 1, false);
-        params = {q, kr, kcur, mask, seqlen, topk};
-        break;
-    default:  // 7: dual source, runtime seqlen + topk + valid_slots
-        dbm = std::make_shared<DraftBlockMask>(q, kr, kcur, mask, seqlen, topk, valid, 2, 3, 1, false);
-        params = {q, kr, kcur, mask, seqlen, topk, valid};
-        break;
-    }
-    return std::make_shared<ov::Model>(ov::OutputVector{dbm}, params);
+ov::OutputVector legacy_dbm_from(const ov::OutputVector& inputs, bool key_cache_by_channel = false, int64_t topk = 3) {
+    MapAttributeVisitor visitor{{{"num_heads", int64_t{2}},
+                                 {"seqlen", int64_t{-1}},
+                                 {"topk", topk},
+                                 {"batch_size", int64_t{1}},
+                                 {"num_slots", int64_t{3}},
+                                 {"key_cache_by_channel", key_cache_by_channel}}};
+    return DraftBlockMask::create_from_legacy(inputs, visitor);
 }
 
 }  // namespace
 
-// Real read_model(version="extension") upgrade for every legacy DraftBlockMask arity, then ov::serialize writes ve1.
-// The XML of each form is obtained by rewriting an already-canonical IR's version attribute and stripping the new
-// ve1-only mode attributes (`multisource`, `has_valid_slots`) that the FlashVSR fork never serialized.
-TEST(FlashVsrOpsIr, LegacyDraftBlockMaskAllFormsUpgradeLosslessly) {
-    ov::Core core;
-    core.add_extension(extension_library());
-    const auto strip_attr = [](std::string& xml, const std::string& attr) {
-        const std::string needle = " " + attr + "=\"";
-        const auto pos = xml.find(needle);
-        if (pos != std::string::npos) {
-            const auto end = xml.find('"', pos + needle.size());
-            ASSERT_NE(end, std::string::npos);
-            xml.erase(pos, end - pos + 1);
-        }
-    };
-    for (const size_t n : {3u, 4u, 5u, 6u, 7u}) {
-        SCOPED_TRACE("legacy DraftBlockMask with " + std::to_string(n) + " inputs");
-        auto legacy = to_legacy_version(serialize(make_dbm_legacy_model(n)));
-        strip_attr(legacy.xml, "multisource");
-        strip_attr(legacy.xml, "has_valid_slots");
-        ASSERT_NE(legacy.xml.find("type=\"DraftBlockMask\" version=\"extension\""), std::string::npos);
-        ASSERT_EQ(legacy.xml.find("multisource="), std::string::npos);
-        ASSERT_EQ(legacy.xml.find("has_valid_slots="), std::string::npos);
-        // Port-for-port: the legacy XML declares exactly n input ports, which is what the reader indexes.
-        ASSERT_NO_FATAL_FAILURE(expect_legacy_upgrade(core, legacy.xml, legacy.weights(), "DraftBlockMask", n));
-
-        auto model = core.read_model(legacy.xml, legacy.weights());
-        auto dbm = find_op<DraftBlockMask>(model);
-        ASSERT_NE(dbm, nullptr);
-        EXPECT_EQ(dbm->get_input_size(), n);
-        // The attributes of the form: the runtime forms carry the -1 sentinels and the placeholder input.
-        const bool runtime = n >= 5;
-        EXPECT_EQ(dbm->is_multisource(), n != 3 && n != 5);
-        EXPECT_EQ(dbm->has_valid_slots(), n == 7);
-        EXPECT_EQ(dbm->get_seqlen(), runtime ? -1 : 2);
-        EXPECT_EQ(dbm->get_topk(), runtime ? -1 : 3);
-        EXPECT_EQ(dbm->get_num_heads(), 2);
-        // The runtime `seqlen` placeholder survived the read at its historical position (right before `topk`).
-        if (runtime) {
-            const size_t seqlen_idx = (n == 5) ? 3u : 4u;
-            EXPECT_EQ(dbm->get_input_element_type(seqlen_idx), element::i64) << "seqlen placeholder";
-            EXPECT_EQ(dbm->get_input_element_type(seqlen_idx + 1), element::i64) << "topk";
-        }
-        // Cloning keeps the arity (clone_with_new_inputs' form dispatch also covers the placeholder).
-        EXPECT_EQ(dbm->clone_with_new_inputs(dbm->input_values())->get_input_size(), n);
-    }
-}
-
-// Directly drive create_from_legacy() for the dual-source runtime form without the new ve1 mode attributes:
-// the legacy ports map 1:1 onto the canonical node, `seqlen` included, and mode attributes are derived from arity.
-TEST(FlashVsrOpsIr, LegacyDraftBlockMaskCreateFromLegacyKeepsEveryPort) {
+// Legacy 6-input form (runtime seqlen + topk): `seqlen` is dropped, topk is kept, valid_slots is synthesized as
+// Constant(i32 1) with a single slot.
+TEST(FlashVsrOpsIr, LegacyDraftBlockMask6InputDropsSeqlen) {
     auto q = P(element::f16, PartialShape::dynamic(3));
     auto kr = P(element::f16, PartialShape::dynamic(3));
     auto kcur = P(element::f16, PartialShape::dynamic(3));
     auto mask = P(element::boolean, PartialShape::dynamic(2));
     auto seqlen_param = P(element::i64, {1});
     auto topk_param = P(element::i64, {1});
-
-    MapAttributeVisitor visitor{{{"num_heads", int64_t{2}},
-                                 {"seqlen", int64_t{-1}},
-                                 {"topk", int64_t{-1}},
-                                 {"batch_size", int64_t{1}},
-                                 {"num_slots", int64_t{0}},
-                                 {"key_cache_by_channel", false}}};
-    const auto outputs = ov::op::extension::ve1::DraftBlockMask::create_from_legacy(
-        ov::OutputVector{q, kr, kcur, mask, seqlen_param, topk_param},
-        visitor);
+    const auto outputs = legacy_dbm_from({q, kr, kcur, mask, seqlen_param, topk_param});
     ASSERT_EQ(outputs.size(), 1u) << "one node per legacy node, same output count";
     auto dbm = ov::as_type_ptr<DraftBlockMask>(outputs.at(0).get_node_shared_ptr());
     ASSERT_NE(dbm, nullptr);
     EXPECT_STREQ(dbm->get_type_info().version_id, "ve1");
-    EXPECT_EQ(dbm->get_input_size(), 6u) << "the legacy 6-input form keeps all of its ports";
-    // q, k_ring, k_cur, local_mask, seqlen, topk -- same order as the legacy IR.
-    EXPECT_EQ(dbm->input_value(0).get_node_shared_ptr(), q);
-    EXPECT_EQ(dbm->input_value(1).get_node_shared_ptr(), kr);
-    EXPECT_EQ(dbm->input_value(2).get_node_shared_ptr(), kcur);
-    EXPECT_EQ(dbm->input_value(3).get_node_shared_ptr(), mask);
-    EXPECT_EQ(dbm->input_value(4).get_node_shared_ptr(), seqlen_param) << "seqlen placeholder, not dropped";
-    EXPECT_EQ(dbm->input_value(5).get_node_shared_ptr(), topk_param) << "topk stays last";
-    EXPECT_TRUE(dbm->is_multisource());
-    EXPECT_FALSE(dbm->has_valid_slots());
-    EXPECT_EQ(dbm->get_seqlen(), -1);
-    EXPECT_EQ(dbm->get_topk(), -1);
+    ASSERT_EQ(dbm->get_input_size(), DraftBlockMask::kInputs);
+    EXPECT_EQ(dbm->input_value(DraftBlockMask::Q_WINDOWS).get_node_shared_ptr(), q);
+    EXPECT_EQ(dbm->input_value(DraftBlockMask::K_RING).get_node_shared_ptr(), kr);
+    EXPECT_EQ(dbm->input_value(DraftBlockMask::K_CUR).get_node_shared_ptr(), kcur);
+    EXPECT_EQ(dbm->input_value(DraftBlockMask::LOCAL_MASK).get_node_shared_ptr(), mask);
+    // The old topk (input 5) moves to input 4; the seqlen parameter is not consumed any more.
+    EXPECT_EQ(dbm->input_value(DraftBlockMask::TOPK).get_node_shared_ptr(), topk_param);
+    EXPECT_TRUE(seqlen_param->output(0).get_target_inputs().empty());
+    const auto valid = ov::as_type_ptr<ov::op::v0::Constant>(
+        dbm->input_value(DraftBlockMask::VALID_SLOTS).get_node_shared_ptr());
+    ASSERT_NE(valid, nullptr);
+    EXPECT_EQ(valid->get_element_type(), element::i32);
+    EXPECT_EQ(valid->cast_vector<int64_t>().at(0), 1);
+    EXPECT_EQ(dbm->get_num_slots(), 1);
     EXPECT_EQ(dbm->get_num_heads(), 2);
+    EXPECT_EQ(dbm->get_k_ring_layout(), DraftBlockMask::kLayoutUncompressed);
     EXPECT_EQ(dbm->get_output_size(), 1u);
-    EXPECT_EQ(dbm->get_input_element_type(4), element::i64);
-    EXPECT_EQ(dbm->get_input_element_type(5), element::i64);
+}
+
+// Legacy 4-input form (attribute topk): topk becomes an i32 Constant, valid_slots the Constant 1 (num_slots = 1).
+TEST(FlashVsrOpsIr, LegacyDraftBlockMask4InputSynthesizesTopk) {
+    auto q = P(element::f16, {4, 128, 4});
+    auto kr = P(element::f16, {2, 128, 4});
+    auto kcur = P(element::f16, {2, 128, 4});
+    auto mask = P(element::boolean, {2, 2});
+    const auto outputs = legacy_dbm_from({q, kr, kcur, mask}, false, 3);
+    auto dbm = ov::as_type_ptr<DraftBlockMask>(outputs.at(0).get_node_shared_ptr());
+    ASSERT_NE(dbm, nullptr);
+    ASSERT_EQ(dbm->get_input_size(), DraftBlockMask::kInputs);
+    const auto topk = ov::as_type_ptr<ov::op::v0::Constant>(dbm->input_value(DraftBlockMask::TOPK).get_node_shared_ptr());
+    ASSERT_NE(topk, nullptr);
+    EXPECT_EQ(topk->get_element_type(), element::i32);
+    EXPECT_EQ(topk->cast_vector<int64_t>().at(0), 3);
+    const auto valid = ov::as_type_ptr<ov::op::v0::Constant>(
+        dbm->input_value(DraftBlockMask::VALID_SLOTS).get_node_shared_ptr());
+    ASSERT_NE(valid, nullptr);
+    EXPECT_EQ(valid->cast_vector<int64_t>().at(0), 1);
+    EXPECT_EQ(dbm->get_num_slots(), 1);
+    EXPECT_EQ(dbm->get_output_partial_shape(0), (PartialShape{1, 2, 4, 4}));
+}
+
+// Legacy 7-input form keeps its valid_slots input and its num_slots attribute; the layout follows the ring dtype
+// (u8 -> by_channel when the legacy key_cache_by_channel attribute is set, by_token otherwise).
+TEST(FlashVsrOpsIr, LegacyDraftBlockMask7InputKeepsValidSlotsAndLayout) {
+    auto q = P(element::f16, PartialShape::dynamic(3));
+    auto kcur = P(element::f16, PartialShape::dynamic(3));
+    auto mask = P(element::boolean, PartialShape::dynamic(2));
+    auto seqlen_param = P(element::i64, {1});
+    auto topk_param = P(element::i64, {1});
+    auto valid_param = P(element::i64, {1});
+    {
+        auto kr = P(element::f16, PartialShape::dynamic(3));
+        const auto outputs = legacy_dbm_from({q, kr, kcur, mask, seqlen_param, topk_param, valid_param});
+        auto dbm = ov::as_type_ptr<DraftBlockMask>(outputs.at(0).get_node_shared_ptr());
+        ASSERT_NE(dbm, nullptr);
+        ASSERT_EQ(dbm->get_input_size(), DraftBlockMask::kInputs);
+        EXPECT_EQ(dbm->input_value(DraftBlockMask::TOPK).get_node_shared_ptr(), topk_param);
+        EXPECT_EQ(dbm->input_value(DraftBlockMask::VALID_SLOTS).get_node_shared_ptr(), valid_param);
+        EXPECT_EQ(dbm->get_num_slots(), 3);
+        EXPECT_EQ(dbm->get_k_ring_layout(), DraftBlockMask::kLayoutUncompressed);
+    }
+    for (const bool by_channel : {false, true}) {
+        SCOPED_TRACE(by_channel ? "by_channel" : "by_token");
+        auto kr = P(element::u8, {1, 1536, 2, 160});
+        const auto outputs =
+            legacy_dbm_from({q, kr, kcur, mask, seqlen_param, topk_param, valid_param}, by_channel);
+        auto dbm = ov::as_type_ptr<DraftBlockMask>(outputs.at(0).get_node_shared_ptr());
+        ASSERT_NE(dbm, nullptr);
+        EXPECT_EQ(dbm->get_k_ring_layout(),
+                  by_channel ? DraftBlockMask::kLayoutU8ByChannel : DraftBlockMask::kLayoutU8ByToken);
+        EXPECT_TRUE(dbm->is_k_ring_compressed());
+    }
+}
+
+// Only the dual-source legacy forms (4, 6, 7 inputs) have a ve1 counterpart.
+TEST(FlashVsrOpsIr, LegacyDraftBlockMaskSingleSourceFormsAreRejected) {
+    auto q = P(element::f16, PartialShape::dynamic(3));
+    auto k = P(element::f16, PartialShape::dynamic(3));
+    auto mask = P(element::boolean, PartialShape::dynamic(2));
+    // 3: [q, k, local_mask]; 5: [q, k, local_mask, seqlen, topk]
+    EXPECT_THROW(legacy_dbm_from({q, k, mask}), ov::Exception);
+    EXPECT_THROW(legacy_dbm_from({q, k, mask, P(element::i64, {1}), P(element::i64, {1})}), ov::Exception);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Form table: an IR whose attributes disagree with the input count is rejected on read (no silent reinterpretation)
+// Fixed-arity IRs: every ve1 op reads back as itself and an IR with a wrong attribute value is rejected on read
 // ---------------------------------------------------------------------------------------------------------------
 
 namespace {
@@ -901,40 +1771,33 @@ void expect_read_rejected(const std::string& xml, const ov::Tensor& weights) {
 
 }  // namespace
 
-TEST(FlashVsrOpsIr, FormTableLegalIrsStillRead) {
+TEST(FlashVsrOpsIr, FixedArityIrsStillRead) {
     ov::Core core;
     core.add_extension(extension_library());
-    for (const auto& model : {make_bsa_read_model(false),
-                              make_bsa_read_model(true),
-                              make_bsa_cache_write_model(false),
-                              make_bsa_cache_write_model(true),
-                              make_dbm_model(false),
-                              make_dbm_model(true),
-                              make_dbm_legacy_model(3),
-                              make_dbm_legacy_model(4),
-                              make_dbm_legacy_model(5)}) {
+    for (const auto& model : {make_bsa_model(), make_dual_source_model(), make_bsa_cache_write_model(), make_dbm_model()}) {
         const auto ir = serialize(model);
         EXPECT_NO_THROW(core.read_model(ir.xml, ir.weights()));
     }
 }
 
-
-// The runtime-course forms must serialize the -1 sentinels: a positive seqlen/topk attribute alongside a runtime input
-// is an inconsistent IR. (The 6/7-input forms are the runtime ones; the 5-input single-source form is covered by the
-// per-form upgrade test above.)
-TEST(FlashVsrOpsIr, DraftBlockMaskRuntimeFormsRequireMinusOneSeqlenTopk) {
-    for (const bool with_valid_slots : {false, true}) {
-        for (const char* attr : {"seqlen", "topk"}) {
-            auto ir = serialize(make_dbm_model(with_valid_slots));
-            ASSERT_NO_FATAL_FAILURE(set_attribute(ir.xml, attr, "-1", "4"));
-            expect_read_rejected(ir.xml, ir.weights());
-        }
+// The new DraftBlockMask attributes are validated on read: an unknown k_ring_layout and a non-positive num_slots are
+// inconsistent IRs.
+TEST(FlashVsrOpsIr, DraftBlockMaskRejectsInvalidAttributesOnRead) {
+    {
+        auto ir = serialize(make_dbm_model());
+        ASSERT_NO_FATAL_FAILURE(set_attribute(ir.xml, "k_ring_layout", "uncompressed", "u8_per_token"));
+        expect_read_rejected(ir.xml, ir.weights());
+    }
+    {
+        auto ir = serialize(make_dbm_model());
+        ASSERT_NO_FATAL_FAILURE(set_attribute(ir.xml, "num_slots", "3", "0"));
+        expect_read_rejected(ir.xml, ir.weights());
     }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// OpenVINO internal ops of FlashVSR IRs (RMS / RoPE, type version "ie_internal_opset") are read through the
-// extension: they are not core opset ops, and without a loaded CPU plugin nothing else registers them.
+// OpenVINO internal ops of FlashVSR IRs (RMS / RoPE, type version "ie_internal_opset"): the extension library does NOT
+// register them (OpenVINO's CPU plugin does); a Core that has to read such an IR without a plugin registers them itself.
 // ---------------------------------------------------------------------------------------------------------------
 
 namespace {
@@ -968,7 +1831,7 @@ void expect_internal_ops_read(ov::Core& core, const SerializedModel& ir) {
 
 }  // namespace
 
-TEST(FlashVsrOpsIr, InternalOpsNeedTheExtensionToBeRead) {
+TEST(FlashVsrOpsIr, InternalOpsAreNotRegisteredByTheLibrary) {
     const auto ir = serialize(make_internal_ops_model());
     EXPECT_NE(ir.xml.find("version=\"ie_internal_opset\""), std::string::npos);
 
@@ -978,27 +1841,28 @@ TEST(FlashVsrOpsIr, InternalOpsNeedTheExtensionToBeRead) {
         EXPECT_THROW(core.read_model(ir.xml, ir.weights()), ov::Exception);
     }
     {
+        // Loading the extension library alone does not help: it no longer registers RMS / RoPE.
         ov::Core core;
         core.add_extension(extension_library());
-        expect_internal_ops_read(core, ir);
+        EXPECT_THROW(core.read_model(ir.xml, ir.weights()), ov::Exception);
     }
 }
 
-// The CPU plugin registers the same types: a duplicate entry in the same Core must not break reading.
-TEST(FlashVsrOpsIr, DuplicateInternalOpExtensionsAreHarmless) {
+// A Core without a CPU plugin registers RMS / RoPE itself; the order relative to the extension library is irrelevant.
+TEST(FlashVsrOpsIr, InternalOpsReadWithOwnRegistration) {
     const auto ir = serialize(make_internal_ops_model());
-    for (const bool duplicates_first : {false, true}) {
+    for (const bool own_first : {false, true}) {
         ov::Core core;
-        const auto add_duplicates = [&] {
+        const auto add_internal_ops = [&] {
             core.add_extension(std::make_shared<ov::OpExtension<ov::op::internal::RMS>>());
             core.add_extension(std::make_shared<ov::OpExtension<ov::op::internal::RoPE>>());
         };
-        if (duplicates_first) {
-            add_duplicates();
+        if (own_first) {
+            add_internal_ops();
         }
         core.add_extension(extension_library());
-        if (!duplicates_first) {
-            add_duplicates();
+        if (!own_first) {
+            add_internal_ops();
         }
         expect_internal_ops_read(core, ir);
     }

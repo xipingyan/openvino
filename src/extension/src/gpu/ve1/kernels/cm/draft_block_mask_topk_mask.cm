@@ -31,10 +31,10 @@
 // threshold via the 8-pass MSD radix-select with an SLM histogram reduction each pass.
 //
 // Runtime args: probs [NUM_HEADS,num_q_windows,num_k_windows] float (num_q_windows ==
-// num_groups*spatial_windows), mask_out [batch_size,NUM_HEADS,num_q_windows,num_k_windows] uint8
-// (1=keep 0=skip). The mask itself is batch-independent (computed once from spatially-static Q/K
-// windows -- see reference::draft_block_mask's step 4), so it is tiled across mask_out's batch
-// dimension by this kernel's own final store loop rather than recomputed per batch.
+// num_groups*spatial_windows), mask_out [1,NUM_HEADS,num_q_windows,num_k_windows] uint8
+// (1=keep 0=skip). The mask is batch-independent (computed once from spatially-static Q/K windows --
+// see reference::draft_block_mask's step 4), so mask_out has a single batch slice; its consumer
+// (BlockSparseAttention) broadcasts it across its own batch (mask batch dimension Bm == 1).
 //
 #include <cm/cm.h>
 #include <cm/cmtl.h>
@@ -49,8 +49,7 @@ extern "C" _GENX_MAIN_ void KERNEL_NAME(
     int num_q_windows,
     int num_k_windows,
     int spatial_windows,
-    int topk,
-    int batch_size) {
+    int topk) {
     constexpr uint LOCAL_SIZE = TOPK_LOCAL_SIZE;
     constexpr uint NUM_BUCKETS = 16;
     uint h = cm_group_id(0);
@@ -169,14 +168,8 @@ extern "C" _GENX_MAIN_ void KERNEL_NAME(
     cm_slm_block_read(slm, prefix_off, final_prefix_v.format<uint>());
     uint threshold_bits = final_prefix_v[0];
 
-    // mask_out is [batch_size, NUM_HEADS, num_q_windows, num_k_windows]; the mask is
-    // batch-independent (see the file header comment), so every batch slice gets an identical
-    // copy of this (head, temporal-group) row instead of being recomputed.
-    uint per_batch = (uint)NUM_HEADS * (uint)num_q_windows * (uint)num_k_windows;
+    // mask_out is [1, NUM_HEADS, num_q_windows, num_k_windows] (see the file header comment).
     for (uint i = lid; i < n; i += LOCAL_SIZE) {
-        uchar keep = (probs_bits[base_off + i] > threshold_bits) ? 1 : 0;
-        for (uint b = 0; b < (uint)batch_size; b++) {
-            mask_out[b * per_batch + base_off + i] = keep;
-        }
+        mask_out[base_off + i] = (probs_bits[base_off + i] > threshold_bits) ? 1 : 0;
     }
 }

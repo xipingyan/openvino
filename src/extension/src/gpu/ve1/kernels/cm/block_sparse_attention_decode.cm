@@ -38,6 +38,10 @@
 #ifndef CMFLA_IS_CAUSAL
 #define CMFLA_IS_CAUSAL 0
 #endif
+// Batch dimension Bm of block_mask (JIT constant of the provider): 1 broadcasts one mask across the batch.
+#ifndef MASK_BATCH
+#define MASK_BATCH 0
+#endif
 
 namespace KERNEL_NAME {
 
@@ -154,7 +158,9 @@ _GENX_MAIN_ void KERNEL_NAME(
 
 #if SPARSE_BLOCK_SIZE > 1
     static_assert(SPARSE_BLOCK_SIZE % REG_N == 0, "a 16-token chunk must not straddle two mask blocks");
-    const bool* mask_row = (const bool*)sparse_block_mask + (uint)bh * (uint)num_k_blocks;
+    // MASK_BATCH == 1: one block_mask row set shared by every batch (Bm == 1); otherwise dense [B,Hq,...].
+    const uint mask_bh = (MASK_BATCH == 1) ? (uint)h : (uint)bh;
+    const bool* mask_row = (const bool*)sparse_block_mask + mask_bh * (uint)num_k_blocks;
 #endif
 
     for (int kv_pos = 0; kv_pos < kv_count; kv_pos += REG_N) {

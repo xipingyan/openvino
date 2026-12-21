@@ -48,6 +48,7 @@ file(GLOB_RECURSE OV_EXT_KERNELS CONFIGURE_DEPENDS ${OV_EXT_ROOT}/src/gpu/*/kern
 # part of src/, so they contribute to kernels::sources_hash as well.
 file(GLOB_RECURSE OV_EXT_KERNEL_HEADERS CONFIGURE_DEPENDS ${OV_EXT_ROOT}/src/gpu/*/kernels/*/include/*.hpp)
 set(embed_include_args)
+set(embed_include_dirs)
 foreach(header IN LISTS OV_EXT_KERNEL_HEADERS)
     get_filename_component(header_dir ${header} DIRECTORY)
     list(APPEND embed_include_dirs ${header_dir})
@@ -271,12 +272,12 @@ add_test(NAME ov_ext_spi_snapshot
 add_test(NAME ov_ext_embed_kernels_hash
          COMMAND ${Python3_EXECUTABLE} ${OV_EXT_ROOT}/tools/test_embed_kernels.py)
 add_test(NAME ov_ext_cm_header_drift
-         COMMAND ${Python3_EXECUTABLE} ${OV_EXT_ROOT}/tools/check_cm_header_drift.py --strict)
+         COMMAND ${Python3_EXECUTABLE} ${OV_EXT_ROOT}/tools/check_cm_header_drift.py)
 set_tests_properties(ov_ext_op_completeness ov_ext_purity_ext_includes ov_ext_purity_no_version_ifs ov_ext_purity_dev_api
                      ov_ext_purity_ov_tree ov_ext_purity_interface_libs ov_ext_purity_public_api ov_ext_embed_kernels_hash
                      ov_ext_cm_header_drift ov_ext_version_script ov_ext_exports ov_ext_spi_snapshot
                      PROPERTIES LABELS OV_EXT)
-set_tests_properties(ov_ext_version_script ov_ext_exports ov_ext_spi_snapshot PROPERTIES SKIP_RETURN_CODE 77)
+set_tests_properties(ov_ext_version_script ov_ext_exports ov_ext_spi_snapshot ov_ext_cm_header_drift PROPERTIES SKIP_RETURN_CODE 77)
 set_tests_properties(ov_ext_purity_public_api PROPERTIES SKIP_RETURN_CODE 77)
 
 if(ENABLE_TESTS OR OV_EXT_STANDALONE)

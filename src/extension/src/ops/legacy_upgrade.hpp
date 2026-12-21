@@ -18,9 +18,9 @@
 // (R31-6), so reading such an IR needs a translation, not a reinterpretation:
 //
 //   * the legacy op is created as the canonical `ve1` node -- `ve1::BlockSparseAttention` /
-//     `ve1::BlockSparseAttentionWithCacheWrite`, and `ve1::DraftBlockMask`, which keeps the
-//     runtime `seqlen` input as a validated placeholder so that its port count and order match the
-//     legacy layer exactly (see docs/ops/draft_block_mask.md, "Scheme B");
+//     `ve1::DualSourceBlockSparseAttention` / `ve1::BlockSparseAttentionWithCacheWrite` (a missing `scale` is
+//     synthesized as `1/sqrt(E)`), and `ve1::DraftBlockMask` (the legacy `seqlen` input is dropped; a missing
+//     `topk` / `valid_slots` is synthesized from the legacy attributes);
 //   * the new mode attributes are set explicitly here, never required from the old XML;
 //   * strictly one node per legacy node with the same number of outputs in the same order (the
 //     deserializer connects the edges by `output(i)`).

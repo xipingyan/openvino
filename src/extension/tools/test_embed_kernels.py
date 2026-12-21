@@ -94,6 +94,18 @@ class SourcesHashTest(unittest.TestCase):
         self.assertIn(",".join(str(b) for b in b"#define COMMON 1\n"), text)
         self.assertNotIn(",".join(str(b) for b in b'#include "'), text)
 
+    def test_cyclic_includes_inline_each_file_once(self):
+        include = self.tmp / "include"
+        self.write_tree(include, [("a.hpp", '#include "b.hpp"\n#define A 1\n'), ("b.hpp", '#include "a.hpp"\n#define B 1\n')])
+        kernel = self.tmp / "k.cm"
+        kernel.write_text('#include "a.hpp"\n__kernel void KERNEL_NAME() {}\n', encoding="utf-8")
+        result, out = self.embed(kernel, include)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        text = out.read_text(encoding="utf-8")
+        for define in (b"#define A 1\n", b"#define B 1\n"):
+            self.assertEqual(text.count(",".join(str(b) for b in define)), 1)
+        self.assertNotIn(",".join(str(b) for b in b'#include "'), text)
+
     def test_unresolved_quoted_include_is_an_error(self):
         kernel = self.tmp / "k.cm"
         kernel.write_text('#include "missing.hpp"\n__kernel void KERNEL_NAME() {}\n', encoding="utf-8")

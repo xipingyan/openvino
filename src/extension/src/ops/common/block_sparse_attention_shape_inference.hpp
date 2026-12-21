@@ -7,11 +7,12 @@
 
 #include "openvino/extension/dev/ops/ve1/block_sparse_attention.hpp"
 #include "openvino/extension/dev/ops/ve1/block_sparse_attention_cache_write.hpp"
+#include "openvino/extension/dev/ops/ve1/dual_source_block_sparse_attention.hpp"
 #include "ops/common/shape_infer_utils.hpp"
 
 namespace ov::op::extension::ve1 {
 
-// Shared by both the single-source (4/5-input) and dual-source (6/7-input) forms: validates one
+// Shared by both the single-source (5-input) and dual-source (7-input) forms: validates one
 // key/value source's shape against the running (b_dim, hkv_dim, e_dim, ev_dim) accumulators and
 // folds its own Lk into `lk_dim_out` (summed across sources for the dual-source case -- see the
 // `lk_dim_out` doc at each call site below).
@@ -81,20 +82,17 @@ void merge_kv_source_shape(const ov::Node* op,
     lk_dim_out = lk_dim;
 }
 
-// Shapes of the `BlockSparseAttention` layout: 4/5 inputs (single source) or 6/7 inputs (dual source).
-// `BlockSparseAttentionWithCacheWrite` passes the 6/7-input prefix of its own layout (its trailing
-// `write_indices` input never affects the output shape), see its validate_and_infer_types(). `Op` is the class that
-// owns the block sizes, so the checks attribute their messages to the node that actually failed.
+// Shapes of the attention layouts: 5 inputs (single source, BlockSparseAttention) or 7 inputs (dual source,
+// DualSourceBlockSparseAttention). `BlockSparseAttentionWithCacheWrite` passes the 7-input prefix of its own layout
+// (its trailing `write_indices` input never affects the output shape), see its validate_and_infer_types(). `Op` is the
+// class that owns the block sizes, so the checks attribute their messages to the node that actually failed.
 template <class Op, class T, class TRShape = result_shape_t<T>>
 std::vector<TRShape> shape_infer(const Op* op, const std::vector<T>& input_shapes) {
     using DimType = typename T::value_type;
     const auto& input_size = input_shapes.size();
-    NODE_SHAPE_INFER_CHECK(op,
-                           input_shapes,
-                           input_size == 4 || input_size == 5 || input_size == 6 || input_size == 7,
-                           "expects 4, 5, 6, or 7 inputs.");
+    NODE_SHAPE_INFER_CHECK(op, input_shapes, input_size == 5 || input_size == 7, "expects 5 or 7 inputs.");
 
-    const bool multisource = input_size >= 6;
+    const bool multisource = input_size == 7;
     const auto& q_shape = input_shapes[0];
     const auto& mask_shape = multisource ? input_shapes[5] : input_shapes[3];
 

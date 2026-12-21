@@ -5,15 +5,14 @@ flowchart LR
     subgraph EXT[libopenvino_runtime_extension.so]
         Q[ov_query_runtime_extension] --> E[ov_create_runtime_extensions]
         E --> OPS[OpExtension ve&lt;N&gt; ops]
-        E --> KPE[KernelProviderExtension GPU]
-        KPE --> B[IGpuKernelBinder_v1]
-        KPE --> PB2[IGpuPassBinder_v1]
+        E --> KPE[GpuExtension]
+        KPE -- bind --> B[IGpuExtensionRegistry]
         B --> P[IGpuKernelProvider]
-        PB2 --> PS[PRE plugin passes]
+        B --> PS[PRE plugin passes]
     end
     subgraph OV[OpenVINO]
         C[ov::Core] -- phase 1 query + pin + phase 2 create --> Q
-        C -- get_extensions_for_device --> GPU[GPU plugin]
+        C -- get_extensions_copy --> GPU[GPU plugin]
         GPU --> R[GpuExtensionRegistry]
         R --> T[TransformationsPipeline PRE]
         R --> PB[ProgramBuilder fallback -> external_op]
@@ -39,8 +38,8 @@ flowchart LR
 3. Op extensions are registered in the Core (IR reader, `read_model`). C++ consumers build graphs with the op
    classes of the developer API (`openvino/extension/dev/ops/`, linked against the shared library), Python with
    `NodeFactory`; OpenVINO has no operation factory of its own. Device
-   extensions (`ov::KernelProviderExtension`) are exposed to plugins through
-   `ICore::get_extensions_for_device()`; `ICore::get_extensions_epoch()` lets
+   extensions (`ov::intel_gpu::ext::GpuExtension` for the GPU plugin) are exposed to plugins through
+   `ICore::get_extensions_copy()`, which each plugin filters by extension type; `ICore::get_extensions_epoch()` lets
    plugins cache what they built from them.
 
 ## GPU plugin
@@ -49,11 +48,13 @@ flowchart LR
   (providers by op type / id, passes, content hash) to every
   `ExecutionConfig` used for compile / import / query.
 - Every load of the library goes through `ov::Core::add_extension(path)`, which deduplicates by library handle, so the
-  registry binds an extension once per `ov::Core`. A binder that registers a provider id or pass name that is already
-  bound (two different extensions, or two different copies of the library) is an error that is reported by the
-  compilations that need the extension.
-- Transformations: the passes registered through `IGpuPassBinder_v1::bind_passes()` run at
-  `PRE_GPU_TRANSFORMATIONS` (the only stage) before the GPU pipeline. They run only for a compilation that sets
+  registry binds an extension once per `ov::Core`. Every extension is bound in isolation: one that fails, throws,
+  registers passes without a content hash, or registers a provider id or pass name that is already bound (two different
+  extensions, or two different copies of the library) is skipped and reported, while the healthy extensions stay usable;
+  the error is reported by the compilations that need the extension.
+- Transformations: the passes registered through `GpuExtension::bind()` run at
+  `PRE_GPU_TRANSFORMATIONS` (the only stage) before the GPU pipeline, ordered by `(GpuPassDescriptor::priority, name)`
+  independent of the registration order. They run only for a compilation that sets
   `ov::internal::enable_runtime_extension_passes` (`ENABLE_RUNTIME_EXTENSION_PASSES`, default
   `false`), so loading an extension does not change other compilations, even in
   the same `ov::Core`. Operations of a loaded extension compile without it. The
@@ -92,7 +93,7 @@ flowchart LR
 The same `src/extension/` source is built once for master and once for the previous release (N-1), each time against the
 SDK of the release it is meant for (never one binary for two releases). The production sources carry no
 `#if OV_GPU_EXTENSION_SPI_VERSION` at all: the first released SPI already contains `ArgKind::INOUT` and
-`IGpuPassBinder_v1`, so the binder is written against exactly one SPI (`check_purity.py --no-version-ifs`, R9). The
+`GpuExtension`, so the binder is written against exactly one SPI (`check_purity.py --no-version-ifs`, R9). The
 adaptation mechanism is executed, not documented, by the sample extension: the same
 `tests/mocks/sample/sample_extension.cpp` is compiled against the synthetic SPI 0 snapshot
 (`tests/mocks/sdk_synthetic_v0`) and checked by `ov_runtime_extension_prev_spi_tests` (no pass slot under SPI 0, an

@@ -378,9 +378,10 @@ TEST(SamplePasses, ChainedInRegistrationOrder) {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// BlockSparseAttention / BlockSparseAttentionWithCacheWrite / DraftBlockMask provider logic: the provider enforces
-// the same fixed-arity form table as the operation (docs/ops/block_sparse_attention.md, docs/ops/draft_block_mask.md).
-// R31-6: the variant is a property of the op class, never an input-count overload or a `write_to_cache` attribute.
+// BlockSparseAttention / DualSourceBlockSparseAttention / BlockSparseAttentionWithCacheWrite / DraftBlockMask provider
+// logic: the provider enforces the same fixed-arity form table as the operation (docs/ops/block_sparse_attention.md,
+// docs/ops/draft_block_mask.md). The variant is a property of the op class, never an input-count overload or an
+// attribute.
 // ---------------------------------------------------------------------------------------------------------------
 
 namespace {
@@ -388,33 +389,46 @@ namespace {
 using ov::op::extension::gpu::BlockSparseAttentionProvider;
 using ov::op::extension::gpu::BlockSparseAttentionWithCacheWriteProvider;
 using ov::op::extension::gpu::DraftBlockMaskProvider;
+using ov::op::extension::gpu::DualSourceBlockSparseAttentionProvider;
 
 constexpr int64_t E = 64;
 
-// Dual-source BlockSparseAttention node view. `n_inputs` is the exact arity of the op class; `cache_type == u8`
-// selects the int8 KV-cache form of the write-back op.
-NodeView make_bsa_view(size_t n_inputs, ov::element::Type cache_type = ov::element::f16) {
+// BlockSparseAttention family node view. `n_inputs` selects the op class by its fixed arity:
+//   5: BlockSparseAttention                [query, key, value, block_mask, scale]
+//   7: DualSourceBlockSparseAttention      [query, key_cache, value_cache, key_cur, value_cur, block_mask, scale]
+//   8: BlockSparseAttentionWithCacheWrite  [..., block_mask, scale, write_indices]
+// `cache_type == u8` selects the int8 KV-cache form of key_cache / value_cache (7 and 8 inputs). `mask_dims` overrides
+// the default block_mask shape [1, Hq, 2, 2] (5 inputs) / [1, Hq, 2, 4] (7 and 8 inputs).
+NodeView make_bsa_view(size_t n_inputs,
+                       ov::element::Type cache_type = ov::element::f16,
+                       std::vector<int64_t> mask_dims = {}) {
     const TensorDesc tokens{ov::element::f16, {1, 256, 2, E}};
     const int64_t cache_last = cache_type == ov::element::u8 ? E + 4 : E;
-    NodeView v;
-    v.provider_id = "BlockSparseAttention@ve1";
-    v.attrs = {{"causal", false},
-               {"key_cache_by_channel", false},
-               {"block_size_q", int64_t{128}},
-               {"block_size_kv", int64_t{128}}};
-    // [query, key_cache, value_cache, key_cur, value_cur, block_mask(, scale)(, write_indices)]
-    v.inputs = {tokens, tokens, tokens, tokens, tokens, TensorDesc{ov::element::u8, {1, 2, 2, 4}}};
-    v.inputs[1] = TensorDesc{cache_type, {1, 256, 2, cache_last}};
-    v.inputs[2] = TensorDesc{cache_type, {1, 256, 2, cache_last}};
-    while (v.inputs.size() < n_inputs) {
-        const bool is_last = v.inputs.size() + 1 == n_inputs;
-        v.inputs.push_back(is_last ? TensorDesc{ov::element::i64, {1}}
-                                   : TensorDesc{ov::element::f16, {}});
+    const TensorDesc cache{cache_type, {1, 256, 2, cache_last}};
+    const TensorDesc scale{ov::element::f16, {}};
+    if (mask_dims.empty()) {
+        mask_dims = n_inputs == 5 ? std::vector<int64_t>{1, 2, 2, 2} : std::vector<int64_t>{1, 2, 2, 4};
     }
-    // The 8-input form is [..., block_mask, scale, write_indices]: the trailing input is always write_indices.
-    if (n_inputs == 8) {
-        v.inputs[6] = TensorDesc{ov::element::f16, {}};
-        v.inputs[7] = TensorDesc{ov::element::i64, {1}};
+    const TensorDesc mask{ov::element::u8, mask_dims};
+    NodeView v;
+    v.attrs = {{"causal", false}, {"block_size_q", int64_t{128}}, {"block_size_kv", int64_t{128}}};
+    switch (n_inputs) {
+    case 5:
+        v.provider_id = "BlockSparseAttention@ve1";
+        v.inputs = {tokens, tokens, tokens, mask, scale};
+        break;
+    case 7:
+        v.provider_id = "DualSourceBlockSparseAttention@ve1";
+        v.inputs = {tokens, cache, cache, tokens, tokens, mask, scale};
+        break;
+    case 8:
+        v.provider_id = "BlockSparseAttentionWithCacheWrite@ve1";
+        // Only the write-back op carries the int8 key cache layout attribute.
+        v.attrs["key_cache_by_channel"] = false;
+        v.inputs = {tokens, cache, cache, tokens, tokens, mask, scale, TensorDesc{ov::element::i64, {1}}};
+        break;
+    default:
+        OPENVINO_THROW("make_bsa_view: unsupported arity ", n_inputs);
     }
     v.outputs = {TensorDesc{ov::element::f16, {1, 256, 2, E}}};
     v.device.cm_jit_supported = true;
@@ -422,65 +436,202 @@ NodeView make_bsa_view(size_t n_inputs, ov::element::Type cache_type = ov::eleme
     return v;
 }
 
-// DraftBlockMask node view. The source shape and the valid_slots form are attributes; the runtime forms carry
-// `seqlen` (a compatibility placeholder, see docs/ops/draft_block_mask.md "Scheme B") + `topk`.
-NodeView make_dbm_view(size_t n_inputs,
-                       int64_t seqlen,
-                       int64_t topk,
-                       int64_t num_slots,
-                       bool multisource = false,
-                       bool has_valid_slots = false) {
+// Sets the batch dimension of query / key / value (and of the cur sources) and of the output; block_mask is untouched.
+NodeView with_batch(NodeView v, int64_t batch) {
+    const size_t mask_idx = v.inputs.size() == 5 ? 3 : 5;
+    for (size_t i = 0; i < mask_idx; ++i) {
+        v.inputs[i].dims[0] = batch;
+    }
+    v.outputs[0].dims[0] = batch;
+    return v;
+}
+
+// Execution time view with the scalar `scale` available on the host at `scale_idx`.
+RuntimeView make_bsa_runtime(const NodeView& view, uint32_t scale_idx, float scale) {
+    RuntimeView rv;
+    static_cast<NodeView&>(rv) = view;
+    auto hv = make_host_value(ov::element::f32, std::vector<float>{scale});
+    hv.input_idx = scale_idx;
+    rv.host_inputs.push_back(std::move(hv));
+    return rv;
+}
+
+// DraftBlockMask node view of the fixed 6-input form [q_windows, k_ring_windows, k_cur_windows, local_mask, topk,
+// valid_slots]. Geometry: Nq = 4 query windows of block_s = 128 tokens, D = 4 split into num_heads = 2, a ring of
+// Nk_ring = 4 windows (num_slots slots of Nk_ring / num_slots windows each), Nk_cur = 2 current windows, HW = 2.
+// The layout of k_ring_windows follows `layout`: rank-3 f16 for "uncompressed", the raw rank-4 u8 cache otherwise.
+// `n_inputs` is the exact arity asked for (inputs are truncated / padded with integer scalars): an inconsistent count
+// must reach validate() unchanged, so the helper never normalizes it.
+NodeView make_dbm_view(int64_t num_slots = 2,
+                       const std::string& layout = "uncompressed",
+                       size_t n_inputs = 6) {
     const TensorDesc q{ov::element::f16, {4, 128, 4}};
-    const TensorDesc k{ov::element::f16, {4, 128, 4}};
+    const TensorDesc k_ring = layout == "uncompressed" ? TensorDesc{ov::element::f16, {4, 128, 4}}
+                                                       : TensorDesc{ov::element::u8, {1, 512, 2, 6}};
+    const TensorDesc k_cur{ov::element::f16, {2, 128, 4}};
     const TensorDesc mask{ov::element::u8, {2, 2}};
-    const TensorDesc index{ov::element::i64, {1}};
+    const TensorDesc scalar{ov::element::i64, {}};
     NodeView v;
     v.provider_id = "DraftBlockMask@ve1";
-    v.attrs = {{"num_heads", int64_t{2}},
-               {"seqlen", seqlen},
-               {"topk", topk},
-               {"batch_size", int64_t{1}},
-               {"num_slots", num_slots},
-               {"key_cache_by_channel", false},
-               {"multisource", multisource},
-               {"has_valid_slots", has_valid_slots}};
-    // The exact arity asked for: an inconsistent count must reach validate() unchanged, so the helper never
-    // normalizes it.
-    v.inputs = multisource ? std::vector<TensorDesc>{q, k, k, mask} : std::vector<TensorDesc>{q, k, mask};
+    v.attrs = {{"num_heads", int64_t{2}}, {"num_slots", num_slots}, {"k_ring_layout", layout}};
+    v.inputs = {q, k_ring, k_cur, mask, scalar, scalar};
     while (v.inputs.size() < n_inputs) {
-        v.inputs.push_back(index);
+        v.inputs.push_back(scalar);
     }
     v.inputs.resize(n_inputs);
-    v.outputs = {TensorDesc{ov::element::boolean, {1, 2, 4, 4}}};
+    v.outputs = {TensorDesc{ov::element::u8, {1, 2, 4, 6}}};
     v.device.cm_jit_supported = true;
     v.device.supports_immad = true;
     return v;
 }
 
+// Execution time view with the integer host values `topk` (input 4) and `valid_slots` (input 5).
+RuntimeView make_dbm_runtime(const NodeView& view, int64_t valid_slots, int64_t topk = 2) {
+    RuntimeView rv;
+    static_cast<NodeView&>(rv) = view;
+    auto topk_value = make_host_value(ov::element::i64, std::vector<int64_t>{topk});
+    topk_value.input_idx = 4;
+    auto valid_value = make_host_value(ov::element::i32, std::vector<int32_t>{static_cast<int32_t>(valid_slots)});
+    valid_value.input_idx = 5;
+    rv.host_inputs.push_back(std::move(topk_value));
+    rv.host_inputs.push_back(std::move(valid_value));
+    return rv;
+}
+
 }  // namespace
 
-TEST(BlockSparseAttentionProviderLogic, ReadOnlyFormAcceptsItsOwnArity) {
+TEST(BlockSparseAttentionProviderLogic, AcceptsExactlyItsFiveInputs) {
     BlockSparseAttentionProvider provider;
-    for (const size_t n : {6u, 7u}) {
-        EXPECT_TRUE(provider.validate(make_bsa_view(n))) << n << " inputs";
-    }
-    // A cache-write arity is not a form of the read-only op.
+    EXPECT_EQ(provider.provider_id(), std::string("BlockSparseAttention@ve1"));
+    EXPECT_TRUE(provider.validate(make_bsa_view(5)));
+    // The other op classes' arities are not forms of this op.
+    EXPECT_FALSE(provider.validate(make_bsa_view(7)));
     EXPECT_FALSE(provider.validate(make_bsa_view(8)));
 }
 
-TEST(BlockSparseAttentionWithCacheWriteProviderLogic, WriteBackFormAcceptsItsOwnArity) {
+TEST(DualSourceBlockSparseAttentionProviderLogic, AcceptsExactlySevenInputs) {
+    DualSourceBlockSparseAttentionProvider provider;
+    EXPECT_EQ(provider.provider_id(), std::string("DualSourceBlockSparseAttention@ve1"));
+    EXPECT_TRUE(provider.validate(make_bsa_view(7)));
+    EXPECT_FALSE(provider.validate(make_bsa_view(5)));
+    EXPECT_FALSE(provider.validate(make_bsa_view(8)));
+}
+
+// The dual-source op is read only and has no compressed cache: an int8 key_cache is not a form of it.
+TEST(DualSourceBlockSparseAttentionProviderLogic, RejectsAnInt8KeyCache) {
+    DualSourceBlockSparseAttentionProvider provider;
+    EXPECT_FALSE(provider.validate(make_bsa_view(7, ov::element::u8)));
+}
+
+TEST(BlockSparseAttentionWithCacheWriteProviderLogic, AcceptsExactlyEightInputs) {
     BlockSparseAttentionWithCacheWriteProvider provider;
-    for (const size_t n : {7u, 8u}) {
-        EXPECT_TRUE(provider.validate(make_bsa_view(n))) << n << " inputs";
+    EXPECT_EQ(provider.provider_id(), std::string("BlockSparseAttentionWithCacheWrite@ve1"));
+    EXPECT_TRUE(provider.validate(make_bsa_view(8)));
+    EXPECT_TRUE(provider.validate(make_bsa_view(8, ov::element::u8))) << "int8 cache write-back";
+    // The read-only arities are not forms of the write-back op.
+    EXPECT_FALSE(provider.validate(make_bsa_view(5)));
+    EXPECT_FALSE(provider.validate(make_bsa_view(7)));
+}
+
+// block_mask batch: Bm in {1, B} (1 broadcasts one mask across the batch, which is what DraftBlockMask produces). The
+// heads dimension is always Hq: a head-broadcast mask is a device limit.
+TEST(BlockSparseAttentionProviderLogic, BlockMaskBatchIsOneOrB) {
+    BlockSparseAttentionProvider single;
+    DualSourceBlockSparseAttentionProvider dual;
+    BlockSparseAttentionWithCacheWriteProvider write;
+    const std::vector<std::pair<const IGpuKernelProvider*, size_t>> providers{{&single, 5}, {&dual, 7}, {&write, 8}};
+    for (const auto& [provider, n] : providers) {
+        const std::string id = provider->provider_id();
+        // B = 1 and Bm = 1.
+        EXPECT_TRUE(provider->validate(make_bsa_view(n))) << id;
+        // B = 2 with Bm = 1 (broadcast) and Bm = B.
+        EXPECT_TRUE(provider->validate(with_batch(make_bsa_view(n, ov::element::f16, {1, 2, 2, 4}), 2))) << id;
+        EXPECT_TRUE(provider->validate(with_batch(make_bsa_view(n, ov::element::f16, {2, 2, 2, 4}), 2))) << id;
+        // B = 2 with Bm = 3 is neither 1 nor B.
+        EXPECT_FALSE(provider->validate(with_batch(make_bsa_view(n, ov::element::f16, {3, 2, 2, 4}), 2))) << id;
+        // Head-broadcast mask: Hm = 1 while Hq = 2.
+        EXPECT_FALSE(provider->validate(make_bsa_view(n, ov::element::f16, {1, 1, 2, 4}))) << id;
+        EXPECT_FALSE(provider->validate(with_batch(make_bsa_view(n, ov::element::f16, {1, 1, 2, 4}), 2))) << id;
     }
-    EXPECT_TRUE(provider.validate(make_bsa_view(7, ov::element::u8))) << "int8 cache write-back";
-    // A read-only arity is not a form of the write-back op.
-    EXPECT_FALSE(provider.validate(make_bsa_view(6)));
+}
+
+TEST(BlockSparseAttentionProviderLogic, StageLayoutPerVariant) {
+    const auto single = BlockSparseAttentionProvider().make_stages(make_bsa_view(5));
+    ASSERT_EQ(single.size(), 3u);
+    EXPECT_EQ(single[0].name, "prefill");
+    EXPECT_EQ(single[1].name, "decode");
+    EXPECT_EQ(single[2].name, "decode_finalization");
+
+    const auto dual = DualSourceBlockSparseAttentionProvider().make_stages(make_bsa_view(7));
+    ASSERT_EQ(dual.size(), 1u);
+    EXPECT_EQ(dual[0].name, "prefill_multisource");
+
+    const auto write = BlockSparseAttentionWithCacheWriteProvider().make_stages(make_bsa_view(8));
+    ASSERT_EQ(write.size(), 3u);
+    EXPECT_EQ(write[0].name, "prefill_multisource");
+    EXPECT_EQ(write[1].name, "cache_write_k");
+    EXPECT_EQ(write[2].name, "cache_write_v");
+}
+
+// `scale` is a mandatory input of every variant: it is the only host read, at index 4 (single) / 6 (dual, write).
+TEST(BlockSparseAttentionProviderLogic, HostReadsTheScaleInput) {
+    EXPECT_EQ(BlockSparseAttentionProvider().host_read_inputs(make_bsa_view(5)), (std::vector<uint32_t>{4}));
+    EXPECT_EQ(DualSourceBlockSparseAttentionProvider().host_read_inputs(make_bsa_view(7)), (std::vector<uint32_t>{6}));
+    EXPECT_EQ(BlockSparseAttentionWithCacheWriteProvider().host_read_inputs(make_bsa_view(8)),
+              (std::vector<uint32_t>{6}));
+}
+
+TEST(BlockSparseAttentionProviderLogic, OnlyTheWriteBackVariantDeclaresInoutInputs) {
+    EXPECT_TRUE(BlockSparseAttentionProvider().inout_inputs(make_bsa_view(5)).empty());
+    EXPECT_TRUE(DualSourceBlockSparseAttentionProvider().inout_inputs(make_bsa_view(7)).empty());
+    EXPECT_EQ(BlockSparseAttentionWithCacheWriteProvider().inout_inputs(make_bsa_view(8)),
+              (std::vector<uint32_t>{1, 2}));
+}
+
+TEST(BlockSparseAttentionProviderLogic, DispatchReadsScaleFromItsFixedInput) {
+    {
+        BlockSparseAttentionProvider provider;
+        const auto rv = make_bsa_runtime(make_bsa_view(5), 4, 0.25f);
+        DispatchSpec d;
+        provider.dispatch(0, rv, d);  // prefill
+        ASSERT_FALSE(d.scalars.empty());
+        EXPECT_EQ(d.scalars[0].type, Scalar::Type::f32);
+        EXPECT_FLOAT_EQ(d.scalars[0].v.f32, 0.25f);
+    }
+    {
+        DualSourceBlockSparseAttentionProvider provider;
+        const auto rv = make_bsa_runtime(make_bsa_view(7), 6, 0.5f);
+        DispatchSpec d;
+        provider.dispatch(0, rv, d);  // prefill_multisource
+        ASSERT_FALSE(d.scalars.empty());
+        EXPECT_EQ(d.scalars[0].type, Scalar::Type::f32);
+        EXPECT_FLOAT_EQ(d.scalars[0].v.f32, 0.5f);
+        // Without the host value the scale cannot be read.
+        RuntimeView missing;
+        static_cast<NodeView&>(missing) = make_bsa_view(7);
+        EXPECT_THROW(provider.dispatch(0, missing, d), ov::Exception);
+    }
+}
+
+TEST(BlockSparseAttentionProviderLogic, ExecutionOrderPerVariant) {
+    // Single source: decode (Lq == 1) runs {decode, decode_finalization}, everything else {prefill}.
+    BlockSparseAttentionProvider single;
+    auto prefill_view = make_bsa_runtime(make_bsa_view(5), 4, 1.0f);
+    EXPECT_EQ(single.execution_order(prefill_view, 3), (std::vector<uint32_t>{0}));
+    auto decode_view = make_bsa_runtime(make_bsa_view(5), 4, 1.0f);
+    decode_view.inputs[0].dims[1] = 1;
+    EXPECT_EQ(single.execution_order(decode_view, 3), (std::vector<uint32_t>{1, 2}));
+
+    // Dual source: the single attention stage; write-back: attention, then the in-place cache writes.
+    DualSourceBlockSparseAttentionProvider dual;
+    EXPECT_EQ(dual.execution_order(make_bsa_runtime(make_bsa_view(7), 6, 1.0f), 1), (std::vector<uint32_t>{0}));
+    BlockSparseAttentionWithCacheWriteProvider write;
+    EXPECT_EQ(write.execution_order(make_bsa_runtime(make_bsa_view(8), 6, 1.0f), 3), (std::vector<uint32_t>{0, 1, 2}));
 }
 
 TEST(BlockSparseAttentionWithCacheWriteProviderLogic, DeclaresTheCacheWritesInout) {
     BlockSparseAttentionWithCacheWriteProvider provider;
-    const auto stages = provider.make_stages(make_bsa_view(7));
+    const auto stages = provider.make_stages(make_bsa_view(8));
     ASSERT_EQ(stages.size(), 3u);
     for (const auto* name : {"cache_write_k", "cache_write_v"}) {
         const auto it = std::find_if(stages.begin(), stages.end(), [name](const ov::intel_gpu::ext::StageSpec& s) {
@@ -502,77 +653,210 @@ TEST(BlockSparseAttentionWithCacheWriteProviderLogic, DeclaresTheCacheWritesInou
     }
 }
 
-TEST(BlockSparseAttentionProviderLogic, ReadOnlyFormNeverWritesItsInputs) {
-    BlockSparseAttentionProvider provider;
-    for (const auto& stage : provider.make_stages(make_bsa_view(6))) {
+TEST(BlockSparseAttentionProviderLogic, ReadOnlyFormsNeverWriteTheirInputs) {
+    std::vector<StageSpec> stages = BlockSparseAttentionProvider().make_stages(make_bsa_view(5));
+    const auto dual = DualSourceBlockSparseAttentionProvider().make_stages(make_bsa_view(7));
+    stages.insert(stages.end(), dual.begin(), dual.end());
+    for (const auto& stage : stages) {
         for (const auto& arg : stage.args) {
             EXPECT_NE(arg.kind, ArgKind::INOUT) << stage.name << " argument " << arg.index;
         }
     }
 }
 
-TEST(DraftBlockMaskProviderLogic, FormTableLegalForms) {
+TEST(DraftBlockMaskProviderLogic, AcceptsTheFixedSixInputForm) {
     DraftBlockMaskProvider provider;
-    // single source, attribute topk / runtime seqlen + topk
-    EXPECT_TRUE(provider.validate(make_dbm_view(3, 2, 2, 0)));
-    EXPECT_TRUE(provider.validate(make_dbm_view(5, -1, -1, 0)));
-    // dual source, attribute topk / runtime seqlen + topk
-    EXPECT_TRUE(provider.validate(make_dbm_view(4, 2, 2, 0, true)));
-    EXPECT_TRUE(provider.validate(make_dbm_view(6, -1, -1, 0, true)));
-    // dual source, runtime seqlen + topk + valid_slots
-    EXPECT_TRUE(provider.validate(make_dbm_view(7, -1, -1, 3, true, true)));
-}
-
-// The runtime `seqlen` placeholder is validated (i32/i64) but never read on the host: only `topk` and `valid_slots`
-// are, so a `seqlen` the kernel does not consume can never influence the dispatch.
-TEST(DraftBlockMaskProviderLogic, RuntimeSeqlenPlaceholderIsNotHostRead) {
-    DraftBlockMaskProvider provider;
-    // Port layout: single source [q, k, mask, seqlen(3), topk(4)]; dual source [q, k_ring, k_cur, mask, seqlen(4),
-    // topk(5)(, valid_slots(6))].
-    struct Case {
-        NodeView view;
-        uint32_t seqlen_idx;
-        uint32_t topk_idx;
-    };
-    for (const auto& c : {Case{make_dbm_view(5, -1, -1, 0), 3, 4},
-                          Case{make_dbm_view(6, -1, -1, 0, true), 4, 5},
-                          Case{make_dbm_view(7, -1, -1, 3, true, true), 4, 5}}) {
-        EXPECT_TRUE(provider.validate(c.view));
-        const auto idx = provider.host_read_inputs(c.view);
-        EXPECT_TRUE(std::find(idx.begin(), idx.end(), c.seqlen_idx) == idx.end())
-            << "seqlen (input " << c.seqlen_idx << ") must not be host-read";
-        EXPECT_TRUE(std::find(idx.begin(), idx.end(), c.topk_idx) != idx.end())
-            << "topk (input " << c.topk_idx << ") is host-read";
+    EXPECT_EQ(provider.provider_id(), std::string("DraftBlockMask@ve1"));
+    for (const char* layout : {"uncompressed", "u8_by_token", "u8_by_channel"}) {
+        EXPECT_TRUE(provider.validate(make_dbm_view(2, layout))) << layout;
     }
-    // `valid_slots` (6) is host-read as well.
-    const auto valid_idx = provider.host_read_inputs(make_dbm_view(7, -1, -1, 3, true, true));
-    EXPECT_TRUE(std::find(valid_idx.begin(), valid_idx.end(), 6u) != valid_idx.end()) << "valid_slots";
-    // A non-integer `seqlen` placeholder is rejected like a non-integer `topk` (single-source layout: index 3).
-    auto bad = make_dbm_view(5, -1, -1, 0);
-    bad.inputs[3] = TensorDesc{ov::element::f16, {1}};
-    EXPECT_FALSE(provider.validate(bad));
-    // Same for the dual-source layout (index 4).
-    auto bad_dual = make_dbm_view(6, -1, -1, 0, true);
-    bad_dual.inputs[4] = TensorDesc{ov::element::f16, {1}};
-    EXPECT_FALSE(provider.validate(bad_dual));
+    EXPECT_TRUE(provider.validate(make_dbm_view(1)));
+    EXPECT_TRUE(provider.validate(make_dbm_view(4)));
 }
 
-TEST(DraftBlockMaskProviderLogic, FormTableRejectsInconsistentCombinations) {
+// There is no 3/4/5/7-input form: the arity is exactly 6.
+TEST(DraftBlockMaskProviderLogic, RejectsAnyOtherArity) {
     DraftBlockMaskProvider provider;
-    // Attribute forms need seqlen > 0 and topk > 0.
-    EXPECT_FALSE(provider.validate(make_dbm_view(3, -1, -1, 0)));
-    EXPECT_FALSE(provider.validate(make_dbm_view(4, -1, -1, 0, true)));
-    EXPECT_FALSE(provider.validate(make_dbm_view(4, 2, -1, 0, true)));
-    // Runtime forms need seqlen == -1 and topk == -1 (the inputs carry the values).
-    EXPECT_FALSE(provider.validate(make_dbm_view(5, 4, -1, 0)));
-    EXPECT_FALSE(provider.validate(make_dbm_view(6, 4, -1, 0, true)));
-    EXPECT_FALSE(provider.validate(make_dbm_view(7, -1, 2, 3, true, true)));
-    EXPECT_FALSE(provider.validate(make_dbm_view(7, 4, 2, 3, true, true)));
-    // num_slots is positive exactly for the valid_slots form.
-    EXPECT_FALSE(provider.validate(make_dbm_view(5, -1, -1, 3)));
-    EXPECT_FALSE(provider.validate(make_dbm_view(3, 2, 2, 3)));
-    EXPECT_FALSE(provider.validate(make_dbm_view(7, -1, -1, 0, true, true)));
-    // The fixed arities of other forms (4-input single-source, 8-input) are not forms of this op.
-    EXPECT_FALSE(provider.validate(make_dbm_view(4, -1, -1, 0)));
-    EXPECT_FALSE(provider.validate(make_dbm_view(8, -1, -1, 3, true, true)));
+    for (const size_t n : {3u, 4u, 5u, 7u, 8u}) {
+        EXPECT_FALSE(provider.validate(make_dbm_view(2, "uncompressed", n))) << n << " inputs";
+    }
+}
+
+TEST(DraftBlockMaskProviderLogic, RejectsInvalidAttributesAndScalarTypes) {
+    DraftBlockMaskProvider provider;
+    EXPECT_FALSE(provider.validate(make_dbm_view(0)));  // num_slots must be positive
+    EXPECT_FALSE(provider.validate(make_dbm_view(-1)));
+
+    auto bad_heads = make_dbm_view();
+    bad_heads.attrs["num_heads"] = int64_t{3};  // D = 4 is not divisible by 3
+    EXPECT_FALSE(provider.validate(bad_heads));
+    bad_heads.attrs["num_heads"] = int64_t{0};
+    EXPECT_FALSE(provider.validate(bad_heads));
+
+    // topk (4) and valid_slots (5) must be integers.
+    for (const size_t idx : {4u, 5u}) {
+        auto bad = make_dbm_view();
+        bad.inputs[idx] = TensorDesc{ov::element::f16, {1}};
+        EXPECT_FALSE(provider.validate(bad)) << "input " << idx;
+    }
+    // The scalars may be i32 as well as i64.
+    auto i32_scalars = make_dbm_view();
+    i32_scalars.inputs[4] = TensorDesc{ov::element::i32, {}};
+    i32_scalars.inputs[5] = TensorDesc{ov::element::i32, {1}};
+    EXPECT_TRUE(provider.validate(i32_scalars));
+}
+
+// The k_ring_windows layout is an explicit attribute: it is never guessed from the dtype or the rank.
+TEST(DraftBlockMaskProviderLogic, KRingLayoutMustMatchTheKRingTensor) {
+    DraftBlockMaskProvider provider;
+
+    // A rank-4 k_ring that is not u8, whichever the layout.
+    for (const char* layout : {"uncompressed", "u8_by_token", "u8_by_channel"}) {
+        auto v = make_dbm_view(2, layout);
+        v.inputs[1] = TensorDesc{ov::element::f16, {1, 512, 2, 6}};
+        EXPECT_FALSE(provider.validate(v)) << layout << " with a rank-4 f16 k_ring";
+    }
+    // A u8 layout with a rank-3 k_ring (f16 or u8).
+    for (const char* layout : {"u8_by_token", "u8_by_channel"}) {
+        for (const auto type : {ov::element::f16, ov::element::u8}) {
+            auto v = make_dbm_view(2, layout);
+            v.inputs[1] = TensorDesc{type, {4, 128, 4}};
+            EXPECT_FALSE(provider.validate(v)) << layout << " with a rank-3 " << type << " k_ring";
+        }
+    }
+    // The uncompressed layout with the raw u8 cache.
+    auto uncompressed_u8 = make_dbm_view(2, "u8_by_token");
+    uncompressed_u8.attrs["k_ring_layout"] = std::string("uncompressed");
+    EXPECT_FALSE(provider.validate(uncompressed_u8));
+    // The uncompressed ring is f16 (q_windows' type).
+    auto uncompressed_f32 = make_dbm_view();
+    uncompressed_f32.inputs[1] = TensorDesc{ov::element::f32, {4, 128, 4}};
+    EXPECT_FALSE(provider.validate(uncompressed_f32));
+}
+
+TEST(DraftBlockMaskProviderLogic, RejectsAnUnknownKRingLayout) {
+    DraftBlockMaskProvider provider;
+    for (const char* layout : {"bogus", "", "U8_BY_TOKEN", "u8", "compressed"}) {
+        auto v = make_dbm_view();
+        v.attrs["k_ring_layout"] = std::string(layout);
+        EXPECT_FALSE(provider.validate(v)) << "layout '" << layout << "'";
+        auto u8 = make_dbm_view(2, "u8_by_channel");
+        u8.attrs["k_ring_layout"] = std::string(layout);
+        EXPECT_FALSE(provider.validate(u8)) << "layout '" << layout << "' with a u8 k_ring";
+    }
+}
+
+TEST(DraftBlockMaskProviderLogic, InferOutputsHasASingleBatchSlice) {
+    DraftBlockMaskProvider provider;
+    for (const char* layout : {"uncompressed", "u8_by_token", "u8_by_channel"}) {
+        auto v = make_dbm_view(2, layout);
+        v.outputs.clear();  // empty in infer_outputs()
+        const auto outputs = provider.infer_outputs(v);
+        ASSERT_EQ(outputs.size(), 1u) << layout;
+        EXPECT_EQ(outputs[0].type, ov::element::u8) << layout;
+        // [1, num_heads, Nq, Nk]: Nq = 4, Nk = Nk_ring (4) + Nk_cur (2).
+        EXPECT_EQ(outputs[0].dims, (std::vector<int64_t>{1, 2, 4, 6})) << layout;
+    }
+    // Dynamic Nq / Nk_cur: the batch dimension stays 1, the unknown extents are dynamic.
+    auto dynamic = make_dbm_view();
+    dynamic.outputs.clear();
+    dynamic.inputs[0].dims[0] = -1;
+    dynamic.inputs[2].dims[0] = -1;
+    const auto outputs = provider.infer_outputs(dynamic);
+    ASSERT_EQ(outputs.size(), 1u);
+    EXPECT_EQ(outputs[0].dims, (std::vector<int64_t>{1, 2, -1, -1}));
+}
+
+TEST(DraftBlockMaskProviderLogic, FiveFixedStages) {
+    DraftBlockMaskProvider provider;
+    for (const char* layout : {"uncompressed", "u8_by_token", "u8_by_channel"}) {
+        const auto stages = provider.make_stages(make_dbm_view(2, layout));
+        ASSERT_EQ(stages.size(), 5u) << layout;
+        const char* names[] = {"pool_q", "pool_k", "pool_k_cur", "score_softmax", "topk_mask"};
+        for (size_t i = 0; i < 5; ++i) {
+            EXPECT_EQ(stages[i].name, names[i]) << layout << " stage " << i;
+        }
+    }
+}
+
+// topk (4) and valid_slots (5) are the only host reads: valid_slots selects the stage order, topk is a kernel scalar.
+TEST(DraftBlockMaskProviderLogic, HostReadsTopkAndValidSlots) {
+    DraftBlockMaskProvider provider;
+    for (const char* layout : {"uncompressed", "u8_by_token", "u8_by_channel"}) {
+        EXPECT_EQ(provider.host_read_inputs(make_dbm_view(2, layout)), (std::vector<uint32_t>{4, 5})) << layout;
+    }
+}
+
+// pool_k (stage 1) is skipped exactly when the ring holds no valid history (valid_slots == 0).
+TEST(DraftBlockMaskProviderLogic, ExecutionOrderSkipsPoolKWithoutHistory) {
+    DraftBlockMaskProvider provider;
+    for (const char* layout : {"uncompressed", "u8_by_token", "u8_by_channel"}) {
+        const auto view = make_dbm_view(2, layout);
+        EXPECT_EQ(provider.execution_order(make_dbm_runtime(view, 0), 5), (std::vector<uint32_t>{0, 2, 3, 4}))
+            << layout;
+        for (const int64_t valid_slots : {1, 2}) {
+            EXPECT_EQ(provider.execution_order(make_dbm_runtime(view, valid_slots), 5),
+                      (std::vector<uint32_t>{0, 1, 2, 3, 4}))
+                << layout << " valid_slots " << valid_slots;
+        }
+    }
+}
+
+// valid_slots is a runtime value: outside [0, num_slots] it would wrap around as an unsigned window count (negative) or
+// claim ring windows that do not exist (> num_slots), so both execution_order() and the score stage reject it.
+TEST(DraftBlockMaskProviderLogic, ValidSlotsOutOfRangeThrows) {
+    DraftBlockMaskProvider provider;
+    constexpr uint32_t score_softmax = 3;
+    for (const int64_t num_slots : {1, 2, 4}) {
+        const auto view = make_dbm_view(num_slots);
+        for (const int64_t invalid : {int64_t{-1}, num_slots + 1}) {
+            const auto rv = make_dbm_runtime(view, invalid);
+            DispatchSpec d;
+            EXPECT_THROW(provider.execution_order(rv, 5), ov::Exception)
+                << "num_slots " << num_slots << " valid_slots " << invalid;
+            EXPECT_THROW(provider.dispatch(score_softmax, rv, d), ov::Exception)
+                << "num_slots " << num_slots << " valid_slots " << invalid;
+        }
+        for (int64_t valid_slots = 0; valid_slots <= num_slots; ++valid_slots) {
+            const auto rv = make_dbm_runtime(view, valid_slots);
+            DispatchSpec d;
+            EXPECT_NO_THROW(provider.execution_order(rv, 5))
+                << "num_slots " << num_slots << " valid_slots " << valid_slots;
+            EXPECT_NO_THROW(provider.dispatch(score_softmax, rv, d))
+                << "num_slots " << num_slots << " valid_slots " << valid_slots;
+        }
+    }
+    // Without the host value the stage order cannot be decided.
+    RuntimeView no_host_values;
+    static_cast<NodeView&>(no_host_values) = make_dbm_view();
+    EXPECT_THROW(provider.execution_order(no_host_values, 5), ov::Exception);
+}
+
+// The score stage receives valid_slots as a window count: valid_slots * (Nk_ring / num_slots).
+TEST(DraftBlockMaskProviderLogic, ScoreStageGetsTheValidRingWindowCount) {
+    DraftBlockMaskProvider provider;
+    const auto view = make_dbm_view(2);  // Nk_ring = 4 windows over 2 slots: 2 windows per slot
+    for (const int64_t valid_slots : {0, 1, 2}) {
+        DispatchSpec d;
+        provider.dispatch(3, make_dbm_runtime(view, valid_slots), d);
+        ASSERT_EQ(d.scalars.size(), 6u);
+        EXPECT_EQ(d.scalars[0].v.i32, 4);  // num_q_windows
+        EXPECT_EQ(d.scalars[1].v.i32, 6);  // num_k_windows (ring + cur)
+        EXPECT_EQ(d.scalars[5].v.i32, static_cast<int32_t>(valid_slots * 2)) << "valid_slots " << valid_slots;
+    }
+}
+
+TEST(DraftBlockMaskProviderLogic, DispatchesEveryStage) {
+    DraftBlockMaskProvider provider;
+    const auto rv = make_dbm_runtime(make_dbm_view(2), 2, 3);
+    for (uint32_t stage = 0; stage < 5; ++stage) {
+        DispatchSpec d;
+        EXPECT_NO_THROW(provider.dispatch(stage, rv, d)) << "stage " << stage;
+    }
+    DispatchSpec d;
+    EXPECT_THROW(provider.dispatch(5, rv, d), ov::Exception);
+    // topk_mask carries topk as its last scalar.
+    provider.dispatch(4, rv, d);
+    ASSERT_EQ(d.scalars.size(), 4u);
+    EXPECT_EQ(d.scalars[3].v.i32, 3);
 }

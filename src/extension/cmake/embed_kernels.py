@@ -34,6 +34,7 @@ INCLUDE_RE = re.compile(r'^\s*#\s*include\s*"([^"]+)"\s*$')
 def read_source(path, include_dirs, seen=None):
     """Returns the source of `path` with every quoted include inlined (once per file)."""
     seen = set() if seen is None else seen
+    seen.add(os.path.normpath(path))
     out = []
     with open(path, "r", encoding="utf-8") as f:
         for line in f:

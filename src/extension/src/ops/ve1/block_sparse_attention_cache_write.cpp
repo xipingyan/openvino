@@ -4,7 +4,6 @@
 
 #include "openvino/extension/dev/ops/ve1/block_sparse_attention_cache_write.hpp"
 
-#include "openvino/extension/dev/ops/ve1/block_sparse_attention.hpp"
 #include "ops/common/block_sparse_attention_shape_inference.hpp"
 #include "ops/common/shape_infer_utils.hpp"
 
@@ -12,9 +11,10 @@ namespace ov::op::extension::ve1 {
 
 namespace {
 
-// Must match the packing constants of src/ops/ve1/block_sparse_attention.cpp (kByTokenMetaWidth /
-// kByChannelGroupSize): both files convert the physical (packed) cache last dim back to the logical
-// head size before shape inference.
+// int8 KV-cache packing (see BlockSparseAttentionWithCacheWrite::get_packed_cache_last_dim()): BY_TOKEN appends a
+// fixed packed (f16 scale, f16 zero-point) pair per token, kByTokenMetaWidth `u8` bytes wide; BY_CHANNEL appends one
+// such pair per channel per kByChannelGroupSize-token group instead, so its total width scales with the logical head
+// size rather than staying fixed. Must match the constants of src/gpu/ve1/providers/block_sparse_attention_provider.cpp.
 constexpr int64_t kByTokenMetaWidth = 4;
 constexpr int64_t kByChannelGroupSize = 16;
 
@@ -23,25 +23,6 @@ constexpr int64_t kByChannelGroupSize = 16;
 // ---------------------------------------------------------------------------------------------------
 // BlockSparseAttentionWithCacheWrite (dual source, INOUT KV cache write-back)
 // ---------------------------------------------------------------------------------------------------
-
-BlockSparseAttentionWithCacheWrite::BlockSparseAttentionWithCacheWrite(const Output<Node>& query,
-                                                                       const Output<Node>& key_cache,
-                                                                       const Output<Node>& value_cache,
-                                                                       const Output<Node>& key_cur,
-                                                                       const Output<Node>& value_cur,
-                                                                       const Output<Node>& block_mask,
-                                                                       const Output<Node>& write_indices,
-                                                                       int64_t block_size_q,
-                                                                       int64_t block_size_kv,
-                                                                       bool causal,
-                                                                       bool key_cache_by_channel)
-    : Op({query, key_cache, value_cache, key_cur, value_cur, block_mask, write_indices}),
-      m_causal(causal),
-      m_block_size_q(block_size_q),
-      m_block_size_kv(block_size_kv),
-      m_key_cache_by_channel(key_cache_by_channel) {
-    constructor_validate_and_infer_types();
-}
 
 BlockSparseAttentionWithCacheWrite::BlockSparseAttentionWithCacheWrite(const Output<Node>& query,
                                                                        const Output<Node>& key_cache,
@@ -66,43 +47,40 @@ BlockSparseAttentionWithCacheWrite::BlockSparseAttentionWithCacheWrite(const Out
 void BlockSparseAttentionWithCacheWrite::validate_and_infer_types() {
     OV_OP_SCOPE(BlockSparseAttentionWithCacheWrite_validate_and_infer_types);
 
-    // Fixed arity (R31-6): 7 inputs without `scale`, 8 with it (the trailing `write_indices` always last).
-    const auto& input_size = get_input_size();
+    // Fixed arity: [query, key_cache, value_cache, key_cur, value_cur, block_mask, scale, write_indices].
     NODE_VALIDATION_CHECK(this,
-                          input_size == kInputsNoScale || input_size == kInputsWithScale,
-                          "BlockSparseAttentionWithCacheWrite expects 7 inputs (query, key_cache, value_cache, "
-                          "key_cur, value_cur, block_mask, write_indices) or 8 inputs with an explicit scale before "
-                          "write_indices, but it has ",
-                          input_size);
+                          get_input_size() == kInputs,
+                          "BlockSparseAttentionWithCacheWrite expects 8 inputs (query, key_cache, value_cache, "
+                          "key_cur, value_cur, block_mask, scale, write_indices), but it has ",
+                          get_input_size());
     NODE_VALIDATION_CHECK(this, m_block_size_q > 0, "block_size_q must be positive, got: ", m_block_size_q);
     NODE_VALIDATION_CHECK(this, m_block_size_kv > 0, "block_size_kv must be positive, got: ", m_block_size_kv);
-
-    const size_t mask_idx = BLOCK_MASK;
-    const size_t write_idx = write_indices_idx();
-    const bool scale_input = has_scale();
 
     input_check(this, QUERY, "query", {4});
     input_check(this, KEY_CACHE, "key_cache", {4});
     input_check(this, VALUE_CACHE, "value_cache", {4});
     input_check(this, KEY_CUR, "key_cur", {4});
     input_check(this, VALUE_CUR, "value_cur", {4});
-    input_check(this, mask_idx, "block_mask", {4});
-    if (scale_input) {
-        input_check(this, SCALE, "scale", {0});
-    }
-    input_check(this, write_idx, "write_indices", {1});
-    const auto& write_indices_type = get_input_element_type(write_idx);
+    input_check(this, BLOCK_MASK, "block_mask", {4});
+    input_check(this, SCALE, "scale", {0});
+    input_check(this, WRITE_INDICES, "write_indices", {1});
+    const auto& write_indices_type = get_input_element_type(WRITE_INDICES);
     NODE_VALIDATION_CHECK(this,
                           write_indices_type.is_dynamic() || write_indices_type == element::i32 ||
                               write_indices_type == element::i64,
                           "BlockSparseAttentionWithCacheWrite expects an i32 or i64 write_indices element type.");
 
-    // See BlockSparseAttention::validate_and_infer_types() for the u8 mask and int8-cache conventions.
-    const auto& mask_type = get_input_element_type(mask_idx);
+    // See BlockSparseAttention::validate_and_infer_types() for the u8 mask convention.
+    const auto& mask_type = get_input_element_type(BLOCK_MASK);
     NODE_VALIDATION_CHECK(this,
                           mask_type.is_dynamic() || mask_type == element::boolean || mask_type == element::u8,
                           "BlockSparseAttentionWithCacheWrite expects a boolean (or u8) block_mask element type.");
 
+    // int8 KV-cache (supported by this op only): `key_cache`/`value_cache` may be `u8` instead of floating-point; the
+    // GPU kernel packs a per-(token, kv_head) affine scale/zero-point pair directly into the tail of each `u8` entry's
+    // own (enlarged) last dimension. Compressed-or-not is detected purely from dtype; the affine quantization
+    // GRANULARITY (BY_TOKEN vs BY_CHANNEL) is the `key_cache_by_channel` attribute, since dtype alone cannot express
+    // it -- `value_cache` always stays BY_TOKEN when compressed.
     const bool compressed = get_input_element_type(KEY_CACHE) == element::u8;
     if (compressed) {
         NODE_VALIDATION_CHECK(this,
@@ -112,8 +90,8 @@ void BlockSparseAttentionWithCacheWrite::validate_and_infer_types() {
     }
 
     auto out_type = get_input_element_type(QUERY);
-    for (size_t i = KEY_CACHE; i < input_size; ++i) {
-        if (i == mask_idx || i == write_idx || (compressed && (i == KEY_CACHE || i == VALUE_CACHE))) {
+    for (size_t i = KEY_CACHE; i < kInputs; ++i) {
+        if (i == BLOCK_MASK || i == WRITE_INDICES || (compressed && (i == KEY_CACHE || i == VALUE_CACHE))) {
             continue;
         }
         NODE_VALIDATION_CHECK(this,
@@ -126,7 +104,9 @@ void BlockSparseAttentionWithCacheWrite::validate_and_infer_types() {
 
     auto input_shapes = node_input_partial_shapes(*this);
     if (compressed) {
-        // Same physical -> logical last-dim conversion as BlockSparseAttention (see its comment).
+        // key_cache/value_cache's own last dimension is wider than its logical E/Ev (room for the packed scale/zp
+        // metadata); shape_infer() cross-validates their last dim against query's E, so it must see the LOGICAL
+        // width here. This is the inverse of get_packed_cache_last_dim().
         for (size_t idx : {KEY_CACHE, VALUE_CACHE}) {
             auto& shape = input_shapes[idx];
             if (shape.rank().is_static() && shape.rank().get_length() == 4 && shape[3].is_static()) {
@@ -149,11 +129,9 @@ void BlockSparseAttentionWithCacheWrite::validate_and_infer_types() {
         }
     }
     // `write_indices` never affects the output shape (it only names where the update is scattered), so
-    // the shared shape inference of the dual-source form sees the 6/7-input prefix only.
-    const std::vector<ov::PartialShape> shape_inputs(
-        input_shapes.begin(),
-        input_shapes.begin() + static_cast<std::ptrdiff_t>(scale_input ? BlockSparseAttention::kDualSourceInputsWithScale
-                                                                      : BlockSparseAttention::kDualSourceInputs));
+    // the shared shape inference of the dual-source form sees the 7-input prefix only.
+    const std::vector<ov::PartialShape> shape_inputs(input_shapes.begin(),
+                                                     input_shapes.begin() + static_cast<std::ptrdiff_t>(WRITE_INDICES));
     const auto output_shapes = shape_infer(this, shape_inputs);
     set_output_type(0, out_type, output_shapes[0]);
 }
@@ -171,27 +149,14 @@ std::shared_ptr<ov::Node> BlockSparseAttentionWithCacheWrite::clone_with_new_inp
     const ov::OutputVector& new_args) const {
     OV_OP_SCOPE(BlockSparseAttentionWithCacheWrite_clone_with_new_inputs);
     check_new_args_count(this, new_args);
-    if (new_args.size() == kInputsWithScale) {
-        return std::make_shared<BlockSparseAttentionWithCacheWrite>(new_args.at(0),
-                                                                    new_args.at(1),
-                                                                    new_args.at(2),
-                                                                    new_args.at(3),
-                                                                    new_args.at(4),
-                                                                    new_args.at(5),
-                                                                    new_args.at(6),
-                                                                    new_args.at(7),
-                                                                    m_block_size_q,
-                                                                    m_block_size_kv,
-                                                                    m_causal,
-                                                                    m_key_cache_by_channel);
-    }
-    return std::make_shared<BlockSparseAttentionWithCacheWrite>(new_args.at(0),
-                                                                new_args.at(1),
-                                                                new_args.at(2),
-                                                                new_args.at(3),
-                                                                new_args.at(4),
-                                                                new_args.at(5),
-                                                                new_args.at(6),
+    return std::make_shared<BlockSparseAttentionWithCacheWrite>(new_args.at(QUERY),
+                                                                new_args.at(KEY_CACHE),
+                                                                new_args.at(VALUE_CACHE),
+                                                                new_args.at(KEY_CUR),
+                                                                new_args.at(VALUE_CUR),
+                                                                new_args.at(BLOCK_MASK),
+                                                                new_args.at(SCALE),
+                                                                new_args.at(WRITE_INDICES),
                                                                 m_block_size_q,
                                                                 m_block_size_kv,
                                                                 m_causal,
@@ -210,7 +175,10 @@ bool BlockSparseAttentionWithCacheWrite::has_evaluate() const {
 int64_t BlockSparseAttentionWithCacheWrite::get_packed_cache_last_dim(int64_t head_dim,
                                                                      bool compressed,
                                                                      bool by_channel) {
-    return BlockSparseAttention::get_packed_cache_last_dim(head_dim, compressed, by_channel);
+    if (!compressed) {
+        return head_dim;
+    }
+    return by_channel ? head_dim + head_dim * kByTokenMetaWidth / kByChannelGroupSize : head_dim + kByTokenMetaWidth;
 }
 
 }  // namespace ov::op::extension::ve1

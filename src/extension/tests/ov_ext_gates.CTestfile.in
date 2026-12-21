@@ -15,7 +15,10 @@ add_test(ov_ext_embed_kernels_hash ${OV_EXT_PYTHON} tools/test_embed_kernels.py 
 add_test(ov_ext_functional_tests ./ov_runtime_extension_tests)
 add_test(ov_ext_unit_tests ./ov_runtime_extension_unit_tests)
 add_test(ov_ext_prev_spi_tests ./ov_runtime_extension_prev_spi_tests)
+add_test(ov_ext_flashvsr_tests ./ov_runtime_extension_flashvsr_tests)
+add_test(ov_ext_cm_header_drift ${OV_EXT_PYTHON} tools/check_cm_header_drift.py)
 
 set_tests_properties(ov_ext_op_completeness ov_ext_exports ov_ext_embed_kernels_hash
-                     ov_ext_functional_tests ov_ext_unit_tests ov_ext_prev_spi_tests PROPERTIES LABELS "OV_EXT")
-set_tests_properties(ov_ext_exports PROPERTIES SKIP_RETURN_CODE 77)
+                     ov_ext_functional_tests ov_ext_unit_tests ov_ext_prev_spi_tests ov_ext_flashvsr_tests
+                     ov_ext_cm_header_drift PROPERTIES LABELS "OV_EXT")
+set_tests_properties(ov_ext_exports ov_ext_cm_header_drift PROPERTIES SKIP_RETURN_CODE 77)

@@ -8,20 +8,26 @@
 
 namespace ov::op::extension::gpu {
 
+/// @brief The op class a BlockSparseAttention provider serves. It is a compile-time constant: each op class has a
+/// fixed arity, so neither the input count nor an attribute selects the form.
+enum class BsaVariant {
+    SINGLE_SOURCE,  ///< ve1::BlockSparseAttention: 5 inputs, read only
+    DUAL_SOURCE,    ///< ve1::DualSourceBlockSparseAttention: 7 inputs, read only
+    CACHE_WRITE,    ///< ve1::BlockSparseAttentionWithCacheWrite: 8 inputs, key_cache / value_cache are ArgKind::INOUT
+};
+
 /**
  * @brief CM provider of the ve1 attention ops (ported from the FlashVSR OpenVINO fork).
  *
- * `write` selects the op class the provider serves: false for ve1::BlockSparseAttention (read only),
- * true for ve1::BlockSparseAttentionWithCacheWrite (key_cache / value_cache are declared
- * ArgKind::INOUT). It is a compile-time constant -- the cache write-back is no longer an attribute
- * that a node could be inconsistent with (R31-6).
- *
  * Stages (fixed per op variant so that indices stay valid after a compiled model is imported):
- *  - single source: 0 prefill, 1 decode, 2 decode_finalization; execution_order() runs {1, 2} when Lq == 1
+ *  - SINGLE_SOURCE: 0 prefill, 1 decode, 2 decode_finalization; execution_order() runs {1, 2} when Lq == 1
  *    (split-KV decode, ignores block_mask exactly like the fork) and {0} otherwise;
- *  - dual source:   0 prefill_multisource, plus 1 cache_write_k and 2 cache_write_v when write.
+ *  - DUAL_SOURCE:   0 prefill_multisource;
+ *  - CACHE_WRITE:   0 prefill_multisource, 1 cache_write_k, 2 cache_write_v.
+ *
+ * block_mask may carry a batch dimension of 1 (broadcast across B); the heads dimension is always Hq.
  */
-template <bool write>
+template <BsaVariant variant>
 class BlockSparseAttentionProviderImpl final : public ov::intel_gpu::ext::IGpuKernelProvider {
 public:
     std::string provider_id() const override;
@@ -39,10 +45,13 @@ public:
                   ov::intel_gpu::ext::DispatchSpec& out) const override;
 };
 
-/// @brief Provider of ve1::BlockSparseAttention (read only, no in-place write).
-using BlockSparseAttentionProvider = BlockSparseAttentionProviderImpl<false>;
+/// @brief Provider of ve1::BlockSparseAttention (single source, read only).
+using BlockSparseAttentionProvider = BlockSparseAttentionProviderImpl<BsaVariant::SINGLE_SOURCE>;
+
+/// @brief Provider of ve1::DualSourceBlockSparseAttention (dual source, read only).
+using DualSourceBlockSparseAttentionProvider = BlockSparseAttentionProviderImpl<BsaVariant::DUAL_SOURCE>;
 
 /// @brief Provider of ve1::BlockSparseAttentionWithCacheWrite (INOUT KV cache write-back).
-using BlockSparseAttentionWithCacheWriteProvider = BlockSparseAttentionProviderImpl<true>;
+using BlockSparseAttentionWithCacheWriteProvider = BlockSparseAttentionProviderImpl<BsaVariant::CACHE_WRITE>;
 
 }  // namespace ov::op::extension::gpu

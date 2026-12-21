@@ -18,7 +18,6 @@ static_assert(OV_GPU_EXTENSION_SPI_VERSION == 0,
 
 #include "openvino/core/except.hpp"
 #include "openvino/core/extension.hpp"
-#include "openvino/runtime/extension/kernel_provider_extension.hpp"
 
 namespace {
 

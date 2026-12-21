@@ -30,8 +30,8 @@ commit with no extension-specific code and record it in
 
 ## Adding or changing an op
 
-The library ships the FlashVSR operations (`ops.yaml`: `BlockSparseAttention`, `BlockSparseAttentionWithCacheWrite`,
-`DraftBlockMask`) plus legacy-`"extension"`-IR readers; the sample operation used by the framework tests lives in
+The library ships the FlashVSR operations (`ops.yaml`: `BlockSparseAttention`, `DualSourceBlockSparseAttention`,
+`BlockSparseAttentionWithCacheWrite`, `DraftBlockMask`) plus legacy-`"extension"`-IR readers; the sample operation used by the framework tests lives in
 `tests/mocks/sample/` and is never installed. Adding an op to the library means adding it to `ops.yaml`, to
 `src/extension_entry.cpp` and to the binder, as described below.
 

@@ -1,92 +1,92 @@
 # DraftBlockMask (ve1)
 
-Builds the block-level top-k mask consumed by `BlockSparseAttention` from mean-pooled query/key windows and a static
-local-window mask (FlashVSR draft attention). Ported from the FlashVSR OpenVINO fork
+Builds the block-level top-k mask consumed by the `BlockSparseAttention` family from mean-pooled query/key windows and a
+static local-window mask (FlashVSR draft attention). Ported from the FlashVSR OpenVINO fork
 (`ov::op::internal::DraftBlockMask`, IR version `extension`, still readable through a read-only alias).
 
 | Item | Value |
 |---|---|
 | Type / IR version | `DraftBlockMask` / `ve1` (legacy `extension` is readable) |
 | C++ | `ov::op::extension::ve1::DraftBlockMask` |
-| Attributes | `num_heads`, `seqlen`, `topk` (`-1` when there is a runtime `seqlen`/`topk` input), `batch_size`, `num_slots`, `key_cache_by_channel`, `multisource`, `has_valid_slots` |
-| Output | boolean `[batch_size, num_heads, Nq, Nk]` |
+| Attributes | `num_heads`, `num_slots`, `k_ring_layout` |
+| Output | boolean `[1, num_heads, Nq, Nk]` (`Nk = Nk_ring + Nk_cur`) |
 
 ## Semantics
 
 Per head: `scores = mean(q_windows) · mean(k_windows)^T / sqrt(head_dim)`, masked by the tiled `local_mask [HW, HW]`,
-softmax over key windows, then keep the top-k entries of each (head, temporal group of `HW` query rows).
+softmax over key windows, then keep the top-k entries of each (head, temporal group of `HW` query rows). The number of
+temporal groups (`seqlen`) is always `Nq / HW`. `k_windows` is `concat(k_ring_windows, k_cur_windows)` along the window
+axis; the two sources are pooled independently and never physically concatenated.
 
-## Forms (fixed arity)
+The mask is computed once (the windows carry no batch axis), so the output has a batch dimension of `1`. The consumers
+(`BlockSparseAttention`, `DualSourceBlockSparseAttention`, `BlockSparseAttentionWithCacheWrite`) accept a `block_mask` of
+batch `1` and broadcast it across their own batch, so there is no `batch_size` attribute.
 
-`seqlen` is an **attribute** for the static forms and a **runtime placeholder input** for the runtime forms: the
-execution semantics always derive it from `Nq / HW` (`Nq == seqlen * HW` is the operation's hard invariant), so the
-value of the runtime input is validated (rank 0 or 1, i32/i64) but never used. The input exists to keep the port
-count and order identical to the legacy `"extension"` IR ("Scheme B" below).
+## Inputs (fixed arity of 6)
 
-The source shape and the `valid_slots` form are attributes (`multisource`, `has_valid_slots`), not an input-count
-guess, so the 4-input attribute form and the 5-input runtime form cannot be confused. The table is enforced
-identically by `validate_and_infer_types()` and by the GPU provider `validate()`; an inconsistent IR is rejected
-instead of having its attributes silently ignored.
+| # | Name | Shape / type |
+|---|---|---|
+| 0 | `q_windows` | `[Nq, block_s, D]`, floating point |
+| 1 | `k_ring_windows` | by `k_ring_layout`, see below |
+| 2 | `k_cur_windows` | `[Nk_cur, block_s, D]`, the type of `q_windows` |
+| 3 | `local_mask` | `[HW, HW]` boolean (or `u8`), always square |
+| 4 | `topk` | rank 0 / 1 `i32` / `i64`: key blocks kept per (head, temporal group) |
+| 5 | `valid_slots` | rank 0 / 1 `i32` / `i64`: leading ring slots holding real history, in `[0, num_slots]` |
 
-| `multisource` | `has_valid_slots` | Inputs | Form | `seqlen` / `topk` attribute | `num_slots` |
-|---|---|---|---|---|---|
-| false | false | 3 | `q_windows, k_windows, local_mask` | both `> 0` | `0` |
-| true | false | 4 | `q_windows, k_ring_windows, k_cur_windows, local_mask` (dual source) | both `> 0` | `0` |
-| false | false | 5 | `q_windows, k_windows, local_mask, seqlen, topk` | both `-1` (the value comes from the inputs) | `0` |
-| true | false | 6 | `q_windows, k_ring_windows, k_cur_windows, local_mask, seqlen, topk` (dual source) | both `-1` | `0` |
-| true | true | 7 | dual source + `valid_slots`: ring windows beyond `valid_slots * Nk_ring / num_slots` are masked | both `-1` | `> 0` |
+`k_ring_windows` is always the full, statically shaped ring buffer; `valid_slots` says how many of its `num_slots` ring
+slots hold history, and every ring window beyond `valid_slots * Nk_ring / num_slots` is forced to a masked score. The
+`seqlen` input and attribute of the legacy op no longer exist.
+
+### `k_ring_layout`
+
+The layout of `k_ring_windows` is an explicit attribute, never guessed from dtype or rank:
+
+| `k_ring_layout` | `k_ring_windows` | `Nk_ring` |
+|---|---|---|
+| `uncompressed` | rank 3 `[Nk_ring, block_s, D]`, the type of `q_windows` | dim 0 |
+| `u8_by_token` | rank 4 raw int8 cache `[1, Lk_cache, Hkv, E(+meta)]`, `u8`, one affine scale/zero-point pair per token | `Lk_cache / block_s` |
+| `u8_by_channel` | rank 4 raw int8 cache, `u8`, one pair per 16-token group per channel (`is_key_by_channel`) | `Lk_cache / block_s` |
 
 Rejected combinations (`NodeValidationFailure` in the operation, unsupported in the provider):
 
-- a count that is neither the attribute form nor the runtime-`seqlen`+`topk` form of the declared source shape;
-- the attribute forms with `seqlen <= 0` or `topk <= 0`;
-- the runtime forms with `seqlen != -1` or `topk != -1`;
-- a `seqlen` or `topk` input that is not a rank 0/1 `i32`/`i64` scalar;
-- `num_slots != 0` unless `has_valid_slots`, and `num_slots <= 0` with `has_valid_slots`;
-- a `u8` `k_ring_windows` unless `has_valid_slots`.
+- an input count other than 6, an unknown `k_ring_layout`, `num_heads <= 0` or `num_slots <= 0`;
+- a rank-4 `k_ring_windows` that is not `u8`, a `u8_*` layout with a rank-3 ring (or `uncompressed` with a rank-4 one);
+- `Lk_cache % block_s != 0` (one shared derivation, `derive_nk_ring()` in `draft_block_mask_shape_inference.hpp`);
+- `Nk_ring % num_slots != 0`, or `Nk_ring` / `Nk_cur` not a multiple of `HW`;
+- a `topk` or `valid_slots` input that is not a rank 0/1 `i32`/`i64` scalar.
 
-With `has_valid_slots` `k_ring_windows` may be the raw int8 cache `[1, Lk_cache, Hkv, E(+meta)]` shared with
-`BlockSparseAttention` (same packing, `key_cache_by_channel`).
-
-## Scheme B: the runtime `seqlen` placeholder
-
-`ve1::DraftBlockMask` keeps a runtime `seqlen` input in front of `topk`, at the position the legacy op had it, so that
-an IR exported with the legacy `"extension"` opset version upgrades through `ov::Core::read_model` **losslessly**.
-
-The reason is the IR reader, not the kernel: `xml_deserialize_util.cpp` walks the XML `<input>` `<port>` list by
-index and copies each port's runtime info into `ovNode->input(index)`. A replacement node with fewer inputs than the
-legacy layer declared makes that walk throw `Input index out of range`, so the canonical op must have exactly as many
-input ports as the legacy one -- 3/4/5/6/7 inputs, the same five forms the fork had.
-
-The execution semantics are unchanged: `evaluate()` and the GPU CM provider derive `seqlen` from `Nq / HW`, and the
-provider never reads the `seqlen` input value (it is not in `host_read_inputs()`). Consequently:
-
-- `seqlen` is validated like `topk` (rank 0 or 1, `i32`/`i64`) and nothing else;
-- the `seqlen` attribute stays `-1` for the runtime forms, so the serialized schema is unambiguous;
-- a graph built by the C++ API must pass a `seqlen` value; any value consistent with `Nq == seqlen * HW` gives the
-  same result.
+`valid_slots` is a runtime value, so its range is a run-time check: `DraftBlockMask::evaluate()` and the GPU provider
+(`execution_order()` / `dispatch()`) throw when `valid_slots < 0` or `valid_slots > num_slots` instead of silently
+underflowing or addressing ring windows that do not exist.
 
 ## Legacy IRs (`extension`)
 
-IRs exported by the FlashVSR fork carry `version="extension"` and selected the variant by input count (and, for the
-attention, by a `write_to_cache` attribute). They are read by `LegacyUpgradeOpExtension`
-(`src/extension/src/ops/legacy_upgrade.hpp`), whose `create()` builds **one** canonical `ve1` node with the same output
-count and order:
+IRs exported by the FlashVSR fork carry `version="extension"` and selected the variant by input count. They are read by
+`LegacyUpgradeOpExtension` (`src/extension/src/ops/legacy_upgrade.hpp`), whose `create()` builds **one** canonical `ve1`
+node with the same output count and order. Only the dual-source forms map to the fixed-arity op:
 
-- `BlockSparseAttention` (legacy): 4/5/6/7 inputs without `write_to_cache` → `ve1::BlockSparseAttention`; 7/8 inputs
-  with `write_to_cache="true"` → `ve1::BlockSparseAttentionWithCacheWrite`. The new mode attributes are set explicitly by
-  the upgrade, never required from the old XML.
-- `DraftBlockMask` (legacy): 3/4 inputs are the attribute forms; 5/6/7 inputs are the runtime forms. All five upgrade
-  port for port to the canonical op (the runtime `seqlen` input is kept as a placeholder, see "Scheme B").
+| Legacy inputs | Mapping |
+|---|---|
+| 4 `q, k_ring, k_cur, local_mask` (attribute `topk`) | `topk` constant from the attribute, whole ring valid (`num_slots = 1`, `valid_slots = 1`) |
+| 6 `..., local_mask, seqlen, topk` | `seqlen` dropped, whole ring valid |
+| 7 `..., local_mask, seqlen, topk, valid_slots` | `seqlen` dropped, `num_slots` from the attribute |
+
+The single-source legacy forms (3 and 5 inputs) have no counterpart and are rejected. A `u8` ring selects
+`u8_by_channel` / `u8_by_token` from the legacy `key_cache_by_channel` attribute. The legacy `seqlen` and `batch_size`
+attributes are ignored (`seqlen` is `Nq / HW`; the single-batch mask is broadcast by its consumer).
+
+Because the IR reader walks the XML `<input>` `<port>` list by index and addresses `ovNode->input(index)`
+(`xml_deserialize_util.cpp`), a legacy layer with more input ports than the upgraded node (the 6/7-input forms, whose
+`seqlen` port is dropped) is subject to the reader's port-range check; the IR deserializer is outside this extension.
 
 Serialization always writes `ve1`: the legacy version is read-only.
 
 ## GPU (CM provider `DraftBlockMask@ve1`)
 
-Stages `pool_q`, `pool_k`, [`pool_k_cur`], `score_softmax`, `topk_mask`. `topk` / `valid_slots` are read on the host
-before each execution; `pool_k` is skipped while `valid_slots == 0`. Requires CM JIT support, systolic arrays and f16
-windows.
+Stages `pool_q`, `pool_k`, `pool_k_cur`, `score_softmax`, `topk_mask`. `topk` / `valid_slots` are read on the host before
+each execution; `pool_k` is skipped while `valid_slots == 0`. The `topk_mask` stage writes the single batch slice.
+Requires CM JIT support, systolic arrays and f16 windows.
 
 ## CPU
 
-`evaluate()` for floating point windows (no int8 cache).
+`evaluate()` for floating point windows with the `uncompressed` layout (no int8 cache).

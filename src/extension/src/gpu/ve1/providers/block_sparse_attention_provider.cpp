@@ -27,9 +27,16 @@ enum InternalBuffer : uint32_t { EXP_SUMS = 0, MAX_LOGITS = 1, TMP_OUT = 2 };
 enum SingleSourceStage : uint32_t { PREFILL = 0, DECODE = 1, DECODE_FINALIZATION = 2 };
 enum MultiSourceStage : uint32_t { PREFILL_MS = 0, CACHE_WRITE_K = 1, CACHE_WRITE_V = 2 };
 
-// Operation variant, derived from attributes and the input count only. `write_to_cache` is not a node
-// attribute any more (R31-6): it is fixed by the op class that owns the provider -- BlockSparseAttention
-// never writes its inputs, BlockSparseAttentionWithCacheWrite always writes key_cache/value_cache.
+// Operation layout, fixed by the op class that owns the provider (the variant), never inferred from the input count:
+//   SINGLE_SOURCE: [query, key, value, block_mask, scale]
+//   DUAL_SOURCE:   [query, key_cache, value_cache, key_cur, value_cur, block_mask, scale]
+//   CACHE_WRITE:   [query, key_cache, value_cache, key_cur, value_cur, block_mask, scale, write_indices]
+// `scale` is always present. Only the write-back op carries `key_cache_by_channel` (read-only ops have no compressed
+// cache).
+constexpr size_t expected_inputs(BsaVariant variant) {
+    return variant == BsaVariant::SINGLE_SOURCE ? 5 : (variant == BsaVariant::DUAL_SOURCE ? 7 : 8);
+}
+
 struct Config {
     bool causal = false;
     bool write_to_cache = false;
@@ -37,29 +44,25 @@ struct Config {
     int64_t block_size_q = 0;
     int64_t block_size_kv = 0;
     bool multisource = false;
-    bool has_scale = false;
     uint32_t mask_idx = 0;
     uint32_t scale_idx = 0;
     uint32_t write_idx = 0;
 };
 
-template <bool write>
+template <BsaVariant variant>
 Config get_config(const NodeView& view) {
     Config c;
     c.causal = view.attrs.at("causal").as<bool>();
-    // `write` is a compile-time constant of the provider: the write-back form has no attribute to read
-    // (and no ambiguity to resolve), the read-only form has no write indices to ignore.
-    c.write_to_cache = write;
-    c.key_cache_by_channel = view.attrs.at("key_cache_by_channel").as<bool>();
+    c.write_to_cache = variant == BsaVariant::CACHE_WRITE;
+    if (c.write_to_cache) {
+        c.key_cache_by_channel = view.attrs.at("key_cache_by_channel").as<bool>();
+    }
     c.block_size_q = view.attrs.at("block_size_q").as<int64_t>();
     c.block_size_kv = view.attrs.at("block_size_kv").as<int64_t>();
-    const size_t n = view.inputs.size();
-    c.multisource = n >= 6;
-    const size_t effective = c.write_to_cache ? n - 1 : n;
-    c.has_scale = c.multisource ? effective == 7 : effective == 5;
+    c.multisource = variant != BsaVariant::SINGLE_SOURCE;
     c.mask_idx = c.multisource ? 5 : 3;
     c.scale_idx = c.multisource ? 6 : 4;
-    c.write_idx = static_cast<uint32_t>(n - 1);
+    c.write_idx = 7;
     return c;
 }
 
@@ -73,6 +76,7 @@ struct Geometry {
     size_t Hq = 0;
     size_t Hkv = 0;
     size_t head_size = 0;
+    size_t mask_batch = 0;  // block_mask Bm: 1 (broadcast across B) or B
     bool compressed = false;
 };
 
@@ -91,6 +95,7 @@ Geometry get_geometry(const NodeView& view, const Config& c) {
     g.Hq = dim_or_zero(q, 2);
     g.head_size = dim_or_zero(q, 3);
     g.Hkv = dim_or_zero(k, 2);
+    g.mask_batch = dim_or_zero(view.inputs.at(c.mask_idx), 0);
     if (c.multisource) {
         g.Lk_cache = dim_or_zero(k, 1);
         g.Lk_cur = dim_or_zero(view.inputs.at(3), 1);
@@ -115,7 +120,7 @@ float read_scale(const RuntimeView& view, const Config& c) {
     return host_float(require_host_input(view, c.scale_idx));
 }
 
-std::vector<std::pair<std::string, std::string>> attention_defines(const Geometry& g, const Config& c) {
+std::vector<std::pair<std::string, std::string>> attention_defines(const Geometry& g) {
     const float scale_factor = 1.0f / std::sqrt(static_cast<float>(g.head_size));
     return {{"CMFLA_NUM_HEADS", std::to_string(g.Hq)},
             {"CMFLA_NUM_KV_HEADS", std::to_string(g.Hkv)},
@@ -126,7 +131,10 @@ std::vector<std::pair<std::string, std::string>> attention_defines(const Geometr
             {"K_TRANSPOSE_ORDER", "1"},
             {"V_TRANSPOSE_ORDER", "1"},
             {"OUTPUT_TRANSPOSE_ORDER", "1"},
-            {"HAS_SCALE_INPUT", c.has_scale ? "1" : "0"}};
+            // `scale` is a mandatory input of every op; the kernels read it as a runtime argument.
+            {"HAS_SCALE_INPUT", "1"},
+            // block_mask batch dimension: 1 broadcasts the mask across B (the kernels index it with b_mask).
+            {"MASK_BATCH", std::to_string(g.mask_batch)}};
 }
 
 StageSpec make_stage(std::string name, const char* source) {
@@ -140,15 +148,13 @@ StageSpec make_stage(std::string name, const char* source) {
 
 StageSpec prefill_stage(const Geometry& g, const Config& c) {
     auto s = make_stage("prefill", kernels::block_sparse_attention_prefill_cm);
-    s.defines = attention_defines(g, c);
+    s.defines = attention_defines(g);
     s.defines.emplace_back("CMFLA_IS_CAUSAL", c.causal ? "1" : "0");
     s.defines.emplace_back("HAS_ATTN_MASK_INPUT", "0");
     s.defines.emplace_back("SPARSE_BLOCK_SIZE", std::to_string(c.block_size_kv));
     uint32_t scalar = 0;
     s.args = {{ArgKind::INPUT, 0}, {ArgKind::INPUT, 1}, {ArgKind::INPUT, 2}};
-    if (c.has_scale) {
-        s.args.push_back({ArgKind::SCALAR, scalar++});  // scale
-    }
+    s.args.push_back({ArgKind::SCALAR, scalar++});  // scale
     s.args.push_back({ArgKind::OUTPUT, 0});
     s.args.push_back({ArgKind::SCALAR, scalar++});  // q_len
     s.args.push_back({ArgKind::SCALAR, scalar++});  // kv_len
@@ -160,7 +166,7 @@ StageSpec prefill_stage(const Geometry& g, const Config& c) {
 
 StageSpec decode_stage(const Geometry& g, const Config& c) {
     auto s = make_stage("decode", kernels::block_sparse_attention_decode_cm);
-    s.defines = attention_defines(g, c);
+    s.defines = attention_defines(g);
     s.defines.emplace_back("HAS_ATTN_MASK_INPUT", "0");
     s.defines.emplace_back("CMFLA_KV_PARTITION_SIZE", std::to_string(kKvPartitionSize));
     // Same block-sparse and causal semantics as the prefill kernel and the op reference.
@@ -168,9 +174,7 @@ StageSpec decode_stage(const Geometry& g, const Config& c) {
     s.defines.emplace_back("SPARSE_BLOCK_SIZE", std::to_string(c.block_size_kv));
     uint32_t scalar = 0;
     s.args = {{ArgKind::INPUT, 0}, {ArgKind::INPUT, 1}, {ArgKind::INPUT, 2}};
-    if (c.has_scale) {
-        s.args.push_back({ArgKind::SCALAR, scalar++});  // scale
-    }
+    s.args.push_back({ArgKind::SCALAR, scalar++});  // scale
     s.args.push_back({ArgKind::INTERNAL, EXP_SUMS});
     s.args.push_back({ArgKind::INTERNAL, MAX_LOGITS});
     s.args.push_back({ArgKind::INTERNAL, TMP_OUT});
@@ -193,16 +197,14 @@ StageSpec decode_finalization_stage(const Geometry& g) {
 
 StageSpec prefill_multisource_stage(const Geometry& g, const Config& c) {
     auto s = make_stage("prefill_multisource", kernels::block_sparse_attention_prefill_multisource_cm);
-    s.defines = attention_defines(g, c);
+    s.defines = attention_defines(g);
     s.defines.emplace_back("SPARSE_BLOCK_SIZE", std::to_string(c.block_size_kv));
     if (g.compressed) {
         s.defines.emplace_back("KV_CACHE_COMPRESSION", c.key_cache_by_channel ? "2" : "1");
     }
     uint32_t scalar = 0;
     s.args = {{ArgKind::INPUT, 0}, {ArgKind::INPUT, 1}, {ArgKind::INPUT, 2}, {ArgKind::INPUT, 3}, {ArgKind::INPUT, 4}};
-    if (c.has_scale) {
-        s.args.push_back({ArgKind::SCALAR, scalar++});  // scale
-    }
+    s.args.push_back({ArgKind::SCALAR, scalar++});  // scale
     s.args.push_back({ArgKind::OUTPUT, 0});
     s.args.push_back({ArgKind::SCALAR, scalar++});  // q_len
     s.args.push_back({ArgKind::SCALAR, scalar++});  // kv_len_cache
@@ -305,14 +307,21 @@ bool is_decode(const RuntimeView& view, const Config& c) {
 
 }  // namespace
 
-// One implementation shared by both providers: `write` is the only difference between them.
-template <bool write>
-std::string BlockSparseAttentionProviderImpl<write>::provider_id() const {
-    return write ? "BlockSparseAttentionWithCacheWrite@ve1" : "BlockSparseAttention@ve1";
+// One implementation shared by the providers: the variant (source form, write-back) is the only difference.
+template <BsaVariant variant>
+std::string BlockSparseAttentionProviderImpl<variant>::provider_id() const {
+    switch (variant) {
+    case BsaVariant::SINGLE_SOURCE:
+        return "BlockSparseAttention@ve1";
+    case BsaVariant::DUAL_SOURCE:
+        return "DualSourceBlockSparseAttention@ve1";
+    default:
+        return "BlockSparseAttentionWithCacheWrite@ve1";
+    }
 }
 
-template <bool write>
-std::string BlockSparseAttentionProviderImpl<write>::content_hash() const {
+template <BsaVariant variant>
+std::string BlockSparseAttentionProviderImpl<variant>::content_hash() const {
     // Provider logic (every source of the library) and kernel sources: a change invalidates cached models that
     // contain the operation.
     return std::string(kernels::sources_hash) + ":" + kernels::block_sparse_attention_prefill_cm_hash + ";" +
@@ -322,20 +331,16 @@ std::string BlockSparseAttentionProviderImpl<write>::content_hash() const {
            kernels::block_sparse_attention_cache_write_cm_hash;
 }
 
-template <bool write>
-bool BlockSparseAttentionProviderImpl<write>::validate(const NodeView& view) const {
-    const size_t n = view.inputs.size();
-    if (n < 4 || n > 8 || view.outputs.size() != 1 || !cm_device_supported(view.device)) {
+template <BsaVariant variant>
+bool BlockSparseAttentionProviderImpl<variant>::validate(const NodeView& view) const {
+    // Fixed arity per op class: BlockSparseAttention 5 inputs, DualSourceBlockSparseAttention 7,
+    // BlockSparseAttentionWithCacheWrite 8. The op that builds the node already rejects anything else; this covers a
+    // node imported from an IR.
+    if (view.inputs.size() != expected_inputs(variant) || view.outputs.size() != 1 ||
+        !cm_device_supported(view.device)) {
         return false;
     }
-    const auto c = get_config<write>(view);
-    // Fixed arity per op class (R31-6): BlockSparseAttention takes 4/5 (single source) or 6/7 (dual
-    // source) inputs, BlockSparseAttentionWithCacheWrite 7/8 (dual source plus the trailing
-    // write_indices). The op that builds the node already rejects anything else; this covers a node
-    // imported from an IR.
-    if (write ? (n != 7 && n != 8) : n > 7) {
-        return false;
-    }
+    const auto c = get_config<variant>(view);
     const auto& q = view.inputs[0];
     const auto& k = view.inputs[1];
     const auto& v = view.inputs[2];
@@ -368,7 +373,7 @@ bool BlockSparseAttentionProviderImpl<write>::validate(const NodeView& view) con
     }
     if (c.write_to_cache) {
         const auto& wi = view.inputs[c.write_idx];
-        if (!c.multisource || (wi.type != ov::element::i32 && wi.type != ov::element::i64)) {
+        if (wi.type != ov::element::i32 && wi.type != ov::element::i64) {
             return false;
         }
         if (!compressed && is_static_dim(k, 3) && (k.dims[2] * k.dims[3]) % 16 != 0) {
@@ -379,13 +384,13 @@ bool BlockSparseAttentionProviderImpl<write>::validate(const NodeView& view) con
     if (c.block_size_q != c.block_size_kv || (c.block_size_q != 128 && c.block_size_q != 256)) {
         return false;
     }
-    // GPU-only limit: the kernels index block_mask as a dense [B, Hq, ...] tensor. The operation and its reference
-    // also accept a broadcast mask (Bm in {1, B}, Hm in {1, Hkv, Hq}), so such a node is valid in the model but
-    // unsupported on this device: it is reported as unsupported (query_model) and compilation throws, like the
-    // other device limits above (f16 only, block size 128/256). BlockSparseAttentionGpu.BroadcastBlockMaskIsRejected
-    // pins this; the mask of DraftBlockMask, the producer FlashVSR uses, is always dense.
-    if ((is_static_dim(mask, 0) && mask.dims[0] != q.dims[0]) ||
-        (is_static_dim(mask, 1) && mask.dims[1] != q.dims[2])) {
+    // GPU-only limit: the kernels index block_mask as [Bm, Hq, ...] with Bm in {1, B} (Bm == 1 is broadcast across the
+    // batch, which is what DraftBlockMask produces). A head-broadcast mask (Hm in {1, Hkv}) is valid for the operation
+    // and its reference but unsupported on this device: it is reported as unsupported (query_model) and compilation
+    // throws, like the other device limits above (f16 only, block size 128/256).
+    // BlockSparseAttentionGpu.BroadcastBlockMaskIsRejected pins the head case.
+    if (!is_static_dim(mask, 0) || !is_static_dim(mask, 1) ||
+        (mask.dims[0] != 1 && mask.dims[0] != q.dims[0]) || mask.dims[1] != q.dims[2]) {
         return false;
     }
     // A single CMFLA_HEAD_SIZE is used for Q/K/V and the output.
@@ -399,9 +404,9 @@ bool BlockSparseAttentionProviderImpl<write>::validate(const NodeView& view) con
     return true;
 }
 
-template <bool write>
-std::vector<TensorDesc> BlockSparseAttentionProviderImpl<write>::infer_outputs(const NodeView& view) const {
-    const auto c = get_config<write>(view);
+template <BsaVariant variant>
+std::vector<TensorDesc> BlockSparseAttentionProviderImpl<variant>::infer_outputs(const NodeView& view) const {
+    const auto c = get_config<variant>(view);
     const auto& q = view.inputs.at(0);
     const auto& v = view.inputs.at(2);
     const bool compressed = c.multisource && view.inputs.at(1).type == ov::element::u8;
@@ -415,28 +420,23 @@ std::vector<TensorDesc> BlockSparseAttentionProviderImpl<write>::infer_outputs(c
     return {out};
 }
 
-template <bool write>
-std::vector<uint32_t> BlockSparseAttentionProviderImpl<write>::host_read_inputs(const NodeView& view) const {
-    const auto c = get_config<write>(view);
-    if (c.has_scale) {
-        return {c.scale_idx};
-    }
-    return {};
+template <BsaVariant variant>
+std::vector<uint32_t> BlockSparseAttentionProviderImpl<variant>::host_read_inputs(const NodeView& view) const {
+    return {get_config<variant>(view).scale_idx};
 }
 
-template <bool write>
-std::vector<uint32_t> BlockSparseAttentionProviderImpl<write>::inout_inputs(const NodeView& view) const {
-    if constexpr (write) {
+template <BsaVariant variant>
+std::vector<uint32_t> BlockSparseAttentionProviderImpl<variant>::inout_inputs(const NodeView& /*view*/) const {
+    if constexpr (variant == BsaVariant::CACHE_WRITE) {
         // key_cache / value_cache: the inputs of cache_write_stage() declared ArgKind::INOUT.
-        const auto c = get_config<write>(view);
-        return c.multisource ? std::vector<uint32_t>{1, 2} : std::vector<uint32_t>{};
+        return {1, 2};
     }
     return {};
 }
 
-template <bool write>
-std::vector<StageSpec> BlockSparseAttentionProviderImpl<write>::make_stages(const NodeView& view) const {
-    const auto c = get_config<write>(view);
+template <BsaVariant variant>
+std::vector<StageSpec> BlockSparseAttentionProviderImpl<variant>::make_stages(const NodeView& view) const {
+    const auto c = get_config<variant>(view);
     const auto g = get_geometry(view, c);
     if (c.multisource) {
         std::vector<StageSpec> stages{prefill_multisource_stage(g, c)};
@@ -449,9 +449,9 @@ std::vector<StageSpec> BlockSparseAttentionProviderImpl<write>::make_stages(cons
     return {prefill_stage(g, c), decode_stage(g, c), decode_finalization_stage(g)};
 }
 
-template <bool write>
-std::vector<BufferSpec> BlockSparseAttentionProviderImpl<write>::internal_buffers(const RuntimeView& view) const {
-    const auto c = get_config<write>(view);
+template <BsaVariant variant>
+std::vector<BufferSpec> BlockSparseAttentionProviderImpl<variant>::internal_buffers(const RuntimeView& view) const {
+    const auto c = get_config<variant>(view);
     if (!is_decode(view, c)) {
         return {};
     }
@@ -463,9 +463,10 @@ std::vector<BufferSpec> BlockSparseAttentionProviderImpl<write>::internal_buffer
             BufferSpec{bh * num_partitions * g.head_size, ov::element::f16}};
 }
 
-template <bool write>
-std::vector<uint32_t> BlockSparseAttentionProviderImpl<write>::execution_order(const RuntimeView& view, size_t n_stages) const {
-    const auto c = get_config<write>(view);
+template <BsaVariant variant>
+std::vector<uint32_t> BlockSparseAttentionProviderImpl<variant>::execution_order(const RuntimeView& view,
+                                                                                 size_t n_stages) const {
+    const auto c = get_config<variant>(view);
     if (c.multisource) {
         std::vector<uint32_t> order(n_stages);
         for (uint32_t i = 0; i < n_stages; i++) {
@@ -479,9 +480,11 @@ std::vector<uint32_t> BlockSparseAttentionProviderImpl<write>::execution_order(c
     return {PREFILL};
 }
 
-template <bool write>
-void BlockSparseAttentionProviderImpl<write>::dispatch(uint32_t stage_idx, const RuntimeView& view, DispatchSpec& out) const {
-    const auto c = get_config<write>(view);
+template <BsaVariant variant>
+void BlockSparseAttentionProviderImpl<variant>::dispatch(uint32_t stage_idx,
+                                                         const RuntimeView& view,
+                                                         DispatchSpec& out) const {
+    const auto c = get_config<variant>(view);
     const auto g = get_geometry(view, c);
     const size_t q_step = cm_q_step(view.device);
     constexpr size_t wg_size = 16;
@@ -496,9 +499,7 @@ void BlockSparseAttentionProviderImpl<write>::dispatch(uint32_t stage_idx, const
         const size_t wg_count = ceil_div(g.Lq, wg_size * q_step);
         out.gws = {1, g.B * g.Hq, wg_count * wg_size};
         out.lws = {1, 1, wg_size};
-        if (c.has_scale) {
-            out.scalars.push_back(Scalar::make_f32(read_scale(view, c)));
-        }
+        out.scalars.push_back(Scalar::make_f32(read_scale(view, c)));
         out.scalars.push_back(Scalar::make_i32(static_cast<int32_t>(g.Lq)));
         out.scalars.push_back(Scalar::make_i32(static_cast<int32_t>(g.Lk_cache)));
         out.scalars.push_back(Scalar::make_i32(static_cast<int32_t>(g.Lk_cur)));
@@ -514,9 +515,7 @@ void BlockSparseAttentionProviderImpl<write>::dispatch(uint32_t stage_idx, const
         const size_t wg_count = ceil_div(g.Lq, wg_size * q_step);
         out.gws = {1, g.B * g.Hq, wg_count * wg_size};
         out.lws = {1, 1, wg_size};
-        if (c.has_scale) {
-            out.scalars.push_back(Scalar::make_f32(read_scale(view, c)));
-        }
+        out.scalars.push_back(Scalar::make_f32(read_scale(view, c)));
         out.scalars.push_back(Scalar::make_i32(static_cast<int32_t>(g.Lq)));
         out.scalars.push_back(Scalar::make_i32(static_cast<int32_t>(g.Lk)));
         out.scalars.push_back(Scalar::make_i32(static_cast<int32_t>(ceil_div(g.Lq, c.block_size_q))));
@@ -526,9 +525,7 @@ void BlockSparseAttentionProviderImpl<write>::dispatch(uint32_t stage_idx, const
     case DECODE:
         out.gws = {1, g.B * g.Hq, num_partitions};
         out.lws = {1, 1, 1};
-        if (c.has_scale) {
-            out.scalars.push_back(Scalar::make_f32(read_scale(view, c)));
-        }
+        out.scalars.push_back(Scalar::make_f32(read_scale(view, c)));
         out.scalars.push_back(Scalar::make_i32(static_cast<int32_t>(g.Lk)));
         out.scalars.push_back(Scalar::make_i32(static_cast<int32_t>(ceil_div(g.Lk, c.block_size_kv))));
         return;
@@ -542,7 +539,8 @@ void BlockSparseAttentionProviderImpl<write>::dispatch(uint32_t stage_idx, const
     }
 }
 
-template class BlockSparseAttentionProviderImpl<false>;  // BlockSparseAttention
-template class BlockSparseAttentionProviderImpl<true>;   // BlockSparseAttentionWithCacheWrite
+template class BlockSparseAttentionProviderImpl<BsaVariant::SINGLE_SOURCE>;  // BlockSparseAttention
+template class BlockSparseAttentionProviderImpl<BsaVariant::DUAL_SOURCE>;    // DualSourceBlockSparseAttention
+template class BlockSparseAttentionProviderImpl<BsaVariant::CACHE_WRITE>;    // BlockSparseAttentionWithCacheWrite
 
 }  // namespace ov::op::extension::gpu

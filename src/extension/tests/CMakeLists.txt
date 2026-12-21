@@ -295,7 +295,6 @@ target_compile_definitions(${FLASHVSR_TEST_TARGET} PRIVATE
     OV_EXT_MOCK_PREFIX="${CMAKE_SHARED_MODULE_PREFIX}"
     OV_EXT_MOCK_SUFFIX="${CMAKE_SHARED_MODULE_SUFFIX}")
 
-install(TARGETS ${FLASHVSR_TEST_TARGET} RUNTIME DESTINATION tests COMPONENT tests EXCLUDE_FROM_ALL)
     # The extension gates next to the tests they check, with the same layout as the build tree, so that
     # `ctest -L OV_EXT` in <ov package>/tests/tests runs them unchanged (the CI job job_cxx_unit_tests.yml does that).
     set(OV_EXT_GATES_INSTALL_DIR tests/tests)
@@ -304,7 +303,7 @@ install(TARGETS ${FLASHVSR_TEST_TARGET} RUNTIME DESTINATION tests COMPONENT test
             RUNTIME DESTINATION ${OV_EXT_GATES_INSTALL_DIR}
             LIBRARY DESTINATION ${OV_EXT_GATES_INSTALL_DIR}
             COMPONENT tests EXCLUDE_FROM_ALL)
-    install(TARGETS ${TEST_TARGET} ${UNIT_TEST_TARGET} ${PREV_TEST_TARGET}
+    install(TARGETS ${TEST_TARGET} ${UNIT_TEST_TARGET} ${PREV_TEST_TARGET} ${FLASHVSR_TEST_TARGET}
             RUNTIME DESTINATION ${OV_EXT_GATES_INSTALL_DIR} COMPONENT tests EXCLUDE_FROM_ALL)
     install(DIRECTORY ${OV_EXT_ROOT}/tools DESTINATION ${OV_EXT_GATES_INSTALL_DIR} COMPONENT tests
             FILES_MATCHING PATTERN "*.py")

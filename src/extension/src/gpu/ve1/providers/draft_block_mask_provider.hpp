@@ -11,8 +11,9 @@ namespace ov::op::extension::gpu {
 /**
  * @brief CM provider of ve1::DraftBlockMask (ported from the FlashVSR OpenVINO fork).
  *
- * Stages: 0 pool_q, 1 pool_k (single source K or ring/cache K), [2 pool_k_cur (dual source only)], score_softmax,
- * topk_mask. pool_k is skipped while the ring holds no valid history (valid_slots == 0).
+ * Stages: 0 pool_q, 1 pool_k (ring/cache K), 2 pool_k_cur, 3 score_softmax, 4 topk_mask. pool_k is skipped while the
+ * ring holds no valid history (valid_slots == 0). valid_slots outside [0, num_slots] is rejected at run time. The output
+ * mask has a single batch slice ([1, H, Nq, Nk]).
  */
 class DraftBlockMaskProvider final : public ov::intel_gpu::ext::IGpuKernelProvider {
 public:
