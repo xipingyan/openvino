@@ -27,8 +27,10 @@ ext::DeviceCaps make_ext_device_caps(const cldnn::device_info& info, bool use_cm
  * @brief Immutable snapshot of the GPU runtime extensions registered in an ov::Core.
  *
  * Built from ICore::get_extensions_copy(): each ext::GpuExtension registers its kernel providers and plugin-side passes
- * in bind(). Binding is transactional per extension: an extension is committed only if everything it registers is free
- * of conflicts, so a failing extension leaves no partial entry behind and does not affect the healthy ones. The
+ * in bind(). Binding is transactional per extension: an extension that fails to bind or registers a pass name twice
+ * leaves no partial entry behind and does not affect the healthy ones. An operation type or provider id claimed by
+ * several extensions is conflicted: no extension serves it and conflict_error() reports it, the other entries of those
+ * extensions stay usable. The
  * registry keeps the extension objects alive for as long as it is referenced (e.g. by a compiled model) and implements
  * no registration interface, so it cannot be modified after creation.
  */
@@ -43,6 +45,12 @@ public:
 
     std::shared_ptr<const ext::IGpuKernelProvider> find_provider(const ov::DiscreteTypeInfo& op_type) const;
     std::shared_ptr<const ext::IGpuKernelProvider> find_provider(const std::string& provider_id) const;
+
+    /// @brief Diagnostic of an operation type / provider id claimed by more than one extension, empty if there is no
+    /// conflict. A conflicted key has no provider (find_provider() returns nullptr): the first loaded extension never wins
+    /// silently, the users of the key have to fail with this message.
+    std::string conflict_error(const ov::DiscreteTypeInfo& op_type) const;
+    std::string conflict_error(const std::string& provider_id) const;
 
     /// @brief Runs passes registered for `stage` on the model. Returns true if any pass was run.
     bool run_passes(ext::GpuPassStage stage, const std::shared_ptr<ov::Model>& model, const ext::GpuPassContext& ctx) const;
@@ -78,6 +86,9 @@ private:
 
     std::map<ov::DiscreteTypeInfo, std::shared_ptr<const ext::IGpuKernelProvider>> m_by_type;
     std::map<std::string, std::shared_ptr<const ext::IGpuKernelProvider>> m_by_id;
+    // Keys claimed by several extensions: removed from the tables above, the value names the conflicting extensions.
+    std::map<ov::DiscreteTypeInfo, std::string> m_conflicted_types;
+    std::map<std::string, std::string> m_conflicted_ids;
     // Sorted by (priority, name): the execution order, and therefore part of pass_fingerprint()
     std::vector<RegisteredPass> m_passes;
     std::vector<ov::Extension::Ptr> m_owners;

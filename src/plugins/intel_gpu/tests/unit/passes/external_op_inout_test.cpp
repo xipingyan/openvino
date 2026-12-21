@@ -54,6 +54,7 @@
 #include "openvino/op/util/variable.hpp"
 #include "openvino/runtime/core.hpp"
 #include "openvino/runtime/extension/gpu_extension_api.hpp"
+#include "openvino/runtime/intel_gpu/ocl/ocl.hpp"
 #include "openvino/runtime/intel_gpu/properties.hpp"
 #include "openvino/runtime/make_tensor.hpp"
 #include "primitive_inst.h"
@@ -724,6 +725,32 @@ TEST_F(ExternalOpInout, remote_and_usm_host_tensors_are_written_back_in_place) {
         std::fill_n(request.get_input_tensor(0).data<float>(), kN, 1.0f);
         std::fill_n(request.get_input_tensor(1).data<float>(), kN, 2.0f);
         EXPECT_NO_THROW(request.infer());
+    }
+}
+
+// Layer 3: a USM host tensor of another RemoteContext is not shared with the kernel (the plugin would copy it), so it must
+// be rejected on an INOUT input like a plain host tensor, never copied silently.
+TEST_F(ExternalOpInout, usm_host_tensor_of_another_context_on_an_inout_input_is_rejected) {
+    auto compiled = m_core.compile_model(make_model(Cache::PARAMETER), test_device_name(), f32_config());
+    auto cl_ctx = compiled.get_context().as<ov::intel_gpu::ocl::ClContext>();
+    cl::Context raw_ctx(cl_ctx.get(), true);
+    cl::Context second_cl_ctx(raw_ctx.getInfo<CL_CONTEXT_DEVICES>());
+    ov::intel_gpu::ocl::ClContext other_context(m_core, second_cl_ctx.get());
+    auto x_usm = compiled.get_context().create_host_tensor(ov::element::f32, ov::Shape{1, kN});
+    auto cache_usm = other_context.create_host_tensor(ov::element::f32, ov::Shape{1, kN});
+    std::fill_n(x_usm.data<float>(), kN, 1.0f);
+    std::fill_n(cache_usm.data<float>(), kN, 2.0f);
+
+    auto request = compiled.create_infer_request();
+    try {
+        request.set_input_tensor(0, x_usm);
+        request.set_input_tensor(1, cache_usm);
+        request.infer();
+        ADD_FAILURE() << "a USM host tensor of another context bound to an INOUT input is accepted";
+    } catch (const ov::Exception&) {
+    }
+    for (size_t i = 0; i < kN; ++i) {
+        ASSERT_FLOAT_EQ(cache_usm.data<const float>()[i], 2.0f) << "index " << i;
     }
 }
 

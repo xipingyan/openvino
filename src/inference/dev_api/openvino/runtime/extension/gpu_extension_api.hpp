@@ -404,7 +404,7 @@ class IGpuExtensionRegistry : public IGpuKernelRegistry, public IGpuPassRegistry
 /// @brief Base class of the runtime extensions of the GPU plugin.
 class GpuExtension : public ov::Extension {
 public:
-    OPENVINO_RTTI("GpuExtension", "0", ov::Extension);
+    OPENVINO_RTTI("ov::intel_gpu::ext::GpuExtension", "gpu_spi_1", ov::Extension);
 
     /// @brief Hash of the sources of every pass of the extension. An extension that registers passes must return a
     /// non-empty value: it is part of the pass fingerprint stored in exported compiled models, so that a changed pass

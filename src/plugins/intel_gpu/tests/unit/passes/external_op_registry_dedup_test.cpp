@@ -2,8 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-// UT-REG: the GPU extension registry binds every extension on its own, transactionally: a conflict or a failing
-// extension rejects that extension only (no partial residue, R30-7) while the healthy ones are committed. The pass order
+// UT-REG: the GPU extension registry binds every extension on its own, transactionally: a failing extension or a pass name
+// clash rejects that extension only (no partial residue, R30-7) while the healthy ones are committed; an operation type or
+// provider id claimed by several extensions is conflicted for all of them (no silent first-wins). The pass order
 // and the pass fingerprint follow (priority, name), independent of the registration order. No GPU device is used by most
 // tests: the extensions are in-process mocks.
 
@@ -197,22 +198,49 @@ TEST(extension_registry, foreign_extensions_are_ignored) {
     EXPECT_EQ(error, "untouched");
 }
 
-// The same provider id registered by two extensions: the second extension is rejected, the first one stays.
-TEST(extension_registry, same_provider_id_rejects_the_extension) {
-    Counters c1, c2;
+// The same provider id registered by two extensions: the id is conflicted, the first loaded extension does not win
+// silently. The conflict is reported by name, the other kernels and the passes of both extensions stay usable.
+TEST(extension_registry, same_provider_id_conflicts_for_both_extensions) {
+    Counters c1, c2, c3;
     auto a = std::make_shared<MockExtension>("Op@ve1", "OpA", std::vector<std::string>{"pass.A"}, c1);
     auto b = std::make_shared<MockExtension>("Op@ve1", "OpB", std::vector<std::string>{"pass.B"}, c2);
+    auto healthy = std::make_shared<MockExtension>("OpC@ve1", "OpC", std::vector<std::string>{"pass.C"}, c3);
 
     std::string error;
-    const auto registry = GpuExtensionRegistry::create({a, b}, &error);
+    const auto registry = GpuExtensionRegistry::create({a, b, healthy}, &error);
     ASSERT_NE(registry, nullptr) << error;
     EXPECT_NE(error.find("Op@ve1"), std::string::npos) << error;
     EXPECT_EQ(c2.binds, 1);
-    EXPECT_NE(registry->find_provider(std::string("Op@ve1")), nullptr);
-    // Only the pass of the committed extension is left: the passes of the rejected one were staged and dropped.
+    EXPECT_EQ(registry->find_provider(std::string("Op@ve1")), nullptr);
+    EXPECT_NE(registry->conflict_error(std::string("Op@ve1")).find("Op@ve1"), std::string::npos);
+    EXPECT_TRUE(registry->conflict_error(ov::DiscreteTypeInfo{"OpA", "test"}).empty());
+    // The healthy extension is not affected.
+    EXPECT_NE(registry->find_provider(std::string("OpC@ve1")), nullptr);
+    EXPECT_NE(registry->find_provider(ov::DiscreteTypeInfo{"OpC", "test"}), nullptr);
+    EXPECT_TRUE(registry->conflict_error(std::string("OpC@ve1")).empty());
+    // The passes of all extensions are committed.
     EXPECT_EQ(run_registered_passes(registry, c1), 1);
     EXPECT_EQ(c1.executed_passes, std::vector<std::string>{"pass.A"});
-    EXPECT_EQ(c2.passes_registered, 0);
+    EXPECT_EQ(c2.passes_registered, 1);
+    EXPECT_EQ(c3.passes_registered, 1);
+}
+
+// The same operation type registered by two extensions: the type is conflicted, no extension serves it.
+TEST(extension_registry, same_op_type_conflicts_for_both_extensions) {
+    Counters c1, c2, c3;
+    auto a = std::make_shared<MockExtension>("OpA@ve1", "Op", std::vector<std::string>{}, c1);
+    auto b = std::make_shared<MockExtension>("OpB@ve1", "Op", std::vector<std::string>{}, c2);
+    auto healthy = std::make_shared<MockExtension>("OpC@ve1", "OpC", std::vector<std::string>{}, c3);
+
+    std::string error;
+    const auto registry = GpuExtensionRegistry::create({a, b, healthy}, &error);
+    ASSERT_NE(registry, nullptr) << error;
+    const ov::DiscreteTypeInfo conflicted_type{"Op", "test"};
+    EXPECT_EQ(registry->find_provider(conflicted_type), nullptr);
+    EXPECT_NE(registry->conflict_error(conflicted_type).find("'Op'"), std::string::npos);
+    EXPECT_NE(error.find("'Op'"), std::string::npos) << error;
+    EXPECT_NE(registry->find_provider(ov::DiscreteTypeInfo{"OpC", "test"}), nullptr);
+    EXPECT_TRUE(registry->conflict_error(ov::DiscreteTypeInfo{"OpC", "test"}).empty());
 }
 
 // The same pass name registered by two extensions: the second extension is rejected together with its kernels.

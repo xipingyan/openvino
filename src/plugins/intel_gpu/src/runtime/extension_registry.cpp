@@ -159,6 +159,10 @@ GpuExtensionRegistry::Ptr GpuExtensionRegistry::create(const std::vector<ov::Ext
     std::shared_ptr<GpuExtensionRegistry> registry(new GpuExtensionRegistry());
     std::unordered_set<const ov::Extension*> seen_extensions;
     std::vector<std::string> errors;
+    // Name of the extension that first registered a key: later claims of the same key are conflicts, also after the key
+    // was removed from the registry tables.
+    std::map<ov::DiscreteTypeInfo, std::string> type_owners;
+    std::map<std::string, std::string> id_owners;
     for (const auto& ext : extensions) {
         auto ext_obj = ext;
         if (auto so_ext = std::dynamic_pointer_cast<ov::detail::SOExtension>(ext_obj)) {
@@ -182,36 +186,42 @@ GpuExtensionRegistry::Ptr GpuExtensionRegistry::create(const std::vector<ov::Ext
             continue;
         }
 
-        // Cross-extension conflicts are checked before anything is merged.
-        std::string conflict;
-        for (const auto& kernel : staging.kernels) {
-            if (registry->m_by_type.count(kernel.op_type)) {
-                conflict = std::string("operation type '") + kernel.op_type.name + "' is already registered by another extension";
-                break;
-            }
-            if (registry->m_by_id.count(kernel.provider_id)) {
-                conflict = "provider id '" + kernel.provider_id + "' is already registered by another extension";
-                break;
-            }
-        }
-        if (conflict.empty()) {
-            for (const auto& pass : staging.passes) {
-                const auto clash = std::find_if(registry->m_passes.begin(), registry->m_passes.end(), [&pass](const RegisteredPass& committed) {
-                    return committed.name == pass.name;
-                });
-                if (clash != registry->m_passes.end()) {
-                    conflict = "pass '" + pass.name + "' is already registered by another extension";
-                    break;
-                }
-            }
-        }
-        if (!conflict.empty()) {
-            errors.push_back("runtime extension " + ext_name + " conflicts with an already bound extension: " + conflict);
+        // A pass name claimed twice rejects the whole extension: passes are not keyed by an operation.
+        const auto pass_clash = std::find_if(staging.passes.begin(), staging.passes.end(), [&registry](const ext::GpuPassDescriptor& pass) {
+            return std::any_of(registry->m_passes.begin(), registry->m_passes.end(), [&pass](const RegisteredPass& committed) {
+                return committed.name == pass.name;
+            });
+        });
+        if (pass_clash != staging.passes.end()) {
+            errors.push_back("runtime extension " + ext_name + " conflicts with an already bound extension: pass '" + pass_clash->name +
+                             "' is already registered by another extension");
             continue;
         }
 
-        // Commit: both tables and the owner list are only appended here, after every check passed.
+        // Commit. An operation type or provider id that another extension owns is conflicted: it is removed from the
+        // tables so that the first loaded extension never wins silently, the other kernels of both extensions stay usable.
         for (auto& kernel : staging.kernels) {
+            const auto type_owner = type_owners.find(kernel.op_type);
+            const auto id_owner = id_owners.find(kernel.provider_id);
+            if (type_owner != type_owners.end()) {
+                auto message = std::string("operation type '") + kernel.op_type.name + "' is registered by both runtime extension " + type_owner->second +
+                               " and runtime extension " + ext_name;
+                registry->m_by_type.erase(kernel.op_type);
+                errors.push_back(message);
+                registry->m_conflicted_types.emplace(kernel.op_type, std::move(message));
+            }
+            if (id_owner != id_owners.end()) {
+                auto message = "provider id '" + kernel.provider_id + "' is registered by both runtime extension " + id_owner->second +
+                               " and runtime extension " + ext_name;
+                registry->m_by_id.erase(kernel.provider_id);
+                errors.push_back(message);
+                registry->m_conflicted_ids.emplace(kernel.provider_id, std::move(message));
+            }
+            if (type_owner != type_owners.end() || id_owner != id_owners.end()) {
+                continue;
+            }
+            type_owners.emplace(kernel.op_type, ext_name);
+            id_owners.emplace(kernel.provider_id, ext_name);
             registry->m_by_id.emplace(kernel.provider_id, kernel.provider);
             registry->m_by_type.emplace(kernel.op_type, std::move(kernel.provider));
         }
@@ -277,6 +287,16 @@ std::shared_ptr<const ext::IGpuKernelProvider> GpuExtensionRegistry::find_provid
 std::shared_ptr<const ext::IGpuKernelProvider> GpuExtensionRegistry::find_provider(const std::string& provider_id) const {
     auto it = m_by_id.find(provider_id);
     return it == m_by_id.end() ? nullptr : it->second;
+}
+
+std::string GpuExtensionRegistry::conflict_error(const ov::DiscreteTypeInfo& op_type) const {
+    auto it = m_conflicted_types.find(op_type);
+    return it == m_conflicted_types.end() ? std::string{} : it->second;
+}
+
+std::string GpuExtensionRegistry::conflict_error(const std::string& provider_id) const {
+    auto it = m_conflicted_ids.find(provider_id);
+    return it == m_conflicted_ids.end() ? std::string{} : it->second;
 }
 
 bool GpuExtensionRegistry::run_passes(ext::GpuPassStage stage, const std::shared_ptr<ov::Model>& model, const ext::GpuPassContext& ctx) const {

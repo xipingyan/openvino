@@ -1213,8 +1213,11 @@ std::vector<cldnn::event::ptr> SyncInferRequest::prepare_input(const std::string
             return false;
         }
         const bool same_type = element_type == ::data_type_for_remote_tensor(element_type);
-        if (is_usm_host_tensor) {
-            return same_type && usm_host_ptr->get_impl()->get_original_memory()->get_allocation_type() != cldnn::allocation_type::usm_host;
+        if (usm_host_ptr) {
+            // A USM host tensor of this context is bound directly at line 1237; one from another context falls through
+            // to the host-copy path and must be rejected.
+            return !is_usm_host_tensor ||
+                   (same_type && usm_host_ptr->get_impl()->get_original_memory()->get_allocation_type() != cldnn::allocation_type::usm_host);
         }
         // A host tensor is shared with the kernel only when it lands in USM host memory and
         // create_or_share_device_tensor() is allowed to wrap it (iGPU, USM host usable): any other case is copied.
@@ -1315,6 +1318,7 @@ std::vector<cldnn::event::ptr> SyncInferRequest::prepare_input(const std::string
 
     cldnn::event::ptr ret_event = nullptr;
     if (convert_needed) {
+        check_inout_input_is_not_copied(m_inout_inputs, internal_name);
         if (is_remote_tensor_impl) {
             convert_and_copy(remote_tensor_impl_ptr->get_memory(), device_tensor->get_memory(), stream);
         } else {
@@ -1324,6 +1328,7 @@ std::vector<cldnn::event::ptr> SyncInferRequest::prepare_input(const std::string
         if (!is_remote_tensor_impl && !is_generic_remote) {
             const auto* src_ptr = static_cast<const uint8_t*>(user_tensor->data());
             if (!same_host_mem(memory, src_ptr)) {
+                check_inout_input_is_not_copied(m_inout_inputs, internal_name);
                 // WA: Set need_lockable_mem as a blocking argument
                 // The current input_layout (wait_for_events) does not provide proper synchronization for subsequent CPU implementations
                 // For IOQ, it creates an already set user event, leading to accessing memory that hasn't completed copying
@@ -1332,6 +1337,7 @@ std::vector<cldnn::event::ptr> SyncInferRequest::prepare_input(const std::string
                 ret_event = memory->copy_from(stream, src_ptr, need_lockable_mem || is_temporary_repacked_input);
             }
         } else if (is_generic_remote) {
+            check_inout_input_is_not_copied(m_inout_inputs, internal_name);
             user_tensor->copy_to(device_tensor);
         }
     }

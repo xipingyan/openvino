@@ -253,17 +253,28 @@ TEST(external_op_dense_io, crop_feeding_the_kernel_is_not_in_place) {
     }
 }
 
-// Per-extension isolation: when a second extension conflicts with the first, only the failing extension is rejected
-// and reported in `error`, while the healthy first extension remains committed in the registry.
+// Per-extension isolation: when two extensions claim the same operation type / provider id, that key is conflicted (the
+// first loaded extension never wins silently) and reported in `error`, while an unrelated healthy extension stays usable.
 TEST(extension_registry, binding_failure_isolates_only_the_failing_extension) {
     std::string error;
     ov::intel_gpu::GpuExtensionRegistry::Ptr registry;
-    ASSERT_NO_THROW(registry = ov::intel_gpu::GpuExtensionRegistry::create(
-                        {std::make_shared<TestExtension>(), std::make_shared<TestExtension>()},
-                        &error));
+    ASSERT_NO_THROW(registry = ov::intel_gpu::GpuExtensionRegistry::create({std::make_shared<TestExtension>(),
+                                                                            std::make_shared<TestExtension>(),
+                                                                            std::make_shared<InferProbeExtension>(std::make_shared<InferProbeProvider>())},
+                                                                           &error));
     ASSERT_NE(registry, nullptr);
-    EXPECT_NE(registry->find_provider(std::string(kProviderId)), nullptr);
+    const ov::DiscreteTypeInfo conflicted_type{"DenseIoCopy", "test"};
+    EXPECT_EQ(registry->find_provider(conflicted_type), nullptr);
+    EXPECT_EQ(registry->find_provider(std::string(kProviderId)), nullptr);
+    EXPECT_NE(registry->conflict_error(conflicted_type).find("DenseIoCopy"), std::string::npos);
+    EXPECT_NE(registry->conflict_error(std::string(kProviderId)).find(kProviderId), std::string::npos);
     EXPECT_NE(error.find("DenseIoCopy"), std::string::npos) << error;
+
+    const ov::DiscreteTypeInfo healthy_type{"InferProbe", "test"};
+    EXPECT_NE(registry->find_provider(healthy_type), nullptr);
+    EXPECT_NE(registry->find_provider(std::string("InferProbe@test")), nullptr);
+    EXPECT_TRUE(registry->conflict_error(healthy_type).empty());
+    EXPECT_TRUE(registry->conflict_error(std::string("InferProbe@test")).empty());
 
     error.clear();
     const auto healthy = ov::intel_gpu::GpuExtensionRegistry::create({std::make_shared<TestExtension>()}, &error);

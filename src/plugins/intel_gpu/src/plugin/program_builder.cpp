@@ -275,6 +275,9 @@ void ProgramBuilder::CreateSingleLayerPrimitive(const std::shared_ptr<ov::Node>&
         // built-in factory (extension-defined operations). A provider registered for an OpenVINO operation type is never
         // reached; such an operation has to be rewritten into an extension operation by a plugin pass instead.
         if (ext_registry) {
+            if (const auto conflict = ext_registry->conflict_error(op->get_type_info()); !conflict.empty()) {
+                OPENVINO_THROW("Operation: ", op->get_friendly_name(), " of type ", op->get_type_name(), ": ", conflict);
+            }
             if (auto provider = ext_registry->find_provider(op->get_type_info())) {
                 CreateExternalOp(*this, op, provider);
                 return;
