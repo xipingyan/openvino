@@ -22,8 +22,8 @@
 #include "intel_gpu/runtime/extension_registry.hpp"
 #include "intel_gpu/runtime/internal_properties.hpp"
 #include "openvino/runtime/extension/gpu_extension_api.hpp"
-#include "openvino/runtime/extension/kernel_provider_extension.hpp"
 #include "random_generator.hpp"
+#include "reorder_inst.h"
 #include "test_utils.h"
 
 using namespace cldnn;
@@ -74,27 +74,11 @@ public:
     }
 };
 
-class TestBinder final : public IGpuKernelBinder_v1 {
+class TestExtension final : public GpuExtension {
 public:
-    bool bind_kernels(IGpuKernelRegistry& registry, std::string& error) const override {
+    bool bind(IGpuExtensionRegistry& registry, std::string& error) const override {
         return registry.register_provider(ov::DiscreteTypeInfo{"DenseIoCopy", "test"}, std::make_shared<CopyProvider>(), error);
     }
-};
-
-class TestExtension final : public ov::KernelProviderExtension {
-public:
-    const char* get_target_device() const noexcept override {
-        return "GPU";
-    }
-    const void* query_interface(const char* interface_id) const noexcept override {
-        if (interface_id && std::string(interface_id) == kGpuKernelBinderV1Id) {
-            return static_cast<const IGpuKernelBinder_v1*>(&m_binder);
-        }
-        return nullptr;
-    }
-
-private:
-    TestBinder m_binder;
 };
 
 // A copy provider that records the views it gets in infer_outputs().
@@ -134,32 +118,15 @@ private:
     mutable std::vector<NodeView> m_views;
 };
 
-class InferProbeBinder final : public IGpuKernelBinder_v1 {
+class InferProbeExtension final : public GpuExtension {
 public:
-    explicit InferProbeBinder(std::shared_ptr<const IGpuKernelProvider> provider) : m_provider(std::move(provider)) {}
-    bool bind_kernels(IGpuKernelRegistry& registry, std::string& error) const override {
+    explicit InferProbeExtension(std::shared_ptr<const IGpuKernelProvider> provider) : m_provider(std::move(provider)) {}
+    bool bind(IGpuExtensionRegistry& registry, std::string& error) const override {
         return registry.register_provider(ov::DiscreteTypeInfo{"InferProbe", "test"}, m_provider, error);
     }
 
 private:
     std::shared_ptr<const IGpuKernelProvider> m_provider;
-};
-
-class InferProbeExtension final : public ov::KernelProviderExtension {
-public:
-    explicit InferProbeExtension(std::shared_ptr<const IGpuKernelProvider> provider) : m_binder(std::move(provider)) {}
-    const char* get_target_device() const noexcept override {
-        return "GPU";
-    }
-    const void* query_interface(const char* interface_id) const noexcept override {
-        if (interface_id && std::string(interface_id) == kGpuKernelBinderV1Id) {
-            return static_cast<const IGpuKernelBinder_v1*>(&m_binder);
-        }
-        return nullptr;
-    }
-
-private:
-    InferProbeBinder m_binder;
 };
 
 // With `has_conv`, the topology contains a convolution with id "conv" that is forced to the OpenCL implementation.
@@ -170,8 +137,15 @@ ExecutionConfig make_config(engine& engine, bool has_conv = true) {
     if (has_conv) {
         config.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{{"conv", {format::bfyx, "", impl_types::ocl}}}));
     }
-    config.set_extension_registry(ov::intel_gpu::GpuExtensionRegistry::create({std::make_shared<TestExtension>()}));
     return config;
+}
+
+ov::intel_gpu::ExtensionContext make_ext_ctx() {
+    return {ov::intel_gpu::GpuExtensionRegistry::create({std::make_shared<TestExtension>()}), {}};
+}
+
+program::ptr make_program(engine& engine, const topology& topology, const ExecutionConfig& config, ov::intel_gpu::ExtensionContext ext_ctx) {
+    return program::build_program(engine, topology, config, false, false, false, std::move(ext_ctx));
 }
 
 external_op copy_op(const primitive_id& id, const input_info& input) {
@@ -202,7 +176,7 @@ TEST(external_op_dense_io, padded_producer_is_not_fed_to_the_kernel) {
     topology.add(convolution("conv", input_info("producer"), "weights", "", 1, {1, 1}, {1, 1}, {1, 1}, {1, 1}, false));
     topology.add(copy_op("ext", input_info("producer")));
 
-    network network(engine, topology, make_config(engine));
+    network network(make_program(engine, topology, make_config(engine), make_ext_ctx()));
     network.set_input_data("input", input);
     auto outputs = network.execute();
 
@@ -235,7 +209,7 @@ TEST(external_op_dense_io, padding_is_not_merged_into_the_kernel_output) {
     topology.add(convolution("conv", input_info("ext"), "weights", "", 1, {1, 1}, {1, 1}, {1, 1}, {1, 1}, false));
     topology.add(activation("tap", input_info("ext"), activation_func::relu));
 
-    network network(engine, topology, make_config(engine));
+    network network(make_program(engine, topology, make_config(engine), make_ext_ctx()));
     network.set_input_data("input", input);
     auto outputs = network.execute();
 
@@ -251,7 +225,7 @@ TEST(external_op_dense_io, padding_is_not_merged_into_the_kernel_output) {
     }
 }
 
-// A feature slice that would be an in-place view (padded) must be copied before it is passed to the kernel.
+// A feature slice that is an in-place view (padded) is copied by a dense reorder before it is passed to the kernel.
 TEST(external_op_dense_io, crop_feeding_the_kernel_is_not_in_place) {
     tests::random_generator rg(GET_SUITE_NAME);
     auto& engine = get_test_engine();
@@ -264,11 +238,13 @@ TEST(external_op_dense_io, crop_feeding_the_kernel_is_not_in_place) {
     topology.add(crop("crop", input_info("input"), tensor{1, 3, 4, 4}, tensor{0, 3, 0, 0}));
     topology.add(copy_op("ext", input_info("crop")));
 
-    network network(engine, topology, make_config(engine, false));
+    network network(make_program(engine, topology, make_config(engine, false), make_ext_ctx()));
     network.set_input_data("input", input);
     auto outputs = network.execute();
 
-    EXPECT_FALSE(network.get_program()->get_node("crop").can_be_optimized());
+    const auto& ext = network.get_program()->get_node("ext");
+    EXPECT_FALSE(ext.get_input_layout(0).data_padding);
+    EXPECT_TRUE(ext.get_dependency(0).is_type<reorder>());
     const auto in_values = read(input);
     const auto out_values = read(outputs.at("ext").get_memory());
     ASSERT_EQ(out_values.size(), 3u * 16u);
@@ -277,15 +253,16 @@ TEST(external_op_dense_io, crop_feeding_the_kernel_is_not_in_place) {
     }
 }
 
-// A runtime extension that cannot be bound (here: the same extension is registered twice) rejects the whole set: the
-// registry is not created and the error says why (R30-7 - no partial residue).
-TEST(extension_registry, binding_failure_returns_no_registry_and_an_error) {
+// Per-extension isolation: when a second extension conflicts with the first, only the failing extension is rejected
+// and reported in `error`, while the healthy first extension remains committed in the registry.
+TEST(extension_registry, binding_failure_isolates_only_the_failing_extension) {
     std::string error;
     ov::intel_gpu::GpuExtensionRegistry::Ptr registry;
     ASSERT_NO_THROW(registry = ov::intel_gpu::GpuExtensionRegistry::create(
                         {std::make_shared<TestExtension>(), std::make_shared<TestExtension>()},
                         &error));
-    EXPECT_EQ(registry, nullptr);
+    ASSERT_NE(registry, nullptr);
+    EXPECT_NE(registry->find_provider(std::string(kProviderId)), nullptr);
     EXPECT_NE(error.find("DenseIoCopy"), std::string::npos) << error;
 
     error.clear();
@@ -357,8 +334,11 @@ void expect_infer_views_have_device_and_no_outputs(engine& engine, const std::ve
 ExecutionConfig make_probe_config(engine& engine, const std::shared_ptr<const IGpuKernelProvider>& provider) {
     ExecutionConfig config = get_test_default_config(engine);
     config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
-    config.set_extension_registry(ov::intel_gpu::GpuExtensionRegistry::create({std::make_shared<InferProbeExtension>(provider)}));
     return config;
+}
+
+ov::intel_gpu::ExtensionContext make_probe_ext_ctx(const std::shared_ptr<const IGpuKernelProvider>& provider) {
+    return {ov::intel_gpu::GpuExtensionRegistry::create({std::make_shared<InferProbeExtension>(provider)}), {}};
 }
 
 }  // namespace
@@ -371,7 +351,7 @@ TEST(external_op_infer_outputs, view_has_device_and_no_outputs_static_shape) {
     topology.add(input_layout("x", {ov::PartialShape{1, 16}, data_types::f32, format::bfyx}));
     topology.add(external_op("ext", {input_info("x")}, "InferProbe@test", {}, 1, {data_types::f32}, {}));
 
-    network network(engine, topology, make_probe_config(engine, provider));
+    network network(make_program(engine, topology, make_probe_config(engine, provider), make_probe_ext_ctx(provider)));
     auto x = engine.allocate_memory({ov::PartialShape{1, 16}, data_types::f32, format::bfyx});
     set_values(x, std::vector<float>(16, 1.0f));
     network.set_input_data("x", x);
@@ -388,7 +368,7 @@ TEST(external_op_infer_outputs, view_has_device_and_no_outputs_dynamic_shape) {
     topology.add(input_layout("x", {ov::PartialShape{1, -1}, data_types::f32, format::bfyx}));
     topology.add(external_op("ext", {input_info("x")}, "InferProbe@test", {}, 1, {data_types::f32}, {}));
 
-    network network(engine, topology, make_probe_config(engine, provider));
+    network network(make_program(engine, topology, make_probe_config(engine, provider), make_probe_ext_ctx(provider)));
     for (const int64_t n : {16, 24}) {
         auto x = engine.allocate_memory({ov::PartialShape{1, n}, data_types::f32, format::bfyx});
         set_values(x, std::vector<float>(static_cast<size_t>(n), 2.0f));

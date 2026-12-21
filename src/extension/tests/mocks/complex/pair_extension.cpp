@@ -15,7 +15,6 @@
 // every extension pass it runs only for a compilation with ov::internal::enable_runtime_extension_passes.
 
 #include <cstdlib>
-#include <cstring>
 
 #include "openvino/core/attribute_visitor.hpp"
 #include "openvino/core/graph_util.hpp"
@@ -28,7 +27,6 @@
 #include "openvino/pass/matcher_pass.hpp"
 #include "openvino/pass/pattern/op/wrap_type.hpp"
 #include "openvino/runtime/extension/gpu_extension_api.hpp"
-#include "openvino/runtime/extension/kernel_provider_extension.hpp"
 
 namespace {
 
@@ -289,52 +287,24 @@ public:
     }
 };
 
-class KernelBinder final : public IGpuKernelBinder_v1 {
-public:
-    bool bind_kernels(IGpuKernelRegistry& registry, std::string& error) const override {
-        bool ok = registry.register_provider(ExtPair::get_type_info_static(), std::make_shared<PairProvider>(false), error);
-        ok &= registry.register_provider(ExtPair2::get_type_info_static(), std::make_shared<PairProvider>(true), error);
-        ok &= registry.register_provider(ExtHostScale::get_type_info_static(), std::make_shared<HostScaleProvider>(), error);
-        return ok;
-    }
-};
-
-class PassBinder final : public IGpuPassBinder_v1 {
+class PairGpuExtension final : public GpuExtension {
 public:
     const char* content_hash() const noexcept override {
         return "test.PairExtension.passes";
     }
-    bool bind_passes(IGpuPassRegistry& registry, std::string& error) const override {
-        return registry.register_pass(GpuPassDescriptor{"test.FusePairSubtract",
-                                                        GpuPassStage::PRE_GPU_TRANSFORMATIONS,
-                                                        [](ov::pass::Manager& manager, const GpuPassContext&) {
-                                                            manager.register_pass<FusePairSubtract>();
-                                                        }},
-                                      error);
+    bool bind(IGpuExtensionRegistry& registry, std::string& error) const override {
+        bool ok = registry.register_provider(ExtPair::get_type_info_static(), std::make_shared<PairProvider>(false), error);
+        ok &= registry.register_provider(ExtPair2::get_type_info_static(), std::make_shared<PairProvider>(true), error);
+        ok &= registry.register_provider(ExtHostScale::get_type_info_static(), std::make_shared<HostScaleProvider>(), error);
+        ok &= registry.register_pass(GpuPassDescriptor{"test.FusePairSubtract",
+                                                       GpuPassStage::PRE_GPU_TRANSFORMATIONS,
+                                                       0,
+                                                       [](ov::pass::Manager& manager, const GpuPassContext&) {
+                                                           manager.register_pass<FusePairSubtract>();
+                                                       }},
+                                     error);
+        return ok;
     }
-};
-
-class PairGpuExtension final : public ov::KernelProviderExtension {
-public:
-    const char* get_target_device() const noexcept override {
-        return "GPU";
-    }
-    const void* query_interface(const char* interface_id) const noexcept override {
-        if (interface_id == nullptr) {
-            return nullptr;
-        }
-        if (std::strcmp(interface_id, kGpuKernelBinderV1Id) == 0) {
-            return static_cast<const IGpuKernelBinder_v1*>(&m_kernel_binder);
-        }
-        if (std::strcmp(interface_id, kGpuPassBinderV1Id) == 0) {
-            return static_cast<const IGpuPassBinder_v1*>(&m_pass_binder);
-        }
-        return nullptr;
-    }
-
-private:
-    KernelBinder m_kernel_binder;
-    PassBinder m_pass_binder;
 };
 
 std::vector<ov::Extension::Ptr> make_extensions() {
@@ -348,5 +318,4 @@ std::vector<ov::Extension::Ptr> make_extensions() {
 
 OPENVINO_RUNTIME_EXTENSION_ENTRY("test_pair_extension",
                                  "0.0.0",
-                                 OV_EXT_CAP_OPS | OV_EXT_CAP_GPU_KERNELS | OV_EXT_CAP_GPU_PASSES,
                                  make_extensions)

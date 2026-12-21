@@ -83,11 +83,16 @@ std::optional<std::chrono::microseconds> extract_start_time_from_intervals(
 
 namespace ov::intel_gpu {
 
-Graph::Graph(std::shared_ptr<ov::Model> model, const RemoteContextImpl::Ptr& context, const ExecutionConfig& config, uint16_t stream_id, ov::internal::WeightSharingCtxPtr weight_sharing_ctx)
+Graph::Graph(std::shared_ptr<ov::Model> model,
+             const RemoteContextImpl::Ptr& context,
+             const ExecutionConfig& config,
+             uint16_t stream_id,
+             ov::internal::WeightSharingCtxPtr weight_sharing_ctx,
+             ExtensionContext ext_ctx)
     : m_context(context)
     , m_config(config)
     , m_stream_id(stream_id) {
-    auto program_builder = std::make_shared<ProgramBuilder>(model, get_engine(), config, weight_sharing_ctx);
+    auto program_builder = std::make_shared<ProgramBuilder>(model, get_engine(), config, weight_sharing_ctx, std::move(ext_ctx));
     m_config = program_builder->get_config();
 
     build(program_builder->get_compiled_program());
@@ -101,7 +106,11 @@ Graph::Graph(std::shared_ptr<ov::Model> model, const RemoteContextImpl::Ptr& con
     m_weight_sharing_source_buffers = program_builder->get_weight_sharing_source_buffers();
 }
 
-Graph::Graph(cldnn::BinaryInputBuffer &ib, const RemoteContextImpl::Ptr& context, const ExecutionConfig& config, uint16_t stream_id)
+Graph::Graph(cldnn::BinaryInputBuffer& ib,
+             const RemoteContextImpl::Ptr& context,
+             const ExecutionConfig& config,
+             uint16_t stream_id,
+             ExtensionContext ext_ctx)
     : m_context(context)
     , m_config(config)
     , m_stream_id(stream_id) {
@@ -142,7 +151,7 @@ Graph::Graph(cldnn::BinaryInputBuffer &ib, const RemoteContextImpl::Ptr& context
     m_config.set_user_property({ov::hint::model(std::shared_ptr<const ov::Model>(nullptr))});
     m_config.finalize(context.get(), nullptr);
 
-    auto imported_prog = std::make_shared<cldnn::program>(get_engine(), m_config);
+    auto imported_prog = std::make_shared<cldnn::program>(get_engine(), m_config, std::move(ext_ctx));
     // Not passing MODEL_PTR through m_config because values in m_config are immutable after config finalization.
     imported_prog->load(ib, config.get_model(), config.get_weightless_attr());
     build(imported_prog);

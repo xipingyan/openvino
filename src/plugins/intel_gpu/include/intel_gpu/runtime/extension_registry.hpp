@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "intel_gpu/runtime/device_info.hpp"
+#include "intel_gpu/runtime/extension_context.hpp"
 #include "openvino/core/extension.hpp"
 #include "openvino/core/model.hpp"
 #include "openvino/runtime/extension/gpu_extension_api.hpp"
@@ -25,19 +26,19 @@ ext::DeviceCaps make_ext_device_caps(const cldnn::device_info& info, bool use_cm
 /**
  * @brief Immutable snapshot of the GPU runtime extensions registered in an ov::Core.
  *
- * Built from ICore::get_extensions_for_device("GPU"): each ov::KernelProviderExtension is asked for an
- * IGpuKernelBinder_v1 and/or an IGpuPassBinder_v1 which register kernel providers and plugin-side passes.
- * Binding is transactional per extension: an extension is committed only if everything it registers is free of
- * conflicts, so a failing extension leaves no partial entry behind. The registry keeps the extension objects alive for
- * as long as it is referenced (e.g. by a compiled model) and implements no registration interface, so it cannot be
- * modified after creation.
+ * Built from ICore::get_extensions_copy(): each ext::GpuExtension registers its kernel providers and plugin-side passes
+ * in bind(). Binding is transactional per extension: an extension is committed only if everything it registers is free
+ * of conflicts, so a failing extension leaves no partial entry behind and does not affect the healthy ones. The
+ * registry keeps the extension objects alive for as long as it is referenced (e.g. by a compiled model) and implements
+ * no registration interface, so it cannot be modified after creation.
  */
 class GpuExtensionRegistry final {
 public:
     using Ptr = std::shared_ptr<const GpuExtensionRegistry>;
 
-    /// @brief Builds a registry snapshot. Returns nullptr if there is nothing to bind: no extension is given or binding
-    /// failed. On failure `*error` (if not null) describes every failing extension; on success it is left untouched.
+    /// @brief Builds a registry snapshot of the healthy extensions. Returns nullptr if nothing was committed: no GPU
+    /// extension is given or every one of them failed. `*error` (if not null) describes every failing extension, also
+    /// when the returned registry is not null; without failures it is left untouched.
     static Ptr create(const std::vector<ov::Extension::Ptr>& extensions, std::string* error = nullptr);
 
     std::shared_ptr<const ext::IGpuKernelProvider> find_provider(const ov::DiscreteTypeInfo& op_type) const;
@@ -54,21 +55,22 @@ public:
     }
 
     /**
-     * @brief Fingerprint of the registered passes in their actual execution order (extension load order, then
-     * intra-extension registration order): FNV-1a-64 over the (extension content hash, pass name) tuples, each component
+     * @brief Fingerprint of the registered passes in their actual execution order ((priority, name), independent of the
+     * registration order): FNV-1a-64 over the (extension content hash, pass name, priority, stage) tuples, each component
      * terminated by '\0' so that a plain concatenation cannot collide. Empty if no pass is registered.
      *
-     * It is stored as a private field of exported compiled models: a model compiled with one set of extension passes is
-     * never imported by a run whose pass set differs.
+     * Exposed through the plugin caching property GPU_RUNTIME_EXTENSION_PASS_FINGERPRINT so cache_dir keys isolate
+     * compilations with different extension pass sets without diverging the compiled blob format.
      */
     std::string pass_fingerprint() const;
 
 private:
-    /// @brief One committed pass: the extension content hash it came from, its name, stage and register function.
+    /// @brief One committed pass: the extension content hash it came from, its name, stage, priority and register function.
     struct RegisteredPass {
         std::string ext_hash;
         std::string name;
         ext::GpuPassStage stage = ext::GpuPassStage::PRE_GPU_TRANSFORMATIONS;
+        int32_t priority = 0;
         ext::GpuPassRegisterFn fn;
     };
 
@@ -76,9 +78,12 @@ private:
 
     std::map<ov::DiscreteTypeInfo, std::shared_ptr<const ext::IGpuKernelProvider>> m_by_type;
     std::map<std::string, std::shared_ptr<const ext::IGpuKernelProvider>> m_by_id;
-    // Registration order is the execution order and therefore part of pass_fingerprint()
+    // Sorted by (priority, name): the execution order, and therefore part of pass_fingerprint()
     std::vector<RegisteredPass> m_passes;
     std::vector<ov::Extension::Ptr> m_owners;
 };
+
+/// @brief True if the model (including MultiSubGraphOp bodies) contains an op served by a registered kernel provider.
+bool model_has_extension_op(const ov::Model& model, const ExtensionContext& ext_ctx);
 
 }  // namespace ov::intel_gpu

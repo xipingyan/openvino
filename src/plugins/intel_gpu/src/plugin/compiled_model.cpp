@@ -52,22 +52,18 @@ std::shared_ptr<ov::threading::ITaskExecutor> create_task_executor(const std::sh
                                                                                                        false});
 }
 
-// A blob carries the pass fingerprint (descriptor version 3) only if extension passes are enabled and a loaded runtime
-// extension actually provides some; otherwise it stays a regular v2 blob.
-bool has_runtime_extension_passes(const ExecutionConfig& config) {
-    const auto& ext_registry = config.get_extension_registry();
-    return config.get_enable_runtime_extension_passes() && ext_registry && ext_registry->has_passes();
-}
 }  // namespace
 
 CompiledModel::CompiledModel(std::shared_ptr<ov::Model> model,
                              const std::shared_ptr<const ov::IPlugin>& plugin,
                              RemoteContextImpl::Ptr context,
                              const ExecutionConfig& config,
-                             ov::internal::WeightSharingCtxPtr weightSharingContext)
+                             ov::internal::WeightSharingCtxPtr weightSharingContext,
+                             ExtensionContext ext_ctx)
     : ov::ICompiledModel(model, plugin, context, create_task_executor(plugin, config), nullptr),
       m_context(context),
       m_config(config),
+      m_ext_ctx(std::move(ext_ctx)),
       m_wait_executor(std::make_shared<ov::threading::CPUStreamsExecutor>(
           ov::threading::IStreamsExecutor::Config{"Intel GPU plugin wait executor"})),
       m_model_name(model->get_friendly_name()),
@@ -76,9 +72,7 @@ CompiledModel::CompiledModel(std::shared_ptr<ov::Model> model,
       m_loaded_from_cache(false),
       m_weight_sharing_context(std::move(weightSharingContext)) {
     m_runtime_requirements = build_runtime_requirements(m_context->get_engine().get_device_info());
-    const auto& ext_registry = m_config.get_extension_registry();
-    m_pass_fingerprint = (m_config.get_enable_runtime_extension_passes() && ext_registry) ? ext_registry->pass_fingerprint() : std::string{};
-    auto graph_base = std::make_shared<Graph>(model, m_context, m_config, 0, m_weight_sharing_context);
+    auto graph_base = std::make_shared<Graph>(model, m_context, m_config, 0, m_weight_sharing_context, m_ext_ctx);
     m_weight_sharing_source_buffers = graph_base->get_weight_sharing_source_buffers();
     for (uint16_t n = 0; n < m_config.get_num_streams(); n++) {
         auto graph = n == 0 ? graph_base : std::make_shared<Graph>(graph_base, n);
@@ -91,7 +85,8 @@ CompiledModel::CompiledModel(cldnn::BinaryInputBuffer& ib,
                              RemoteContextImpl::Ptr context,
                              const ExecutionConfig& config,
                              const bool loaded_from_cache,
-                             ov::internal::WeightSharingCtxPtr weightSharingContext)
+                             ov::internal::WeightSharingCtxPtr weightSharingContext,
+                             ExtensionContext ext_ctx)
     : ov::ICompiledModel(nullptr,
                          plugin,
                          context,
@@ -99,6 +94,7 @@ CompiledModel::CompiledModel(cldnn::BinaryInputBuffer& ib,
                          nullptr)
     , m_context(context)
     , m_config(config)
+    , m_ext_ctx(std::move(ext_ctx))
     , m_wait_executor(std::make_shared<ov::threading::CPUStreamsExecutor>(ov::threading::IStreamsExecutor::Config{"Intel GPU plugin wait executor"}))
     , m_loaded_from_cache(loaded_from_cache)
     , m_weight_sharing_context(std::move(weightSharingContext)) {
@@ -114,18 +110,12 @@ CompiledModel::CompiledModel(cldnn::BinaryInputBuffer& ib,
                        "(blob produced by an incompatible OpenVINO version).");
     }
 
-    // Unknown descriptor version => on-disk contract we can't parse safely. Version 3 marks a blob compiled with the
-    // extension passes, so it is also rejected when those passes are not enabled (the graph was optimized by them).
-    const bool pass_fingerprint_in_blob = has_runtime_extension_passes(m_config);
-    const uint32_t expected_requirements_version =
-        pass_fingerprint_in_blob ? runtime_requirements_version_with_pass_fingerprint : runtime_requirements_version;
+    // Unknown descriptor version => on-disk contract we can't parse safely.
     uint32_t requirements_version = 0;
     ib >> requirements_version;
-    if (requirements_version != expected_requirements_version) {
+    if (requirements_version != runtime_requirements_version) {
         OPENVINO_THROW("[GPU] Unsupported compatibility descriptor version ", requirements_version,
-                       " in compiled blob (expected ", expected_requirements_version, "). A version 3 blob is produced only "
-                       "with ENABLE_RUNTIME_EXTENSION_PASSES enabled and runtime extension passes loaded; the blob and this "
-                       "import must agree on ENABLE_RUNTIME_EXTENSION_PASSES and on the loaded extensions.");
+                       " in compiled blob (expected ", runtime_requirements_version, ").");
     }
     ib >> m_runtime_requirements;
 
@@ -137,18 +127,6 @@ CompiledModel::CompiledModel(cldnn::BinaryInputBuffer& ib,
                        "this device.\n"
                        "  blob:    ", m_runtime_requirements, "\n"
                        "  current: ", build_runtime_requirements(device_info));
-    }
-
-    // The pass fingerprint is a private field of the blob (not part of the requirements descriptor): a model optimized by
-    // one set of extension passes is never imported by a run whose pass set differs. It is present only in version 3
-    // blobs, i.e. when the extension passes are enabled (see the version check above).
-    if (pass_fingerprint_in_blob) {
-        ib >> m_pass_fingerprint;
-        const auto& ext_registry = m_config.get_extension_registry();
-        const std::string expected_fingerprint = ext_registry ? ext_registry->pass_fingerprint() : std::string{};
-        if (m_pass_fingerprint != expected_fingerprint) {
-            throw GpuPassFingerprintMismatch(m_pass_fingerprint, expected_fingerprint);
-        }
     }
 
     {
@@ -224,7 +202,7 @@ CompiledModel::CompiledModel(cldnn::BinaryInputBuffer& ib,
         }
     }
 
-    auto graph_base = std::make_shared<Graph>(ib, context, m_config, 0);
+    auto graph_base = std::make_shared<Graph>(ib, context, m_config, 0, m_ext_ctx);
     // Graph serialization already preserves its finalized ExecutionConfig. Propagate resolved
     // compilation options to the compiled-model config so get_property() reflects the imported graph.
     const auto kv_cache_precision = graph_base->get_config().get_kv_cache_precision();
@@ -253,7 +231,6 @@ std::shared_ptr<ov::IAsyncInferRequest> CompiledModel::create_infer_request() co
 //     [ ov::CacheMode ]
 //     [ compatibility-descriptor block:
 //           [ uint64 magic ][ uint32 descriptor layout version ][ descriptor string ] ]
-//     [ pass fingerprint: only in version 3 blobs, i.e. when the extension passes are enabled and provided ]
 //     [ inputs:  count + per-input  records ]
 //     [ outputs: count + per-output records ]
 //     [ ov::intel_gpu::Graph ]
@@ -272,19 +249,11 @@ void CompiledModel::export_model(std::ostream& model) const {
 
     ob << cldnn::make_data(&cache_mode, sizeof(ov::CacheMode));
 
-    // Compatibility-descriptor block (see blob format above). The version announces the pass fingerprint that follows
-    // the descriptor; without the extension passes the blob stays a v2 blob, which every build imports unchanged.
-    const bool write_pass_fingerprint = has_runtime_extension_passes(m_config);
+    // Compatibility-descriptor block (see blob format above).
     const uint64_t requirements_magic = runtime_requirements_magic;
     ob << requirements_magic;
-    const uint32_t requirements_version =
-        write_pass_fingerprint ? runtime_requirements_version_with_pass_fingerprint : runtime_requirements_version;
-    ob << requirements_version;
+    ob << runtime_requirements_version;
     ob << m_runtime_requirements;
-    // Private field of the blob, right after the descriptor (see the import side).
-    if (write_pass_fingerprint) {
-        ob << m_pass_fingerprint;
-    }
 
     // Inputs
     {

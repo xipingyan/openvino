@@ -8,11 +8,13 @@
 #include <cstdint>
 #include <cstdio>
 #include <set>
+#include <tuple>
+#include <unordered_set>
 
 #include "openvino/core/except.hpp"
 #include "openvino/core/so_extension.hpp"
+#include "openvino/op/util/multi_subgraph_base.hpp"
 #include "openvino/pass/manager.hpp"
-#include "openvino/runtime/extension/kernel_provider_extension.hpp"
 
 namespace ov::intel_gpu {
 
@@ -62,10 +64,10 @@ struct StagedKernel {
 };
 
 /**
- * @brief Per-extension staging area handed to the binders: it implements both registration interfaces but only records
- * the entries of one extension. Nothing reaches the registry unless the whole extension is committed.
+ * @brief Per-extension staging area handed to GpuExtension::bind(): it only records the entries of one extension.
+ * Nothing reaches the registry unless the whole extension is committed.
  */
-class Staging final : public ext::IGpuKernelRegistry, public ext::IGpuPassRegistry {
+class Staging final : public ext::IGpuExtensionRegistry {
 public:
     bool register_provider(const ov::DiscreteTypeInfo& op_type,
                            std::shared_ptr<const ext::IGpuKernelProvider> provider,
@@ -126,6 +128,26 @@ private:
     std::set<std::string> pass_names;
 };
 
+/// @brief Binds one extension into `staging`. Returns an empty string on success, otherwise why it cannot be committed.
+std::string bind_extension(const ext::GpuExtension& extension, Staging& staging) {
+    // Binding is foreign code: an exception thrown by it is reported as an error and never escapes create().
+    try {
+        std::string bind_error;
+        if (!extension.bind(staging, bind_error)) {
+            return "failed to register kernel providers or passes: " + (bind_error.empty() ? "no reason reported" : bind_error);
+        }
+        const char* hash = extension.content_hash();
+        if (!staging.passes.empty() && (hash == nullptr || hash[0] == '\0')) {
+            return "registers passes but reports an empty content hash";
+        }
+        return {};
+    } catch (const std::exception& e) {
+        return std::string("threw an exception while binding: ") + e.what();
+    } catch (...) {
+        return "threw an unknown exception while binding";
+    }
+}
+
 }  // namespace
 
 GpuExtensionRegistry::GpuExtensionRegistry() = default;
@@ -146,52 +168,17 @@ GpuExtensionRegistry::Ptr GpuExtensionRegistry::create(const std::vector<ov::Ext
         if (!ext_obj || !seen_extensions.insert(ext_obj.get()).second) {
             continue;
         }
-        auto provider_ext = ov::as_type_ptr<ov::KernelProviderExtension>(ext_obj);
-        if (!provider_ext) {
+        auto gpu_ext = ov::as_type_ptr<ext::GpuExtension>(ext_obj);
+        if (!gpu_ext) {
             continue;
         }
-        const std::string ext_name = provider_ext->get_type_info().name;
-        const void* kernel_iface = provider_ext->query_interface(ext::kGpuKernelBinderV1Id);
-        const void* pass_iface = provider_ext->query_interface(ext::kGpuPassBinderV1Id);
-        if (kernel_iface == nullptr && pass_iface == nullptr) {
-            errors.push_back("runtime extension " + ext_name + " provides neither " + ext::kGpuKernelBinderV1Id + " nor " +
-                             ext::kGpuPassBinderV1Id);
-            continue;
-        }
+        // Each extension is bound and committed on its own: a failing one is skipped, the healthy ones stay usable.
+        const std::string ext_name = gpu_ext->get_type_info().name;
 
         // Bind into a staging area first: a failing extension must not leave anything behind in the registry.
         Staging staging;
-        std::string bind_error;
-        std::string pass_content_hash;
-        // Binders are foreign code: an exception thrown by one is recorded as an error and never escapes create().
-        try {
-            if (kernel_iface != nullptr) {
-                const auto* binder = static_cast<const ext::IGpuKernelBinder_v1*>(kernel_iface);
-                if (!binder->bind_kernels(staging, bind_error)) {
-                    errors.push_back("runtime extension " + ext_name + " failed to register kernel providers: " +
-                                     (bind_error.empty() ? std::string{"no reason reported"} : bind_error));
-                    continue;
-                }
-            }
-            if (pass_iface != nullptr) {
-                const auto* binder = static_cast<const ext::IGpuPassBinder_v1*>(pass_iface);
-                const char* hash = binder->content_hash();
-                if (hash == nullptr || hash[0] == '\0') {
-                    errors.push_back("runtime extension " + ext_name + " reports an empty pass content hash");
-                    continue;
-                }
-                pass_content_hash = hash;
-                if (!binder->bind_passes(staging, bind_error)) {
-                    errors.push_back("runtime extension " + ext_name + " failed to register passes: " +
-                                     (bind_error.empty() ? std::string{"no reason reported"} : bind_error));
-                    continue;
-                }
-            }
-        } catch (const std::exception& e) {
-            errors.push_back("runtime extension " + ext_name + " threw an exception while binding: " + e.what());
-            continue;
-        } catch (...) {
-            errors.push_back("runtime extension " + ext_name + " threw an unknown exception while binding");
+        if (auto bind_error = bind_extension(*gpu_ext, staging); !bind_error.empty()) {
+            errors.push_back("runtime extension " + ext_name + " " + bind_error);
             continue;
         }
 
@@ -229,25 +216,26 @@ GpuExtensionRegistry::Ptr GpuExtensionRegistry::create(const std::vector<ov::Ext
             registry->m_by_type.emplace(kernel.op_type, std::move(kernel.provider));
         }
         for (auto& pass : staging.passes) {
-            registry->m_passes.push_back({pass_content_hash, pass.name, pass.stage, std::move(pass.register_fn)});
+            registry->m_passes.push_back({gpu_ext->content_hash(), pass.name, pass.stage, pass.priority, std::move(pass.register_fn)});
         }
         registry->m_owners.push_back(ext);
     }
 
-    if (!errors.empty()) {
-        if (error != nullptr) {
-            std::string joined;
-            for (const auto& e : errors) {
-                joined += (joined.empty() ? "" : "; ") + e;
-            }
-            *error = joined;
+    if (error != nullptr && !errors.empty()) {
+        std::string joined;
+        for (const auto& e : errors) {
+            joined += (joined.empty() ? "" : "; ") + e;
         }
-        // No partial residue: a registry that bound only some extensions is never handed out.
-        return nullptr;
+        *error = joined;
     }
+    // Only a registry without a single healthy extension is withheld; failures of the others are reported in `error`.
     if (registry->m_owners.empty()) {
         return nullptr;
     }
+    // The execution order does not depend on the registration order: (priority, name) is a total order, names are unique.
+    std::sort(registry->m_passes.begin(), registry->m_passes.end(), [](const RegisteredPass& a, const RegisteredPass& b) {
+        return std::tie(a.priority, a.name) < std::tie(b.priority, b.name);
+    });
     return registry;
 }
 
@@ -268,10 +256,11 @@ std::string GpuExtensionRegistry::pass_fingerprint() const {
         // '\0' termination of every component prevents "ab" + "c" colliding with "a" + "bc".
         mix_byte('\0');
     };
-    // Registration order is the execution order: reordering the passes changes the fingerprint.
+    // The passes are in execution order (priority, name): changing a priority changes the fingerprint.
     for (const auto& pass : m_passes) {
         mix(pass.ext_hash);
         mix(pass.name);
+        mix(std::to_string(pass.priority));
         // The stage selects where the pass runs: moving a pass between stages must invalidate the cache too.
         mix_byte(static_cast<uint8_t>(pass.stage));
     }
@@ -308,6 +297,25 @@ bool GpuExtensionRegistry::register_passes(ext::GpuPassStage stage, ov::pass::Ma
         }
     }
     return any;
+}
+
+bool model_has_extension_op(const ov::Model& model, const ExtensionContext& ext_ctx) {
+    if (!ext_ctx.registry) {
+        return false;
+    }
+    for (const auto& op : model.get_ops()) {
+        if (ext_ctx.registry->find_provider(op->get_type_info())) {
+            return true;
+        }
+        if (const auto multi_subgraph_op = ov::as_type_ptr<ov::op::util::MultiSubGraphOp>(op)) {
+            for (const auto& body : multi_subgraph_op->get_functions()) {
+                if (model_has_extension_op(*body, ext_ctx)) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
 }
 
 }  // namespace ov::intel_gpu

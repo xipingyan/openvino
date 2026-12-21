@@ -30,5 +30,4 @@ std::vector<ov::Extension::Ptr> make_extensions() {
 // two-phase C ABI handshake, the pin and the process-wide registration apply to every load.
 OPENVINO_RUNTIME_EXTENSION_ENTRY("openvino_runtime_extension",
                                  OV_RUNTIME_EXTENSION_VERSION,
-                                 OV_EXT_CAP_GPU_KERNELS | OV_EXT_CAP_GPU_PASSES,
                                  make_extensions)

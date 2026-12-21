@@ -37,7 +37,6 @@ OvRuntimeExtensionInfo make_valid_info() {
     info.ov_version_minor = OPENVINO_VERSION_MINOR;
     info.ov_version_patch = OPENVINO_VERSION_PATCH;
     info.toolchain_abi_flags = ov_runtime_extension_current_toolchain_flags();
-    info.capability_flags = OV_EXT_CAP_OPS;
     info.extension_name = "test";
     info.extension_version = "0";
     return info;

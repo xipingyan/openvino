@@ -29,7 +29,6 @@
 #    define OV_EXT_SAMPLE_EXT_NAME "ov_ext_sample_extension"
 #endif
 
-#include <cstring>
 #include <iomanip>
 #include <locale>
 #include <sstream>
@@ -58,7 +57,6 @@
 #include "openvino/pass/pattern/op/pattern.hpp"
 #include "openvino/pass/pattern/op/wrap_type.hpp"
 #include "openvino/runtime/extension/gpu_extension_api.hpp"
-#include "openvino/runtime/extension/kernel_provider_extension.hpp"
 
 namespace ov::op::extension::ve1 {
 
@@ -341,77 +339,50 @@ public:
     }
 };
 
-class SampleKernelBinder final : public IGpuKernelBinder_v1 {
-public:
-    bool bind_kernels(IGpuKernelRegistry& registry, std::string& error) const override {
-        return registry.register_provider(ov::op::extension::ve1::SampleScaleAdd::get_type_info_static(),
-                                          std::make_shared<SampleScaleAddProvider>(),
-                                          error);
-    }
-};
-
-class SamplePassBinder final : public IGpuPassBinder_v1 {
+class SampleGpuExtension final : public GpuExtension {
 public:
     const char* content_hash() const noexcept override {
         return "ov-ext-sample-passes-v1";
     }
-    bool bind_passes(IGpuPassRegistry& registry, std::string& error) const override {
+    bool bind(IGpuExtensionRegistry& registry, std::string& error) const override {
         using ov::op::extension::pass::FuseSampleScaleAdd;
         using ov::op::extension::pass::FuseSampleScaleAddRelu;
-        const GpuPassDescriptor fuse_scale_add{"ov_ext_sample.FuseSampleScaleAdd",
-                                               GpuPassStage::PRE_GPU_TRANSFORMATIONS,
-                                               [](ov::pass::Manager& manager, const GpuPassContext&) {
-                                                   manager.register_pass<FuseSampleScaleAdd>();
-                                               }};
-        const GpuPassDescriptor fuse_scale_add_relu{"ov_ext_sample.FuseSampleScaleAddRelu",
-                                                    GpuPassStage::PRE_GPU_TRANSFORMATIONS,
-                                                    [](ov::pass::Manager& manager, const GpuPassContext&) {
-                                                        manager.register_pass<FuseSampleScaleAddRelu>();
-                                                    }};
-        // The registration order is the execution order. The default order runs FuseSampleScaleAddRelu right after
+        if (!registry.register_provider(ov::op::extension::ve1::SampleScaleAdd::get_type_info_static(),
+                                        std::make_shared<SampleScaleAddProvider>(),
+                                        error)) {
+            return false;
+        }
+        // The pass order is the (priority, name) order. The default order runs FuseSampleScaleAddRelu right after
         // FuseSampleScaleAdd, so it also fuses the SampleScaleAdd that pass produces. The reverse variant keeps the same
         // passes with the opposite order: a compilation cached under it must not be served to the default one.
 #if defined(OV_EXT_SAMPLE_REVERSE_PASS_ORDER)
-        if (!registry.register_pass(fuse_scale_add_relu, error)) {
-            return false;
-        }
-        return registry.register_pass(fuse_scale_add, error);
+        constexpr int32_t kFuseScaleAddPriority = 1;
+        constexpr int32_t kFuseScaleAddReluPriority = 0;
 #else
-        if (!registry.register_pass(fuse_scale_add, error)) {
-            return false;
-        }
-        return registry.register_pass(fuse_scale_add_relu, error);
+        constexpr int32_t kFuseScaleAddPriority = 0;
+        constexpr int32_t kFuseScaleAddReluPriority = 1;
 #endif
+        return registry.register_pass({"ov_ext_sample.FuseSampleScaleAdd",
+                                       GpuPassStage::PRE_GPU_TRANSFORMATIONS,
+                                       kFuseScaleAddPriority,
+                                       [](ov::pass::Manager& manager, const GpuPassContext&) {
+                                           manager.register_pass<FuseSampleScaleAdd>();
+                                       }},
+                                      error) &&
+               registry.register_pass({"ov_ext_sample.FuseSampleScaleAddRelu",
+                                       GpuPassStage::PRE_GPU_TRANSFORMATIONS,
+                                       kFuseScaleAddReluPriority,
+                                       [](ov::pass::Manager& manager, const GpuPassContext&) {
+                                           manager.register_pass<FuseSampleScaleAddRelu>();
+                                       }},
+                                      error);
     }
-};
-
-class SampleGpuExtension final : public ov::KernelProviderExtension {
-public:
-    const char* get_target_device() const noexcept override {
-        return "GPU";
-    }
-    const void* query_interface(const char* interface_id) const noexcept override {
-        if (interface_id == nullptr) {
-            return nullptr;
-        }
-        if (std::strcmp(interface_id, kGpuKernelBinderV1Id) == 0) {
-            return static_cast<const IGpuKernelBinder_v1*>(&m_kernel_binder);
-        }
-        if (std::strcmp(interface_id, kGpuPassBinderV1Id) == 0) {
-            return static_cast<const IGpuPassBinder_v1*>(&m_pass_binder);
-        }
-        return nullptr;
-    }
-
-private:
-    SampleKernelBinder m_kernel_binder;
-    SamplePassBinder m_pass_binder;
 };
 
 #else
 
 // synthetic -- SPI 0 (tests/mocks/sdk_synthetic_v0, see its README): one binder interface carrying its version as a
-// separate argument, no ArgKind::INOUT, no IGpuPassBinder_v1 and no pass content hash, so no plugin pass.
+// separate argument, no ArgKind::INOUT, no GpuExtension and no pass content hash, so no plugin pass.
 
 constexpr ArgKind kSpi0Input = ArgKind::INPUT;
 constexpr ArgKind kSpi0Output = ArgKind::OUTPUT;
@@ -526,6 +497,5 @@ std::vector<ov::Extension::Ptr> make_sample_extensions() {
 #if !defined(OV_EXT_SAMPLE_NO_ENTRY)
 OPENVINO_RUNTIME_EXTENSION_ENTRY(OV_EXT_SAMPLE_EXT_NAME,
                                  "0.0.0",
-                                 OV_EXT_CAP_OPS | OV_EXT_CAP_GPU_KERNELS | OV_EXT_CAP_GPU_PASSES,
                                  make_sample_extensions)
 #endif

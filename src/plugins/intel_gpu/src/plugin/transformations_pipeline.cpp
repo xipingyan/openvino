@@ -991,9 +991,9 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
     OV_ITT_SCOPED_TASK(itt::domains::intel_gpu_plugin, "TransformationsPipeline::apply");
     using const_node_ptr = const std::shared_ptr<const ov::Node>;
 
-    if (config.get_enable_runtime_extension_passes() && !config.get_extension_registry_error().empty()) {
+    if (config.get_enable_runtime_extension_passes() && !m_ext_ctx.error.empty()) {
         OPENVINO_THROW("[GPU] ENABLE_RUNTIME_EXTENSION_PASSES is set, but runtime extension binding failed: ",
-                       config.get_extension_registry_error());
+                       m_ext_ctx.error);
     }
 
     const auto& defaultPrecisions = ov::pass::low_precision::precision_set::get_int8_support();
@@ -1025,7 +1025,7 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
 
     // Runtime extensions: plugin-side passes. They run only for a compilation that asks for them
     // (ov::internal::enable_runtime_extension_passes), so loading an extension does not change other compilations.
-    const auto ext_registry = config.get_enable_runtime_extension_passes() ? config.get_extension_registry() : nullptr;
+    const auto ext_registry = config.get_enable_runtime_extension_passes() ? m_ext_ctx.registry : nullptr;
     if (config.get_enable_runtime_extension_passes() && (!ext_registry || !ext_registry->has_passes())) {
         OPENVINO_WARN("[GPU] ENABLE_RUNTIME_EXTENSION_PASSES is set, but no loaded runtime extension provides transformation "
                       "passes. The model is compiled as written.");

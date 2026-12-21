@@ -10,6 +10,7 @@
 #include "intel_gpu/runtime/stream.hpp"
 #include "intel_gpu/runtime/lru_cache.hpp"
 #include "intel_gpu/runtime/execution_config.hpp"
+#include "intel_gpu/runtime/extension_context.hpp"
 #include "intel_gpu/graph/kernel_impl_params.hpp"
 #include "intel_gpu/runtime/internal_properties.hpp"
 
@@ -141,20 +142,25 @@ public:
             std::shared_ptr<ICompilationContext> compilation_context,
             bool is_internal = false,
             bool no_optimizations = false,
-            bool is_body_program = false);
+            bool is_body_program = false,
+            ov::intel_gpu::ExtensionContext ext_ctx = {});
 
     program(engine& engine_ref,
             std::set<std::shared_ptr<program_node>> const& nodes,
             const ExecutionConfig& config,
             std::shared_ptr<ov::threading::IStreamsExecutor> task_executor,
             bool is_internal,
-            std::optional<std::map<primitive_type_id, bool>> onednn_impls = std::nullopt);
+            std::optional<std::map<primitive_type_id, bool>> onednn_impls = std::nullopt,
+            ov::intel_gpu::ExtensionContext ext_ctx = {});
 
     explicit program(engine& engine,
-                const ExecutionConfig& config = {});
+                const ExecutionConfig& config = {},
+                ov::intel_gpu::ExtensionContext ext_ctx = {});
     ~program();
     engine& get_engine() const { return _engine; }
     const ExecutionConfig& get_config() const { return _config; }
+    /// @brief Runtime extensions available to this program (registry snapshot and binding error).
+    const ov::intel_gpu::ExtensionContext& get_extension_context() const { return _ext_ctx; }
     /// @brief Cached CM JIT support flag for this program, computed once after config finalization
     /// so hot paths (such as dynamic shape inference) do not re-lock the global CM JIT cache.
     bool get_cm_jit_supported() const { return _cm_jit_supported; }
@@ -263,14 +269,16 @@ public:
                              const ExecutionConfig& config,
                              bool is_internal = false,
                              bool no_optimizations = false,
-                             bool is_body_program = false);
+                             bool is_body_program = false,
+                             ov::intel_gpu::ExtensionContext ext_ctx = {});
     static ptr build_program(engine& engine,
                              const topology& topology,
                              const ExecutionConfig& config,
                              std::shared_ptr<ov::threading::IStreamsExecutor> task_executor,
                              bool is_internal = false,
                              bool no_optimizations = false,
-                             bool is_body_program = false);
+                             bool is_body_program = false,
+                             ov::intel_gpu::ExtensionContext ext_ctx = {});
     static ptr build_program(engine& engine,
                              const topology& topology,
                              const ExecutionConfig& config,
@@ -278,13 +286,15 @@ public:
                              std::shared_ptr<ICompilationContext> compilation_context,
                              bool is_internal = false,
                              bool no_optimizations = false,
-                             bool is_body_program = false);
+                             bool is_body_program = false,
+                             ov::intel_gpu::ExtensionContext ext_ctx = {});
     static ptr build_program(engine& engine,
                              const std::set<std::shared_ptr<program_node>>& nodes,
                              const ExecutionConfig& config,
                              std::shared_ptr<ov::threading::IStreamsExecutor> task_executor,
                              bool is_internal,
-                             std::optional<std::map<primitive_type_id, bool>> onednn_impls = std::nullopt);
+                             std::optional<std::map<primitive_type_id, bool>> onednn_impls = std::nullopt,
+                             ov::intel_gpu::ExtensionContext ext_ctx = {});
     static void init_primitives();
     kernels_cache& get_kernels_cache() const;
     std::shared_ptr<tensor_conversion> get_tensor_conversion(bool create_if_not_exist = true) const;
@@ -333,6 +343,7 @@ private:
     mutable std::shared_ptr<tensor_conversion> _tensor_conversion;
     mutable std::mutex _tensor_conversion_mutex;
     ExecutionConfig _config;
+    ov::intel_gpu::ExtensionContext _ext_ctx;
     bool _cm_jit_supported = false;
     std::shared_ptr<ov::threading::IStreamsExecutor> _task_executor = nullptr;
     std::list<program_node*> inputs;

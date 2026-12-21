@@ -73,18 +73,6 @@ enum OvRuntimeExtensionCompilerId {
     OV_EXT_COMPILER_MSVC = 3u
 };
 
-/**
- * @brief Capability bitmap of a runtime extension library: bit0 ops, bit1 GPU kernels, bit2 GPU passes.
- * Bits outside OV_EXT_CAP_KNOWN_MASK are reserved and must be 0; the host rejects a library that sets them.
- */
-enum OvRuntimeExtensionCapability {
-    OV_EXT_CAP_NONE = 0u,
-    OV_EXT_CAP_OPS = (1u << 0),         /* the library provides ov::OpExtension objects */
-    OV_EXT_CAP_GPU_KERNELS = (1u << 1), /* the library provides GPU kernel binders */
-    OV_EXT_CAP_GPU_PASSES = (1u << 2),  /* the library provides GPU pass binders */
-    OV_EXT_CAP_KNOWN_MASK = OV_EXT_CAP_OPS | OV_EXT_CAP_GPU_KERNELS | OV_EXT_CAP_GPU_PASSES /* all defined bits */
-};
-
 /** @brief Status codes returned by the entry points. C++ exceptions must never cross the C ABI. */
 typedef enum OvRuntimeExtensionStatus {
     OV_EXT_STATUS_OK = 0,
@@ -125,7 +113,7 @@ typedef struct OvRuntimeExtensionInfo {
     /* ---- ABI 1.0 fields (append-only) ---- */
     uint32_t toolchain_abi_flags;  /* [out] must equal the host flags bit by bit */
     uint32_t compiler_id;          /* [out] OvRuntimeExtensionCompilerId (diagnostic) */
-    uint32_t capability_flags;     /* [out] OV_EXT_CAP_* bitmap */
+    uint32_t reserved0;            /* [out] must be 0 */
     uint32_t reserved;             /* [out] must be 0 */
     const char* extension_name;    /* [out] static UTF-8 string, non-null and non-empty */
     const char* extension_version; /* [out] static UTF-8 string, non-null and non-empty */

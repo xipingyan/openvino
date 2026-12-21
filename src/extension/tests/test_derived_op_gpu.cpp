@@ -19,7 +19,6 @@
 #include "openvino/op/result.hpp"
 #include "openvino/runtime/core.hpp"
 #include "openvino/runtime/extension/gpu_extension_api.hpp"
-#include "openvino/runtime/extension/kernel_provider_extension.hpp"
 #include "openvino/runtime/properties.hpp"
 
 namespace {
@@ -74,32 +73,15 @@ public:
     }
 };
 
-class TestBinder final : public IGpuKernelBinder_v1 {
+class TestExtension final : public GpuExtension {
 public:
-    explicit TestBinder(ov::DiscreteTypeInfo type) : m_type(type) {}
-    bool bind_kernels(IGpuKernelRegistry& registry, std::string& error) const override {
+    explicit TestExtension(ov::DiscreteTypeInfo provider_type) : m_type(provider_type) {}
+    bool bind(IGpuExtensionRegistry& registry, std::string& error) const override {
         return registry.register_provider(m_type, std::make_shared<NegateProvider>(), error);
     }
 
 private:
     ov::DiscreteTypeInfo m_type;
-};
-
-class TestExtension final : public ov::KernelProviderExtension {
-public:
-    explicit TestExtension(ov::DiscreteTypeInfo provider_type) : m_binder(provider_type) {}
-    const char* get_target_device() const noexcept override {
-        return "GPU";
-    }
-    const void* query_interface(const char* interface_id) const noexcept override {
-        if (interface_id && std::string(interface_id) == kGpuKernelBinderV1Id) {
-            return static_cast<const IGpuKernelBinder_v1*>(&m_binder);
-        }
-        return nullptr;
-    }
-
-private:
-    TestBinder m_binder;
 };
 
 bool has_gpu(ov::Core& core) {

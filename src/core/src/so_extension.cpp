@@ -140,12 +140,10 @@ void ov::detail::validate_runtime_extension_info(const OvRuntimeExtensionInfo& i
                     "Runtime extension info has no name or version");
     OPENVINO_ASSERT(info.extension_name[0] != '\0' && info.extension_version[0] != '\0',
                     "Runtime extension info has an empty name or version");
-    OPENVINO_ASSERT(info.reserved == 0, "Runtime extension '", name, "' returned a non-zero reserved info field");
-    OPENVINO_ASSERT((info.capability_flags & ~static_cast<uint32_t>(OV_EXT_CAP_KNOWN_MASK)) == 0,
+    OPENVINO_ASSERT(info.reserved0 == 0 && info.reserved == 0,
                     "Runtime extension '",
                     name,
-                    "' declares unknown capability flags: ",
-                    to_hex(info.capability_flags & ~static_cast<uint32_t>(OV_EXT_CAP_KNOWN_MASK)));
+                    "' returned a non-zero reserved info field");
 }
 
 namespace {

@@ -26,7 +26,6 @@
 #include "openvino/pass/manager.hpp"
 #include "openvino/runtime/compilation_context.hpp"
 #include "openvino/runtime/device_id_parser.hpp"
-#include "openvino/runtime/extension/kernel_provider_extension.hpp"
 #include "openvino/runtime/hsm_format.hpp"
 #include "openvino/runtime/icompiled_model.hpp"
 #include "openvino/runtime/internal_properties.hpp"
@@ -52,9 +51,7 @@
 
 ov::ICore::~ICore() = default;
 
-ov::KernelProviderExtension::~KernelProviderExtension() = default;
-
-std::vector<ov::Extension::Ptr> ov::ICore::get_extensions_for_device(const std::string&) const {
+std::vector<ov::Extension::Ptr> ov::ICore::get_extensions_copy() const {
     return {};
 }
 
@@ -1924,24 +1921,6 @@ void ov::CoreImpl::add_extensions_unsafe(const std::vector<ov::Extension::Ptr>& 
     }
 }
 
-std::vector<ov::Extension::Ptr> ov::CoreImpl::get_extensions_for_device(const std::string& device_name) const {
-    // No device name normalization: a plugin asks with a literal device name (the GPU plugin asks for exactly "GPU").
-    std::vector<ov::Extension::Ptr> result;
-    for (const auto& ext : get_extensions_copy()) {
-        auto ext_obj = ext;
-        if (auto so_ext = std::dynamic_pointer_cast<ov::detail::SOExtension>(ext_obj)) {
-            ext_obj = so_ext->extension();
-        }
-        if (auto provider = ov::as_type_ptr<ov::KernelProviderExtension>(ext_obj)) {
-            const char* target = provider->get_target_device();
-            if (target && device_name == target) {
-                result.emplace_back(ext);
-            }
-        }
-    }
-    return result;
-}
-
 uint64_t ov::CoreImpl::get_extensions_epoch() const {
     return m_extensions_epoch.load();
 }
@@ -2198,6 +2177,11 @@ ov::AnyMap ov::CoreImpl::create_compile_config(const ov::Plugin& plugin, const o
         property_config[deviceIt->first] = deviceIt->second.as<std::string>();
     } else if (supports_device_id) {
         property_config[ov::device::id.name()] = plugin.get_property(ov::device::id, {});
+    }
+
+    auto ext_passes_it = user_config.find(ov::internal::enable_runtime_extension_passes.name());
+    if (ext_passes_it != user_config.end()) {
+        property_config[ext_passes_it->first] = ext_passes_it->second;
     }
 
     // 2. Extract config keys which affect compilation process

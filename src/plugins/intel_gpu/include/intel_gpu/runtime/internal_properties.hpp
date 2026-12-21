@@ -245,6 +245,7 @@ static constexpr Property<size_t, ov::PropertyMutability::RW> gr_scratch_limit_m
 static constexpr Property<std::string, ov::PropertyMutability::RW> gr_kernel_selection{"GPU_GR_KERNEL_SELECTION"};
 static constexpr Property<std::vector<std::string>, ov::PropertyMutability::RW> force_fp32_layer_types{"GPU_FORCE_FP32_LAYER_TYPES"};
 static constexpr Property<std::vector<std::string>, ov::PropertyMutability::RW> force_fp32_layer_names{"GPU_FORCE_FP32_LAYER_NAMES"};
+static constexpr Property<std::string, ov::PropertyMutability::RO> runtime_extension_pass_fingerprint{"GPU_RUNTIME_EXTENSION_PASS_FINGERPRINT"};
 }  // namespace ov::intel_gpu
 
 namespace cldnn {

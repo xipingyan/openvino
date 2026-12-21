@@ -615,82 +615,48 @@ TEST_F(SampleScaleAddGpu, QueryModelWithExtensionPassesReportsFusedNames) {
 }
 
 // UT-REG order-sensitive cache key (DoD #3): both variants carry the same passes with the opposite registration order, and
-// each of them is a separate MODULE with its own extension_name, so both can be loaded in one process. Variant A writes a
-// blob into a shared cache_dir and variant B (a fresh Core) compiles the same model: the pass fingerprint of B differs, so
-// the blob of A must not be served. The pass fingerprint is a private field of the blob, not a caching property, so it is
-// not part of the cache key: B writes over the very same cache file, which therefore keeps its name while its content
-// changes. A's blob is gone after that, so A's next compilation is a mismatch and a recompilation too.
+// each of them is a separate MODULE with its own extension_name, so both can be loaded in one process. The pass
+// fingerprint is a caching property computed by the plugin, so the two variants get distinct cache keys: each variant
+// writes its own blob into a shared cache_dir, hits it on reload and never replaces the blob of the other variant.
 TEST_F(SampleScaleAddGpu, PassFingerprintVariantCacheIsNotShared) {
     TempDir cache;
     const ov::AnyMap config{ov::cache_dir(cache.path().string()),
                             ov::hint::inference_precision(ov::element::f32),
                             ov::internal::enable_runtime_extension_passes(true)};
     auto model = read(make_mul_add_model());
-
-    CacheSnapshot first;
-    {
-        ov::Core core_a;
-        core_a.add_extension(ov_ext_test::path_from_env_or("OV_EXT_SAMPLE_A_PATH", OV_EXT_SAMPLE_A_PATH));
-        auto compiled_a = core_a.compile_model(model, "GPU", config);
-        EXPECT_FALSE(compiled_a.get_property(ov::loaded_from_cache));
-        EXPECT_EQ(count_layer_type(compiled_a, "SampleScaleAdd"), 1u);
-        auto req = compiled_a.create_infer_request();
-        check_scale_add(req, {1, 3, 8, 8}, 3.0f, -0.5f, 1e-5f);
-        first = cache_snapshot(cache.path());
-    }
-
-    CacheSnapshot second;
-    {
-        ov::Core core_b;
-        core_b.add_extension(ov_ext_test::path_from_env_or("OV_EXT_SAMPLE_B_PATH", OV_EXT_SAMPLE_B_PATH));
-        auto compiled_b = core_b.compile_model(model, "GPU", config);
-        // The ordered pass set of B is another pass set: the blob written by A is not imported.
-        EXPECT_FALSE(compiled_b.get_property(ov::loaded_from_cache))
-            << "a model optimized by P1 -> P2 was served for a run that registers P2 -> P1";
-        auto req = compiled_b.create_infer_request();
-        check_scale_add(req, {1, 3, 8, 8}, 3.0f, -0.5f, 1e-5f);
-
-        // The fingerprint is not part of the cache key, so B wrote over the same file: the single file of the directory
-        // keeps the name of A's blob (one model, one configuration, one key) and now holds the blob of B.
-        second = cache_snapshot(cache.path());
-        EXPECT_EQ(first.name, second.name) << "the pass fingerprint must not take part in the cache key";
-        EXPECT_NE(first.content_hash, second.content_hash) << "the blob of B did not replace the blob of A";
+    const auto count_blobs = [&] {
         size_t files = 0;
         for (const auto& entry : std::filesystem::recursive_directory_iterator(cache.path())) {
             files += is_model_blob(entry) ? 1 : 0;
         }
-        EXPECT_EQ(files, 1u) << "one model and one configuration must produce one compiled blob";
+        return files;
+    };
+    // A fresh Core per compilation; returns whether the compiled model came from the cache.
+    const auto compile_variant = [&](const char* env, const char* default_path) {
+        ov::Core core;
+        core.add_extension(ov_ext_test::path_from_env_or(env, default_path));
+        auto compiled = core.compile_model(model, "GPU", config);
+        EXPECT_EQ(count_layer_type(compiled, "SampleScaleAdd"), 1u);
+        auto req = compiled.create_infer_request();
+        check_scale_add(req, {1, 3, 8, 8}, 3.0f, -0.5f, 1e-5f);
+        return compiled.get_property(ov::loaded_from_cache);
+    };
 
-        // The same variant, a fresh Core: its own blob is the current content of the file, so it is imported.
-        ov::Core core_b_again;
-        core_b_again.add_extension(ov_ext_test::path_from_env_or("OV_EXT_SAMPLE_B_PATH", OV_EXT_SAMPLE_B_PATH));
-        auto compiled_b_again = core_b_again.compile_model(model, "GPU", config);
-        EXPECT_TRUE(compiled_b_again.get_property(ov::loaded_from_cache))
-            << "the blob right after the compilation of B must be the blob of B";
-        auto again_req = compiled_b_again.create_infer_request();
-        check_scale_add(again_req, {1, 3, 8, 8}, 3.0f, -0.5f, 1e-5f);
-    }
+    EXPECT_FALSE(compile_variant("OV_EXT_SAMPLE_A_PATH", OV_EXT_SAMPLE_A_PATH));
+    const auto blob_a = cache_snapshot(cache.path());
+    EXPECT_EQ(count_blobs(), 1u);
 
-    // Variant A again: the file now carries the fingerprint of B, so A's blob was overwritten - the mismatch makes A
-    // recompile instead of importing B's blob.
-    ov::Core core_a_again;
-    core_a_again.add_extension(ov_ext_test::path_from_env_or("OV_EXT_SAMPLE_A_PATH", OV_EXT_SAMPLE_A_PATH));
-    auto compiled_a_again = core_a_again.compile_model(model, "GPU", config);
-    EXPECT_FALSE(compiled_a_again.get_property(ov::loaded_from_cache))
-        << "a model optimized by P2 -> P1 was served for a run that registers P1 -> P2";
-    auto req = compiled_a_again.create_infer_request();
-    check_scale_add(req, {1, 3, 8, 8}, 3.0f, -0.5f, 1e-5f);
+    // The ordered pass set of B is another pass set: another cache key, so the blob written by A is not imported.
+    EXPECT_FALSE(compile_variant("OV_EXT_SAMPLE_B_PATH", OV_EXT_SAMPLE_B_PATH))
+        << "a model optimized by P1 -> P2 was served for a run that registers P2 -> P1";
+    EXPECT_EQ(count_blobs(), 2u) << "variant B did not get a cache entry of its own";
+    EXPECT_EQ(content_hash(cache.path() / blob_a.name), blob_a.content_hash) << "variant B replaced the blob of variant A";
 
-    // A's recompilation replaced the blob of B in the same file: still one file, still one name, new content.
-    const auto third = cache_snapshot(cache.path());
-    EXPECT_EQ(first.name, third.name) << "the pass fingerprint must not take part in the cache key";
-    EXPECT_NE(second.content_hash, third.content_hash) << "the blob of A did not replace the blob of B";
-
-    // And A's own blob now serves A.
-    ov::Core core_a_once_more;
-    core_a_once_more.add_extension(ov_ext_test::path_from_env_or("OV_EXT_SAMPLE_A_PATH", OV_EXT_SAMPLE_A_PATH));
-    auto compiled_a_once_more = core_a_once_more.compile_model(model, "GPU", config);
-    EXPECT_TRUE(compiled_a_once_more.get_property(ov::loaded_from_cache));
+    // Each variant now hits its own blob, and the reloads leave both blobs in place.
+    EXPECT_TRUE(compile_variant("OV_EXT_SAMPLE_A_PATH", OV_EXT_SAMPLE_A_PATH));
+    EXPECT_TRUE(compile_variant("OV_EXT_SAMPLE_B_PATH", OV_EXT_SAMPLE_B_PATH));
+    EXPECT_EQ(count_blobs(), 2u);
+    EXPECT_EQ(content_hash(cache.path() / blob_a.name), blob_a.content_hash) << "variant A's blob changed on reload";
 }
 
 // UT-REG zero pollution (DoD #3): with the passes not requested (the default) the cache key of a compilation of a

@@ -80,8 +80,8 @@ public:
         return nullptr;
     }
 
-    // The kernel of the node reads its inputs and writes its outputs as dense arrays. Such a node never receives a padded
-    // input (also not as a view of an in-place crop) and padding is never merged into its outputs.
+    // The kernel of the node reads its inputs and writes its outputs as dense arrays. The legalize_dense_io pass copies
+    // padded inputs (also in-place crop views) and padded outputs through reorders.
     virtual bool requires_dense_io() const {
         return false;
     }

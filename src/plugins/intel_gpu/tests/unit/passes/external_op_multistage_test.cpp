@@ -20,7 +20,6 @@
 #include "intel_gpu/runtime/extension_registry.hpp"
 #include "intel_gpu/runtime/internal_properties.hpp"
 #include "openvino/runtime/extension/gpu_extension_api.hpp"
-#include "openvino/runtime/extension/kernel_provider_extension.hpp"
 #include "test_utils.h"
 
 using namespace cldnn;
@@ -86,32 +85,15 @@ private:
     mutable std::array<std::atomic<size_t>, 2> m_dispatch_calls{};
 };
 
-class ScriptedBinder final : public IGpuKernelBinder_v1 {
+class ScriptedExtension final : public GpuExtension {
 public:
-    explicit ScriptedBinder(std::shared_ptr<const IGpuKernelProvider> provider) : m_provider(std::move(provider)) {}
-    bool bind_kernels(IGpuKernelRegistry& registry, std::string& error) const override {
+    explicit ScriptedExtension(std::shared_ptr<const IGpuKernelProvider> provider) : m_provider(std::move(provider)) {}
+    bool bind(IGpuExtensionRegistry& registry, std::string& error) const override {
         return registry.register_provider(ov::DiscreteTypeInfo{"MultistageTestOp", "test"}, m_provider, error);
     }
 
 private:
     std::shared_ptr<const IGpuKernelProvider> m_provider;
-};
-
-class ScriptedExtension final : public ov::KernelProviderExtension {
-public:
-    explicit ScriptedExtension(std::shared_ptr<const IGpuKernelProvider> provider) : m_binder(std::move(provider)) {}
-    const char* get_target_device() const noexcept override {
-        return "GPU";
-    }
-    const void* query_interface(const char* interface_id) const noexcept override {
-        if (interface_id && std::string(interface_id) == kGpuKernelBinderV1Id) {
-            return static_cast<const IGpuKernelBinder_v1*>(&m_binder);
-        }
-        return nullptr;
-    }
-
-private:
-    ScriptedBinder m_binder;
 };
 
 // out = x + 1
@@ -174,11 +156,19 @@ void dispatch_plus_one_or_double(uint32_t stage, const RuntimeView& view, Dispat
     out.scalars = {Scalar::make_u32(static_cast<uint32_t>(n))};
 }
 
-ExecutionConfig make_config(engine& engine, const std::shared_ptr<const IGpuKernelProvider>& provider) {
+ExecutionConfig make_config(engine& engine) {
     ExecutionConfig config = get_test_default_config(engine);
     config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
-    config.set_extension_registry(ov::intel_gpu::GpuExtensionRegistry::create({std::make_shared<ScriptedExtension>(provider)}));
     return config;
+}
+
+// Builds a network whose program sees the extension that serves `provider`.
+network::ptr build_scripted_network(engine& engine,
+                                    const topology& topology,
+                                    const ExecutionConfig& config,
+                                    const std::shared_ptr<const IGpuKernelProvider>& provider) {
+    ov::intel_gpu::ExtensionContext ext_ctx{ov::intel_gpu::GpuExtensionRegistry::create({std::make_shared<ScriptedExtension>(provider)}), {}};
+    return network::allocate_network(engine, program::build_program(engine, topology, config, false, false, false, std::move(ext_ctx)), false, true);
 }
 
 memory::ptr make_f32(engine& engine, size_t n) {
@@ -252,7 +242,7 @@ TEST(external_op_multistage, execution_order_selected_by_host_value) {
     script.dispatch = dispatch_plus_one_or_double;
     const auto provider = std::make_shared<ScriptedProvider>(script);
 
-    auto network = network::build_network(engine, make_topology(false, true, script.id), make_config(engine, provider));
+    auto network = build_scripted_network(engine, make_topology(false, true, script.id), make_config(engine), provider);
     auto x = make_f32(engine, 16);
     network->set_input_data("x", x);
     const auto x_values = read(x);
@@ -295,7 +285,7 @@ TEST(external_op_multistage, host_value_changes_dispatch_static_shape) {
     };
     const auto provider = std::make_shared<ScriptedProvider>(script);
 
-    auto network = network::build_network(engine, make_topology(false, true, script.id), make_config(engine, provider));
+    auto network = build_scripted_network(engine, make_topology(false, true, script.id), make_config(engine), provider);
     auto x = make_f32(engine, 16);
     network->set_input_data("x", x);
     const auto x_values = read(x);
@@ -327,7 +317,7 @@ TEST(external_op_multistage, host_value_changes_dispatch_dynamic_shape) {
     };
     const auto provider = std::make_shared<ScriptedProvider>(script);
 
-    auto network = network::build_network(engine, make_topology(true, true, script.id), make_config(engine, provider));
+    auto network = build_scripted_network(engine, make_topology(true, true, script.id), make_config(engine), provider);
 
     // Same shape with a new value, then new shapes with new values
     const std::vector<std::pair<size_t, int32_t>> runs = {{16, 4}, {16, 2}, {16, 4}, {24, 8}, {24, 3}, {10, 4}, {10, 5}};
@@ -363,7 +353,7 @@ TEST(external_op_multistage, internal_buffer_is_shared_between_stages) {
     const auto provider = std::make_shared<ScriptedProvider>(script);
 
     const auto check = [&](bool dynamic, const std::vector<size_t>& sizes) {
-        auto network = network::build_network(engine, make_topology(dynamic, false, script.id), make_config(engine, provider));
+        auto network = build_scripted_network(engine, make_topology(dynamic, false, script.id), make_config(engine), provider);
         for (const auto n : sizes) {
             auto x = make_f32(engine, n);
             network->set_input_data("x", x);
@@ -390,7 +380,7 @@ TEST(external_op_multistage, empty_execution_order_throws) {
     const auto provider = std::make_shared<ScriptedProvider>(script);
 
     const auto message = error_of([&] {
-        auto network = network::build_network(engine, make_topology(false, false, script.id), make_config(engine, provider));
+        auto network = build_scripted_network(engine, make_topology(false, false, script.id), make_config(engine), provider);
         network->set_input_data("x", make_f32(engine, 16));
         network->execute();
     });
@@ -407,11 +397,11 @@ TEST(external_op_multistage, cm_stage_is_rejected_by_the_plugin_when_use_cm_is_o
     script.stages[0].language = KernelLanguage::CM;
     script.dispatch = dispatch_plus_one_or_double;
     const auto provider = std::make_shared<ScriptedProvider>(script);
-    auto config = make_config(engine, provider);
+    auto config = make_config(engine);
     config.set_property(ov::intel_gpu::use_cm(false));
 
     const auto message = error_of([&] {
-        auto network = network::build_network(engine, make_topology(false, false, script.id), config);
+        auto network = build_scripted_network(engine, make_topology(false, false, script.id), config, provider);
         network->set_input_data("x", make_f32(engine, 16));
         network->execute();
     });
@@ -431,7 +421,7 @@ TEST(external_op_multistage, out_of_range_stage_index_throws) {
     const auto provider = std::make_shared<ScriptedProvider>(script);
 
     const auto message = error_of([&] {
-        auto network = network::build_network(engine, make_topology(false, false, script.id), make_config(engine, provider));
+        auto network = build_scripted_network(engine, make_topology(false, false, script.id), make_config(engine), provider);
         network->set_input_data("x", make_f32(engine, 16));
         network->execute();
     });

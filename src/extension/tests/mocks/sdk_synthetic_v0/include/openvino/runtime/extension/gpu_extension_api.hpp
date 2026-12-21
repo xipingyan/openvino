@@ -45,6 +45,7 @@
 
 #include "openvino/core/any.hpp"
 #include "openvino/core/except.hpp"
+#include "openvino/core/extension.hpp"
 #include "openvino/core/node.hpp"
 #include "openvino/core/type.hpp"
 #include "openvino/core/type/element_type.hpp"
@@ -57,6 +58,23 @@
  * between the two binder layouts with it.
  */
 #define OV_GPU_EXTENSION_SPI_VERSION 0
+
+namespace ov {
+
+/// @brief SPI 0 base class of the device specific extension providers (header-only copy of the SPI 0 layout: the class
+/// is not part of the SPI of this tree, which has ov::intel_gpu::ext::GpuExtension instead).
+class KernelProviderExtension : public Extension {
+public:
+    OPENVINO_RTTI("KernelProviderExtension", "0", Extension);
+
+    /// @brief Target device name, e.g. "GPU". Must not return nullptr.
+    virtual const char* get_target_device() const noexcept = 0;
+
+    /// @brief Returns a pointer to the requested interface or nullptr if it is not supported.
+    virtual const void* query_interface(const char* interface_id) const noexcept = 0;
+};
+
+}  // namespace ov
 
 namespace ov::intel_gpu::ext {
 

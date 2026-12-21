@@ -25,19 +25,18 @@ static cldnn::condition::branch gen_branch(ProgramBuilder& p, const std::shared_
     auto config = p.get_config().clone();
     config.set_property(ov::intel_gpu::custom_outputs(std::vector<std::string>({})));
     // query_model finalizes the outer config before extension passes insert multi-output external_ops into If bodies.
-    bool body_has_ext_op = false;
-    if (const auto& reg = config.get_extension_registry()) {
-        for (const auto& body_op : internal_body->get_ordered_ops()) {
-            if (reg->find_provider(body_op->get_type_info()) != nullptr) {
-                body_has_ext_op = true;
-                break;
-            }
-        }
-    }
+    const bool body_has_ext_op = model_has_extension_op(*internal_body, p.get_extension_context());
     config.set_property(ov::intel_gpu::allow_new_shape_infer(op->is_dynamic() || p.use_new_shape_infer() || body_has_ext_op));
     config.finalize(p.get_engine());
 
-    ProgramBuilder prog(internal_body, p.get_engine(), config, p.get_task_executor(), p.get_compilation_context(), true);
+    ProgramBuilder prog(internal_body,
+                        p.get_engine(),
+                        config,
+                        p.get_task_executor(),
+                        p.get_compilation_context(),
+                        true,
+                        nullptr,
+                        p.get_extension_context());
     branch.inner_program = prog.get_compiled_program();
 
     auto& input_map = branch.input_map;

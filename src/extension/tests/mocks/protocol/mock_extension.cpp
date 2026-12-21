@@ -114,7 +114,7 @@ int32_t mock_query_impl(OvRuntimeExtensionInfo* info) noexcept {
     }
     info->toolchain_abi_flags = ov_runtime_extension_current_toolchain_flags();
     info->compiler_id = ov_runtime_extension_current_compiler_id();
-    info->capability_flags = OV_EXT_CAP_OPS;
+    info->reserved0 = 0u;
     info->reserved = 0u;
     info->extension_name = MOCK_EXTENSION_NAME;
     info->extension_version = "0.0.0";
