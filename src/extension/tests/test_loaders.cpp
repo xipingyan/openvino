@@ -57,14 +57,16 @@ TEST(RuntimeExtensionLoaders, PhaseTwoRunsOnceForEveryLoader) {
     ASSERT_NE(handle, nullptr);
     ov::Core first;
     ASSERT_NO_THROW(first.add_extension(sample_library()));
-    const auto base = ov::util::get_shared_object_base(dlsym(handle, OV_RUNTIME_EXTENSION_QUERY_ENTRY_NAME));
-    ASSERT_NE(base, nullptr);
     auto exts = ov::detail::load_extensions(sample_library());
+    auto exts2 = ov::detail::load_extensions(sample_library());
     ASSERT_FALSE(exts.empty());
+    ASSERT_EQ(exts.size(), exts2.size());
     auto so_ext = std::dynamic_pointer_cast<ov::detail::SOExtension>(exts.front());
+    auto so_ext2 = std::dynamic_pointer_cast<ov::detail::SOExtension>(exts2.front());
     ASSERT_NE(so_ext, nullptr);
-    EXPECT_EQ(so_ext->runtime_module_base(), base)
-        << "the library is registered by its canonical module base, not by a load handle";
+    ASSERT_NE(so_ext2, nullptr);
+    EXPECT_EQ(so_ext->extension().get(), so_ext2->extension().get())
+        << "the library is registered by its canonical module base, so repeated loads return the same objects";
 }
 
 // Opening the same file twice does not map it twice: the second handle refers to the very same module, whose

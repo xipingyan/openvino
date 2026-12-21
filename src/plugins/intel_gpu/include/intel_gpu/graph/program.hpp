@@ -155,6 +155,9 @@ public:
     ~program();
     engine& get_engine() const { return _engine; }
     const ExecutionConfig& get_config() const { return _config; }
+    /// @brief Cached CM JIT support flag for this program, computed once after config finalization
+    /// so hot paths (such as dynamic shape inference) do not re-lock the global CM JIT cache.
+    bool get_cm_jit_supported() const { return _cm_jit_supported; }
     std::shared_ptr<ov::threading::IStreamsExecutor> get_task_executor() const { return _task_executor; }
     std::list<program_node*>& get_inputs() {
         return inputs;
@@ -309,6 +312,8 @@ public:
 
     static std::shared_ptr<ov::threading::IStreamsExecutor> make_task_executor(const ExecutionConfig& config);
     static std::shared_ptr<ICompilationContext> make_compilation_context(const ExecutionConfig& config);
+    // Caches _cm_jit_supported for the final config: CM JIT support is probed behind a process wide cache.
+    void update_cm_jit_support();
 
     void save(cldnn::BinaryOutputBuffer& ob) const;
     void load(cldnn::BinaryInputBuffer& ib, std::shared_ptr<const ov::Model> model_ptr = nullptr,
@@ -328,6 +333,7 @@ private:
     mutable std::shared_ptr<tensor_conversion> _tensor_conversion;
     mutable std::mutex _tensor_conversion_mutex;
     ExecutionConfig _config;
+    bool _cm_jit_supported = false;
     std::shared_ptr<ov::threading::IStreamsExecutor> _task_executor = nullptr;
     std::list<program_node*> inputs;
     std::vector<program_node*> outputs;

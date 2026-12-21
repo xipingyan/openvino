@@ -27,7 +27,6 @@
 #include "openvino/pass/manager.hpp"
 #include "openvino/runtime/extension/gpu_extension_api.hpp"
 #include "openvino/runtime/extension/op_attributes.hpp"
-#include "ops/legacy_alias.hpp"
 #include "ve1/providers/block_sparse_attention_provider.hpp"
 #include "ve1/providers/draft_block_mask_provider.hpp"
 
@@ -376,16 +375,6 @@ TEST(SamplePasses, ChainedInRegistrationOrder) {
     auto fused = ov::as_type_ptr<SampleScaleAdd>(model->get_results().at(0)->input_value(0).get_node_shared_ptr());
     ASSERT_NE(fused, nullptr);
     EXPECT_TRUE(fused->get_relu());
-}
-
-// The type info of a legacy alias points into its own version string: the object must not be copied or moved.
-TEST(LegacyAliasOpExtension, IsNeitherCopyableNorMovable) {
-    using Alias = ov::op::extension::LegacyAliasOpExtension<SampleScaleAdd>;
-    static_assert(!std::is_copy_constructible_v<Alias> && !std::is_move_constructible_v<Alias> &&
-                      !std::is_copy_assignable_v<Alias> && !std::is_move_assignable_v<Alias>,
-                  "LegacyAliasOpExtension must be neither copyable nor movable");
-    const auto alias = ov::op::extension::make_legacy_alias<SampleScaleAdd>("legacy_v0");
-    EXPECT_STREQ(alias->get_type_info().version_id, "legacy_v0");
 }
 
 // ---------------------------------------------------------------------------------------------------------------

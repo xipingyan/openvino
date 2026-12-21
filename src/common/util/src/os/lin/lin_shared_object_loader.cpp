@@ -65,7 +65,8 @@ const void* pin_shared_object(const void* address_in_library) {
         throw std::runtime_error("Cannot resolve shared object to pin");
     }
     // RTLD_NOLOAD: only take a reference to the already loaded object.
-    // RTLD_NODELETE: the object is never unloaded, even after all dlclose() calls (not supported by macOS).
+    // RTLD_NODELETE: the object is never unloaded, even after all dlclose() calls (guarded: not every C library
+    // defines it).
     // The returned handle is intentionally never closed.
     int flags = RTLD_NOW | RTLD_NOLOAD;
 #ifdef RTLD_NODELETE

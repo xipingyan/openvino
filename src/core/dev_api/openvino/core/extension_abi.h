@@ -22,7 +22,11 @@
  * Stability: this header is OpenVINO developer API (no cross-release compatibility promise), except that the
  * `OvRuntimeExtensionInfo` prefix of OV_RUNTIME_EXTENSION_INFO_PREFIX_SIZE bytes and the signature of both entry points
  * are frozen forever, so that the host can always read the version of any library and report a version mismatch.
- * so_extension.cpp enforces this with static_assert. Fields are only ever appended after a prefix.
+ * The frozen layout is enforced by static_assert in this header. Fields are only ever appended after a prefix.
+ *
+ * Re-entrancy: none of the callbacks (`ov_query_runtime_extension`, `ov_create_runtime_extensions`, `get_extension`,
+ * `destroy_payload`) may re-enter OpenVINO extension loading, i.e. call `ov::Core::add_extension` /
+ * `ov::detail::load_extensions`: the loader holds a non-recursive mutex and rejects re-entrant calls.
  */
 
 #pragma once
@@ -34,6 +38,7 @@
 /* Pull in the standard library configuration header so that _GLIBCXX_USE_CXX11_ABI,
  * _LIBCPP_VERSION and _GLIBCXX_DEBUG are defined independently of the include order. */
 #    include <cstddef>
+#    include <type_traits>
 extern "C" {
 #endif
 
@@ -88,10 +93,16 @@ typedef enum OvRuntimeExtensionStatus {
     OV_EXT_STATUS_INTERNAL_ERROR = -7
 } OvRuntimeExtensionStatus;
 
-/** @brief Returns the raw ov::Extension* at `index` (ownership stays with the payload). */
+/**
+ * @brief Returns the raw ov::Extension* at `index` (ownership stays with the payload).
+ * Must not re-enter OpenVINO extension loading (see Re-entrancy above).
+ */
 typedef void* (*ov_runtime_extension_get_fn)(void* payload, size_t index);
 
-/** @brief Destroys the payload and all extension objects it owns, inside the extension library. */
+/**
+ * @brief Destroys the payload and all extension objects it owns, inside the extension library.
+ * Must not re-enter OpenVINO extension loading (see Re-entrancy above): it may run while the loader holds its lock.
+ */
 typedef void (*ov_runtime_extension_destroy_fn)(void* payload);
 
 /**
@@ -144,10 +155,40 @@ typedef struct OvRuntimeExtensionPayload {
     (offsetof(OvRuntimeExtensionPayload, destroy_payload) +          \
      sizeof(((const OvRuntimeExtensionPayload*)0)->destroy_payload))
 
-/** @brief Signature of the phase 1 entry point (must not throw). */
+/** @brief Upper bound on `OvRuntimeExtensionPayload::extension_count`, checked by the host before any allocation. */
+#define OV_RUNTIME_EXTENSION_MAX_COUNT 65536u
+
+/*
+ * The info prefix and the ABI 1.0 sizes are frozen: the host must be able to read the version fields of a library built
+ * against any OpenVINO release. Enforced here, so that every translation unit (host or extension, C or C++) sees it.
+ */
+#if defined(__cplusplus)
+static_assert(std::is_standard_layout<OvRuntimeExtensionInfo>::value, "Info must be standard layout");
+static_assert(std::is_standard_layout<OvRuntimeExtensionPayload>::value, "Payload must be standard layout");
+static_assert(offsetof(OvRuntimeExtensionInfo, struct_size) == 0 &&
+                  offsetof(OvRuntimeExtensionInfo, abi_major) == 4 &&
+                  offsetof(OvRuntimeExtensionInfo, abi_minor) == 8 &&
+                  offsetof(OvRuntimeExtensionInfo, ov_version_major) == 12 &&
+                  offsetof(OvRuntimeExtensionInfo, ov_version_minor) == 16 &&
+                  offsetof(OvRuntimeExtensionInfo, ov_version_patch) == 20,
+              "The first six info fields are frozen");
+static_assert(sizeof(decltype(OvRuntimeExtensionInfo::struct_size)) == 4 &&
+                  sizeof(decltype(OvRuntimeExtensionInfo::abi_major)) == 4 &&
+                  sizeof(decltype(OvRuntimeExtensionInfo::abi_minor)) == 4 &&
+                  sizeof(decltype(OvRuntimeExtensionInfo::ov_version_major)) == 4 &&
+                  sizeof(decltype(OvRuntimeExtensionInfo::ov_version_minor)) == 4 &&
+                  sizeof(decltype(OvRuntimeExtensionInfo::ov_version_patch)) == 4,
+              "The first six info fields are 32-bit");
+static_assert(OV_RUNTIME_EXTENSION_INFO_PREFIX_SIZE == 24, "The frozen info prefix is 24 bytes");
+static_assert(sizeof(void*) != 8 || (OV_RUNTIME_EXTENSION_INFO_V1_0_SIZE == 56 &&
+                                     OV_RUNTIME_EXTENSION_PAYLOAD_V1_0_SIZE == 40),
+              "The ABI 1.0 info and payload sizes are frozen");
+#endif
+
+/** @brief Signature of the phase 1 entry point (must not throw, must not re-enter extension loading). */
 typedef int32_t (*ov_query_runtime_extension_fn)(OvRuntimeExtensionInfo* out_info);
 
-/** @brief Signature of the phase 2 entry point (must not throw). */
+/** @brief Signature of the phase 2 entry point (must not throw, must not re-enter extension loading). */
 typedef int32_t (*ov_create_runtime_extensions_fn)(OvRuntimeExtensionPayload* out_payload);
 
 #ifdef __cplusplus

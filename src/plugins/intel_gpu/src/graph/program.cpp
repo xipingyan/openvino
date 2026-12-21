@@ -174,6 +174,7 @@ program::program(engine& engine_ref,
       _compilation_context(compilation_context) {
     init_primitives();
     _config.finalize(_engine);
+    update_cm_jit_support();
     _engine.set_enable_large_allocations(_config.get_enable_large_allocations());
     GPU_DEBUG_INFO << "Program config\n" << _config.to_string();
     init_program();
@@ -221,6 +222,7 @@ program::program(engine& engine_ref,
       is_internal(is_internal),
       _onednn_impls(std::move(onednn_impls)) {
     _config.finalize(_engine);
+    update_cm_jit_support();
     _engine.set_enable_large_allocations(_config.get_enable_large_allocations());
     init_primitives();
     init_program();
@@ -235,12 +237,18 @@ program::program(engine& engine, const ExecutionConfig& config)
       processing_order() {
     init_primitives();
     _config.finalize(_engine);
+    update_cm_jit_support();
     _engine.set_enable_large_allocations(_config.get_enable_large_allocations());
     new_shape_infer = _config.get_allow_new_shape_infer();
     _layout_optimizer = std::make_unique<layout_optimizer>();
 }
 
 program::~program() = default;
+
+void program::update_cm_jit_support() {
+    _cm_jit_supported =
+        _config.get_extension_registry() != nullptr && _config.get_use_cm() && check_cm_jit_support(_engine, _config);
+}
 
 void program::init_program() {
     set_options();

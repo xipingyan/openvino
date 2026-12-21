@@ -11,11 +11,10 @@
 #include "json_object.h"
 #include "primitive_type_base.h"
 #include "read_value_inst.h"
+#include "shape_of_inst.h"
 
 namespace cldnn {
 GPU_DEFINE_PRIMITIVE_TYPE_ID(external_op);
-
-extern bool check_cm_jit_support(cldnn::engine& e, const cldnn::ExecutionConfig& config);
 
 namespace {
 
@@ -185,6 +184,23 @@ ov::AnyMap external_op::decode_attrs(const std::string& blob) {
     return attrs;
 }
 
+namespace {
+// A ReadValue only degenerates into the variable memory when nothing else can observe the data it returns (the same
+// rule as the ov level check, where a ShapeOf is allowed): can_be_optimized() alone is also set for a two-user KV cache.
+bool single_use_read_value(const program_node& dep) {
+    size_t users = 0;
+    for (const auto* user : dep.get_users()) {
+        if (user->is_type<shape_of>()) {
+            continue;
+        }
+        if (++users > 1) {
+            return false;
+        }
+    }
+    return users == 1;
+}
+}  // namespace
+
 bool external_op_inst::check_dense(const layout& l) {
     if (l.get_partial_shape().rank().is_dynamic()) {
         return false;
@@ -207,9 +223,11 @@ std::shared_ptr<const ov::intel_gpu::ext::IGpuKernelProvider> external_op_inst::
 }
 
 ov::intel_gpu::ext::DeviceCaps external_op_inst::get_device_caps(const kernel_impl_params& params) {
+    // CM JIT support is cached on the program: dynamic shape inference must not probe under the global lock.
     const auto& prog = params.get_program();
-    const bool use_cm = prog.get_config().get_use_cm();
-    return ov::intel_gpu::make_ext_device_caps(params.get_device_info(), use_cm, use_cm && check_cm_jit_support(prog.get_engine(), prog.get_config()));
+    return ov::intel_gpu::make_ext_device_caps(params.get_device_info(),
+                                               prog.get_config().get_use_cm(),
+                                               prog.get_cm_jit_supported());
 }
 
 ov::intel_gpu::ext::NodeView external_op_inst::make_input_view(const kernel_impl_params& params) {
@@ -289,7 +307,7 @@ external_op_inst::typed_primitive_inst(network& network, const external_op_node&
                         idx,
                         " has no dependency in the final graph, so the in-place write would be lost");
         const auto& dep = node.get_dependency(idx);
-        const bool direct_binding = dep.is_type<input_layout>() || (dep.is_type<read_value>() && dep.can_be_optimized());
+        const bool direct_binding = dep.is_type<input_layout>() || (dep.is_type<read_value>() && dep.can_be_optimized() && single_use_read_value(dep));
         OPENVINO_ASSERT(direct_binding,
                         "[GPU] external_op ",
                         desc->id,

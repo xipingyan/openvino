@@ -10,7 +10,8 @@ OpenVINO. OpenVINO never depends on this directory.
 src/extension/
 ├── AGENTS.md, README.md, ops.yaml        ops.yaml is empty in PR #30 (framework only)
 ├── cmake/                 embed_kernels.py (kernels -> C++ strings + hash), version_script.map
-├── docs/                  architecture, add_new_op, release_maintenance, upstream_ledger, ops/
+├── docs/                  architecture, add_new_op, release_maintenance, upstream_ledger (ops/ appears with the
+│                          first op)
 ├── include/openvino/extension/dev/   developer API: visibility.hpp; ops/ve<N>/<op>.hpp when an op exists (installed)
 ├── src/                   the shipped framework: no operation in PR #30
 │   ├── extension_entry.cpp                OPENVINO_RUNTIME_EXTENSION_ENTRY (framework only)
@@ -90,7 +91,7 @@ loaded in that core. Adding an operation to the extension needs no OpenVINO chan
 
 ## Operations
 
-See [ops.yaml](ops.yaml) and [docs/ops](docs/ops). Ops live in the
+See [ops.yaml](ops.yaml); the per-op specs live in `docs/ops/<op>.md` and appear with the first op. Ops live in the
 `ov::op::extension::ve<N>` namespace and use IR version `ve<N>`. **PR #30 ships none**: `ops.yaml` is `ops: []`, the
 library is a pure framework skeleton. An operation is added to `ops.yaml`, to `src/extension_entry.cpp` and to the
 binder (see [docs/add_new_op.md](docs/add_new_op.md)). The sample operation of the tests

@@ -75,7 +75,7 @@ OV_DEV_API_INCLUDE_PREFIXES = (
     "transformations/",
 )
 # R9: the SPI version conditional exists only in the synthetic branch of the test mock. The production sources (src/,
-# src/gpu/binder/ and src/gpu/ve1/ included) have none: the first released SPI already carries ArgKind::INOUT and
+# src/gpu/binder/ included) have none: the first released SPI already carries ArgKind::INOUT and
 # IGpuPassBinder_v1, so the adapter the library ships is built for exactly one SPI. The tests (tests/, the tests of the
 # extension library and of the mocks included) neither: they select their SPI half with a static_assert.
 SPI_VERSION_ALLOWED_FILES = (EXT_DIR / "tests" / "mocks" / "sample" / "sample_extension.cpp",)

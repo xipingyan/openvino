@@ -68,17 +68,32 @@ kernel_selector::dev_type get_device_type(cldnn::device_type type) {
 
 namespace cldnn {
 
+namespace {
+// Result per device for a successful probe: probing never changes the outcome, so it is done once per process and the
+// hot callers only pay the lookup. Failures are not cached (they may depend on the driver being fixed at run time).
+// Concurrent probes on the same device repeat the work instead of holding a global lock.
+std::mutex& cm_jit_support_cache_mutex() {
+    static std::mutex m;
+    return m;
+}
+
+std::map<cldnn::device*, bool>& cm_jit_support_cache() {
+    static std::map<cldnn::device*, bool> cache;
+    return cache;
+}
+}  // namespace
+
 bool check_cm_jit_support(cldnn::engine& e, const cldnn::ExecutionConfig& config) {
     // Even though CM frontend is a component of Intel GPU driver on Windows, the version
     // may still be incompatible to existing CM kernels.
     auto* device = e.get_device().get();
 
-    static std::mutex m;
-    std::lock_guard<std::mutex> lock(m);
-
-    static std::map<cldnn::device*, bool> cache;
-    if (cache.find(device) != cache.end()) {
-        return cache.at(device);
+    {
+        std::lock_guard<std::mutex> lock(cm_jit_support_cache_mutex());
+        const auto it = cm_jit_support_cache().find(device);
+        if (it != cm_jit_support_cache().end()) {
+            return it->second;
+        }
     }
 
     std::shared_ptr<kernel_selector::KernelString> kernel_string = std::make_shared<kernel_selector::KernelString>();
@@ -112,16 +127,21 @@ bool check_cm_jit_support(cldnn::engine& e, const cldnn::ExecutionConfig& config
     auto timestamp = std::chrono::high_resolution_clock::now().time_since_epoch().count();
     kernel_string->options += " -DSEED=" + to_string(timestamp);
 
+    bool supported = false;
     try {
         cldnn::kernel_impl_params dummy_params;
         auto _kernels_cache_device_query = std::unique_ptr<cldnn::kernels_cache>(new cldnn::kernels_cache(e, config, 0));
         _kernels_cache_device_query->add_kernels_source(dummy_params, {kernel_string}, false);
         _kernels_cache_device_query->build_all();
-        cache[device] = true;
+        supported = true;
     } catch (std::exception&) {
-        cache[device] = false;
+        supported = false;
     }
-    return cache.at(device);
+    {
+        std::lock_guard<std::mutex> lock(cm_jit_support_cache_mutex());
+        cm_jit_support_cache()[device] = supported;
+    }
+    return supported;
 }
 
 static bool parse_driver_version(const std::string& driver_version, size_t num_components, std::vector<int>& components) {

@@ -72,8 +72,10 @@ public:
     // can detect and reject descriptors produced by a different build.
     // v2: added the compile-time runtime tag (rt=) to partition OCL/ZE blobs.
     // v3: the blob layout gained the private pass fingerprint field after the descriptor (the descriptor itself and
-    //     its compatibility check are unchanged).
-    static constexpr uint32_t runtime_requirements_version = 3;
+    //     its compatibility check are unchanged). Only blobs compiled with the extension passes use it, so the
+    //     default compilation keeps writing v2 blobs that older and newer builds import unchanged.
+    static constexpr uint32_t runtime_requirements_version = 2;
+    static constexpr uint32_t runtime_requirements_version_with_pass_fingerprint = 3;
 
     // Magic marker that prefixes the compatibility-descriptor block in the exported blob, letting
     // the importer reject blobs that lack it (e.g. produced by an OpenVINO build predating this

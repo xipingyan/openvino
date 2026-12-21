@@ -10,8 +10,6 @@
    `MatMul`: `check_op_completeness.py` rejects it and the GPU plugin throws
    "derives from built-in operation" for such an op with a provider),
    implement `visit_attributes` for **all** attributes.
-   For IR produced by older tools with version `extension`, add a read-only
-   alias with `make_legacy_alias` (`src/ops/legacy_alias.hpp`).
 4. **Entry**: add `std::make_shared<ov::OpExtension<...>>()` to
    `src/extension_entry.cpp`.
 5. **Tests**: public op tests (IR round trip through `ov::Core::read_model` and
@@ -29,8 +27,10 @@
      `openvino/runtime/extension/op_attributes.hpp` (e.g. `float` becomes
      `double`);
    - keep geometry / dispatch math in pure functions testable without GPU;
-   - register it in `bind_ve<N>_kernels` of `src/gpu/ve<N>/registrations.hpp` (the binder in `src/gpu/binder/` is
-     framework code and does not change).
+   - bind it in `GpuKernelBinder::bind_kernels()` of
+     `src/gpu/binder/gpu_runtime_kernel_extension.cpp` with
+     `registry.register_provider(<Type>::get_type_info_static(),
+     std::make_shared<<Type>Provider>(), error)`.
 7. **Kernels**: `src/gpu/ve1/kernels/ocl/...` (found by the glob in
    `CMakeLists.txt`; sources and headers are globbed too, no list to edit). Name
    the kernel `KERNEL_NAME`. A kernel source is self-contained after embedding

@@ -9,7 +9,7 @@
  * A runtime extension exposes an ov::KernelProviderExtension with target device "GPU" whose
  * query_interface() answers two orthogonal capability interfaces, each independently optional:
  *  - query_interface(kGpuKernelBinderV1Id) returns an IGpuKernelBinder_v1 registering kernel providers
- *    (IGpuKernelProvider): multi-stage OpenCL / CM kernels for an operation type;
+ *    (IGpuKernelProvider): multi-stage OpenCL kernels for an operation type;
  *  - query_interface(kGpuPassBinderV1Id) returns an IGpuPassBinder_v1 registering plugin-side transformations
  *    (IGpuPassRegistry): passes injected into the GPU transformation pipeline.
  * An extension must provide at least one of them. The version of an interface is carried by its id string only,
@@ -236,8 +236,8 @@ struct BufferSpec {
     ov::element::Type type = ov::element::f32;
 };
 
-/// @brief Kernel language. `CM` is reserved: it is not tested until the first CM kernel exists, use `OCL`.
-enum class KernelLanguage : uint8_t { OCL, CM };
+/// @brief Kernel language: OpenCL C sources compiled at runtime.
+enum class KernelLanguage : uint8_t { OCL = 0 };
 
 /// @brief One kernel (stage) of an operation implementation.
 struct StageSpec {
@@ -276,8 +276,8 @@ public:
     virtual std::string provider_id() const = 0;
 
     /// @brief Hash of kernel sources and provider logic. A mismatch invalidates cached compiled models that contain
-    /// the operation (it is stored in exported blobs and checked on import). It must also cover the logic of the passes
-    /// registered by the same extension: a pass that changed without a provider change would otherwise go unnoticed.
+    /// the operation (it is stored in exported blobs and checked on import). The logic of the passes of the same
+    /// extension is covered by IGpuPassBinder_v1::content_hash() and is not part of this hash.
     virtual std::string content_hash() const = 0;
 
     /// @brief Returns true if this provider can execute the node on the device described in `view`.
@@ -294,6 +294,18 @@ public:
     /// device -> host transfer before every execution, so the stream is synchronized once per execution. Keep the list
     /// short and the tensors tiny.
     virtual std::vector<uint32_t> host_read_inputs(const NodeView& /*view*/) const {
+        return {};
+    }
+
+    /// @brief Indices of the inputs that any stage returned by make_stages() may bind as ArgKind::INOUT.
+    /// @details The plugin binds these inputs to the memory of the caller, because a kernel that writes an input in place
+    /// must reach the buffer the caller holds (an updated KV cache, for example). A value written to an input that this
+    /// list does not declare is lost: the plugin is free to bind such an input to a copy. Hence the list must name every
+    /// input index used with ArgKind::INOUT by any stage and by any execution order, regardless of the shapes and
+    /// attributes of the node; the plugin rejects any undeclared ArgKind::INOUT binding (at compilation for static
+    /// shapes, or at implementation creation on first inference for dynamic shapes). These inputs must be produced
+    /// directly by a Parameter or by the only consumer of a ReadValue, and an infer request must bind them without a copy.
+    virtual std::vector<uint32_t> inout_inputs(const NodeView& /*view*/) const {
         return {};
     }
 

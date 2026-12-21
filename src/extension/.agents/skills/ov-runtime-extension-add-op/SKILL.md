@@ -27,13 +27,13 @@ first op of a release starts from an empty registry and an empty binder.
 |---|---|---|---|
 | 0 | Define the contract (inputs, outputs, attributes, dtypes, devices) | none (design) | yes |
 | 1 | Register in `ops.yaml` | EDIT `src/extension/ops.yaml` | yes |
-| 2 | Write the spec | NEW `src/extension/docs/ops/<op>.md` | yes |
+| 2 | Write the spec (`docs/ops/` is created with the first op) | NEW `src/extension/docs/ops/<op>.md` | yes |
 | 3 | Op class (header + source) | NEW `src/extension/include/openvino/extension/dev/ops/ve<N>/<op>.hpp`, NEW `src/extension/src/ops/ve<N>/<op>.cpp` | yes |
 | 4 | Build lists | none: sources, kernels and the hash input are globbed (`CONFIGURE_DEPENDS`) | no |
 | 5 | Register `OpExtension<Op>` | EDIT `src/extension/src/extension_entry.cpp` | yes |
 | 6 | GPU provider | NEW `src/extension/src/gpu/ve1/providers/<op>_provider.{hpp,cpp}` | if GPU |
 | 7 | OCL kernel | NEW `src/extension/src/gpu/ve1/kernels/ocl/<op>.cl` | if GPU |
-| 8 | Bind provider in `bind_ve<N>_kernels` | EDIT `src/extension/src/gpu/ve<N>/registrations.hpp` | if GPU |
+| 8 | Bind provider in `GpuKernelBinder::bind_kernels()` | EDIT `src/extension/src/gpu/binder/gpu_runtime_kernel_extension.cpp` | if GPU |
 | 9 | Plugin-side PRE pass (bound through `IGpuPassBinder_v1`) | NEW `src/extension/src/gpu/ve1/passes/<pass>.{hpp,cpp}`, EDIT the pass binder in `src/extension/src/gpu/binder/gpu_runtime_kernel_extension.cpp` | optional |
 | 10 | Tests (public op, provider logic, GPU) + test CMake | EDIT `src/extension/tests/{test_utils.hpp,test_public_op.cpp,test_provider_logic.cpp,CMakeLists.txt}`, NEW `src/extension/tests/test_<op>_gpu.cpp` | yes |
 | 11 | Build and run checks | none (commands) | yes |
@@ -64,7 +64,6 @@ entry are relative to `src/extension/` (that is how the checker resolves them):
     ve: <N>
     base: ov::op::Op
     min_ov: <release>
-    legacy_aliases: []
     devices: [GPU]
     status: experimental
     header: include/openvino/extension/dev/ops/ve<N>/<op>.hpp
@@ -96,8 +95,6 @@ Files:
   signatures, see R12 / R13; the Linux export patterns are in `cmake/version_script.map`)
 - NEW `src/extension/src/ops/ve<N>/<op>.cpp`
 - `ops.yaml`: `dev_api` defaults to true (the op is exported and `tools/check_exports.py` requires its vtable and typeinfo)
-- optional: legacy alias helper `src/extension/src/ops/legacy_alias.hpp`
-  (existing, include only; see the last requirement below)
 
 Example: the op class of `tests/mocks/sample/sample_extension.cpp` (`ve1::SampleScaleAdd`) - same namespace and
 `OPENVINO_OP` contract, without the export macro because it is not part of the library.
@@ -121,8 +118,6 @@ Requirements:
 - `clone_with_new_inputs()`: `check_new_args_count` then copy attributes.
 - `has_evaluate()` returns `false` for GPU-only ops (CPU then reports the op
   as unsupported).
-- Optional: read-only legacy IR alias via `make_legacy_alias`
-  (`src/extension/src/ops/legacy_alias.hpp`).
 
 ## Step 4 - Build lists
 
@@ -246,16 +241,14 @@ Kernel rules:
   it, so no version conditional is needed (R9). See `BlockSparseAttentionWithCacheWriteProvider` for a complete example.
 - Different dtype needs `half` pragma (`cl_khr_fp16`) and `validate()` must check
   `device.supports_fp16`.
-- Only OpenCL C kernels are built and tested in this tree. The SPI has
-  `KernelLanguage::CM`, but there is no CM kernel or build support yet: add them
-  together with the first CM kernel.
+- Only OpenCL C kernels are built and tested in this tree: `KernelLanguage` of the SPI has `OCL` only, there is no CM
+  kernel or build support yet.
 
 ## Step 8 - Bind the provider
 
 File: EDIT `src/extension/src/gpu/binder/gpu_runtime_kernel_extension.cpp`, `GpuKernelBinder::bind_kernels()` (the
-framework binder that PR #30 ships binds nothing and returns `true`). A larger set of operations may add a
-`src/extension/src/gpu/ve<N>/registrations.hpp` and a single call to it, as the sample does with its own binder. Include
-the op and provider headers and register:
+framework binder that PR #30 ships binds nothing and returns `true`). This is the only place an operation of the library
+binds its provider: there is no per-`ve<N>` registration file. Include the op and provider headers and register:
 
 ```cpp
 return registry.register_provider(ve<N>::<Op>::get_type_info_static(),
@@ -273,8 +266,7 @@ plugin needs no change. In the execution graph (`get_runtime_model`,
 ## Step 9 - Optional plugin-side pass
 
 Files: NEW `src/extension/src/gpu/ve1/passes/<pass>.{hpp,cpp}`, EDIT `GpuPassBinder::bind_passes()` in
-`src/extension/src/gpu/binder/gpu_runtime_kernel_extension.cpp` (or the `registrations.hpp` of the `ve<N>` directory, as
-the sample does).
+`src/extension/src/gpu/binder/gpu_runtime_kernel_extension.cpp`.
 Only if the op is produced by a fusion/decomposition. Two examples live in `tests/mocks/sample/sample_extension.cpp`:
 `FuseSampleScaleAdd` (`Add(Mul(x, alpha), beta) -> SampleScaleAdd`) and `FuseSampleScaleAddRelu`
 (`Relu(SampleScaleAdd) -> SampleScaleAdd(relu)`), registered right after it.
@@ -350,8 +342,8 @@ layout below are all in `tests/mocks/sample/sample_extension.cpp`.
 - Attribute missing in `visit_attributes()`: lost in IR, `NodeFactory` and GPU.
 - `StageSpec::args` order differs from the kernel parameter order.
 - Kernel not named `KERNEL_NAME` or not under `src/gpu/ve<N>/kernels/ocl/` (not embedded).
-- Op not registered in `GpuKernelBinder::bind_kernels()`: `check_op_completeness.py` fails (it reads the entry and the
-  registration site of the `ve<N>` directory).
+- Op not registered in `GpuKernelBinder::bind_kernels()`: `check_op_completeness.py` fails (it reads
+  `src/gpu/binder/gpu_runtime_kernel_extension.cpp`).
 - Hand written `content_hash()`.
 - `internal_buffers()` or `infer_outputs()` depending on tensor values.
 - `gws` not a multiple of `lws`.

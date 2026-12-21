@@ -12,8 +12,11 @@ endif()
 #
 # CONCURRENT, SYMLINK and PINNED are extra well-formed libraries with their own counters, so that the tests of the registry
 # that assert "phase 2 ran exactly once" hold whatever the order of the tests (each starts with create_calls == 0).
+# RESERVED_NON_NULL, STRUCT_SIZE_TOO_LARGE, PAYLOAD_RESERVED, PAYLOAD_COUNT_OVERFLOW and PAYLOAD_NO_DESTROY violate one
+# field the host validates; REENTRANT_LOAD and REENTRANT_CORE load a library again from their phase 2.
 set(OV_EXT_MOCK_KINDS OK OV_NEXT_MINOR OV_PREV_MAJOR OV_PREV_RELEASE ABI_MAJOR ABI_MINOR TOOLCHAIN SMALL_STRUCT
-    PRE_RELEASE_CREATE_ONLY QUERY_ONLY CREATE_FAIL LEGACY CONCURRENT SYMLINK PINNED)
+    RESERVED_NON_NULL STRUCT_SIZE_TOO_LARGE PAYLOAD_RESERVED PAYLOAD_COUNT_OVERFLOW PAYLOAD_NO_DESTROY
+    PRE_RELEASE_CREATE_ONLY QUERY_ONLY CREATE_FAIL LEGACY CONCURRENT SYMLINK PINNED REENTRANT_LOAD REENTRANT_CORE)
 
 set(OV_EXT_MOCK_TARGETS)
 
@@ -30,6 +33,16 @@ foreach(kind IN LISTS OV_EXT_MOCK_KINDS)
         MOCK_KIND_${kind}
         MOCK_EXTENSION_NAME="ov_runtime_ext_mock_${kind_lower}"
         ${OV_EXT_PREV_RELEASE_VERSION_DEFINITIONS})
+    if(kind MATCHES "^REENTRANT_")
+        # The path of the library its phase 2 loads: its own file again, or a fresh well-formed mock (a second load of
+        # the same file from a Core is idempotent and would not reach the nested handshake).
+        if(kind STREQUAL "REENTRANT_LOAD")
+            set(reentrant_path "$<TARGET_FILE:${mock_target}>")
+        else()
+            set(reentrant_path "$<TARGET_FILE:ov_runtime_ext_mock_ok>")
+        endif()
+        target_compile_definitions(${mock_target} PRIVATE MOCK_REENTRANT_PATH="${reentrant_path}")
+    endif()
     target_link_libraries(${mock_target} PRIVATE openvino::runtime openvino::core::dev)
     set_target_properties(${mock_target} PROPERTIES
         LIBRARY_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/mocks

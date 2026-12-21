@@ -289,8 +289,8 @@ public:
 
     /**
      * @brief Returns extensions registered in the core that target the given device.
-     * Only ov::KernelProviderExtension objects whose target device matches `device_name` (device index is ignored,
-     * e.g. "GPU.1" matches "GPU") are returned. Returned pointers keep the owning library alive.
+     * Only ov::KernelProviderExtension objects whose target device equals `device_name` exactly (no device index
+     * normalization, e.g. "GPU.1" does NOT match "GPU") are returned. Returned pointers keep the owning library alive.
      * @param device_name Device name
      * @return Matching extensions (possibly wrapped into ov::detail::SOExtension)
      */

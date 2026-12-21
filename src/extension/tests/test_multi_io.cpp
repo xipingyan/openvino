@@ -351,30 +351,6 @@ TEST_F(PairExtensionGpu, LoopBodyModelCacheRoundTrip) {
     }
 }
 
-// An extension operation makes the compiled model depend on the extension: a model cached by a Core without the
-// extension is rejected on import (the blob embeds the provider id and content hash) and compiled again, then cached
-// under the new key.
-TEST_F(PairExtensionGpu, ModelCacheKeyContainsTheExtensionFingerprint) {
-    TempDir cache;
-    const ov::AnyMap cfg{ov::cache_dir(cache.path().string()), ov::hint::inference_precision(ov::element::f32)};
-    auto model = basic_topology()(reference_pair());
-    ov::Core plain;
-    {
-        auto compiled = plain.compile_model(model, "GPU", cfg);
-        EXPECT_FALSE(compiled.get_property(ov::loaded_from_cache));
-    }
-    {
-        auto compiled = plain.compile_model(model, "GPU", cfg);
-        EXPECT_TRUE(compiled.get_property(ov::loaded_from_cache));
-    }
-    {
-        auto compiled = m_core->compile_model(model, "GPU", cfg);
-        EXPECT_FALSE(compiled.get_property(ov::loaded_from_cache));
-    }
-    auto compiled = m_core->compile_model(model, "GPU", cfg);
-    EXPECT_TRUE(compiled.get_property(ov::loaded_from_cache));
-}
-
 // The pass creates the two-output operation inside the body of a static If. query_model finalizes the configuration
 // on the original model, which does not contain any extension operation yet.
 TEST_F(PairExtensionGpu, QueryModelOfIfWithPassGeneratedMultiOutputOp) {

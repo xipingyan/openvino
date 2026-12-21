@@ -991,6 +991,9 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
     OV_ITT_SCOPED_TASK(itt::domains::intel_gpu_plugin, "TransformationsPipeline::apply");
     using const_node_ptr = const std::shared_ptr<const ov::Node>;
 
+    // Pipeline entry state: every pass below, extension passes included, may rely on fused names to copy_runtime_info.
+    ov::pass::InitNodeInfo().run_on_model(func);
+
     const auto& defaultPrecisions = ov::pass::low_precision::precision_set::get_int8_support();
     const ov::element::TypeVector supported_woq_types =
         {ov::element::u8, ov::element::i8, ov::element::u4, ov::element::i4, ov::element::u3, ov::element::u2};
@@ -1027,9 +1030,10 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
     }
     ext::GpuPassContext ext_pass_ctx;
     if (ext_registry) {
-        ext_pass_ctx.inference_precision = infer_precision;
         const bool use_cm = config.get_use_cm();
-        ext_pass_ctx.device = make_ext_device_caps(device_info, use_cm, use_cm && check_cm_jit_support(m_context->get_engine(), config));
+        ext_pass_ctx.inference_precision = infer_precision;
+        ext_pass_ctx.device =
+            make_ext_device_caps(device_info, use_cm, use_cm && check_cm_jit_support(m_context->get_engine(), config));
         if (ext_registry->run_passes(ext::GpuPassStage::PRE_GPU_TRANSFORMATIONS, func, ext_pass_ctx)) {
             is_model_quantized = ov::pass::low_precision::LowPrecision::isFunctionQuantized(func);
         }
@@ -1148,6 +1152,7 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         register_grouped_matmul_decomposition(manager, device_info, config, infer_precision);
 
         manager.register_pass<ov::pass::GatedDeltaNetFusion>();
+        // Covers the nodes the passes above created without runtime info.
         manager.register_pass<ov::pass::InitNodeInfo>();
         manager.register_pass<EinsumDecomposition>();
 

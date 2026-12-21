@@ -34,6 +34,12 @@ def parse_value(raw: str):
 # The registry key, with no entry (block form) or with the flow form of an empty sequence.
 EMPTY_OPS = {"ops:", "ops: []"}
 
+# Every key an op entry may carry: the required ones plus the optional ones the checkers read (`gpu_provider` here and
+# in the GPU check below, `dev_api` in check_exports.py). `status` and `gpu_passes` are documentation: an unknown key is
+# silently ignored by every checker, so it is reported as a typo instead.
+REQUIRED_KEYS = ("type", "ve", "base", "min_ov", "devices", "header", "source", "spec", "tests")
+OPTIONAL_KEYS = ("gpu_provider", "dev_api", "status", "gpu_passes")
+
 
 def parse_ops(path: Path) -> list:
     """Parses the restricted flat YAML format used by ops.yaml (no external dependency)."""
@@ -62,9 +68,12 @@ def check_op(op: dict) -> list:
     def err(msg):
         errors.append(f"R6 {name}: {msg}")
 
-    for key in ("type", "ve", "base", "min_ov", "devices", "header", "source", "spec", "tests"):
+    for key in REQUIRED_KEYS:
         if key not in op:
             err(f"missing key '{key}'")
+    for key in op:
+        if key not in REQUIRED_KEYS and key not in OPTIONAL_KEYS:
+            err(f"unknown key '{key}'")
     if errors:
         return errors
 
@@ -101,13 +110,13 @@ def check_op(op: dict) -> list:
         err("not registered with ov::OpExtension in src/extension_entry.cpp")
 
     if "GPU" in op["devices"]:
-        registrations_rel = f"src/gpu/ve{op['ve']}/registrations.hpp"
-        registrations_path = EXT_DIR / registrations_rel
+        binder_rel = "src/gpu/binder/gpu_runtime_kernel_extension.cpp"
+        binder_path = EXT_DIR / binder_rel
         registered = re.compile(rf"\b{re.escape(name)}::get_type_info_static\s*\(\)")
-        if not registrations_path.is_file():
-            err(f"missing file {registrations_rel}")
-        elif not registered.search(registrations_path.read_text(encoding="utf-8")):
-            err(f"GPU provider is not registered: {registrations_rel} does not use {name}::get_type_info_static()")
+        if not binder_path.is_file():
+            err(f"missing file {binder_rel}")
+        elif not registered.search(binder_path.read_text(encoding="utf-8")):
+            err(f"GPU provider is not registered: {binder_rel} does not use {name}::get_type_info_static()")
 
     tests = "".join((EXT_DIR / t).read_text(encoding="utf-8") for t in op["tests"])
     if name not in tests:

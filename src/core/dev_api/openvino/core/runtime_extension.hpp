@@ -91,12 +91,10 @@ const char* runtime_extension_static_name(const char (&value)[N]) noexcept {
         const uint32_t written = host_size < sizeof(OvRuntimeExtensionInfo)                                            \
                                      ? host_size                                                                       \
                                      : static_cast<uint32_t>(sizeof(OvRuntimeExtensionInfo));                          \
+        /* written >= OV_RUNTIME_EXTENSION_INFO_PREFIX_SIZE is already guaranteed above. */                            \
         info->struct_size = written;                                                                                   \
         info->abi_major = OV_RUNTIME_EXTENSION_ABI_MAJOR;                                                              \
         info->abi_minor = OV_RUNTIME_EXTENSION_ABI_MINOR;                                                              \
-        if (written < static_cast<uint32_t>(OV_RUNTIME_EXTENSION_INFO_PREFIX_SIZE)) {                                  \
-            return OV_EXT_STATUS_OK;                                                                                   \
-        }                                                                                                              \
         info->ov_version_major = static_cast<uint32_t>(OPENVINO_VERSION_MAJOR);                                        \
         info->ov_version_minor = static_cast<uint32_t>(OPENVINO_VERSION_MINOR);                                        \
         info->ov_version_patch = static_cast<uint32_t>(OPENVINO_VERSION_PATCH);                                        \
