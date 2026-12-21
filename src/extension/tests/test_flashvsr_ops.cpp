@@ -1796,8 +1796,8 @@ TEST(FlashVsrOpsIr, DraftBlockMaskRejectsInvalidAttributesOnRead) {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// OpenVINO internal ops of FlashVSR IRs (RMS / RoPE, type version "ie_internal_opset"): the extension library does NOT
-// register them (OpenVINO's CPU plugin does); a Core that has to read such an IR without a plugin registers them itself.
+// OpenVINO internal ops of FlashVSR IRs (RMS / RoPE, type version "ie_internal_opset"): the extension library registers
+// them (until host-side GPU / IR-frontend read support for ie_internal_opset lands), so a GPU-only Core can read such an IR.
 // ---------------------------------------------------------------------------------------------------------------
 
 namespace {
@@ -1831,7 +1831,7 @@ void expect_internal_ops_read(ov::Core& core, const SerializedModel& ir) {
 
 }  // namespace
 
-TEST(FlashVsrOpsIr, InternalOpsAreNotRegisteredByTheLibrary) {
+TEST(FlashVsrOpsIr, InternalOpsAreRegisteredByTheLibrary) {
     const auto ir = serialize(make_internal_ops_model());
     EXPECT_NE(ir.xml.find("version=\"ie_internal_opset\""), std::string::npos);
 
@@ -1841,14 +1841,15 @@ TEST(FlashVsrOpsIr, InternalOpsAreNotRegisteredByTheLibrary) {
         EXPECT_THROW(core.read_model(ir.xml, ir.weights()), ov::Exception);
     }
     {
-        // Loading the extension library alone does not help: it no longer registers RMS / RoPE.
+        // The extension library registers RMS / RoPE, so a GPU-only read_model of a FlashVSR IR succeeds without
+        // pre-loading the CPU plugin.
         ov::Core core;
         core.add_extension(extension_library());
-        EXPECT_THROW(core.read_model(ir.xml, ir.weights()), ov::Exception);
+        expect_internal_ops_read(core, ir);
     }
 }
 
-// A Core without a CPU plugin registers RMS / RoPE itself; the order relative to the extension library is irrelevant.
+// Registering RMS / RoPE in the Core as well is harmless; the order relative to the extension library is irrelevant.
 TEST(FlashVsrOpsIr, InternalOpsReadWithOwnRegistration) {
     const auto ir = serialize(make_internal_ops_model());
     for (const bool own_first : {false, true}) {

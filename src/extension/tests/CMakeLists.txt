@@ -270,6 +270,9 @@ if(EXISTS ${SDK_PREV_INCLUDE_DIR}/openvino/runtime/extension/gpu_extension_api.h
     target_include_directories(${PREV_TEST_TARGET} BEFORE PRIVATE ${SDK_PREV_INCLUDE_DIR})
     target_link_libraries(${PREV_TEST_TARGET} PRIVATE gtest_main openvino::runtime openvino::runtime::dev)
     install(TARGETS ${PREV_TEST_TARGET} RUNTIME DESTINATION tests COMPONENT tests EXCLUDE_FROM_ALL)
+else()
+    message(STATUS "prev SPI tests are skipped: mocks/sdk_synthetic_v0 has no gpu_extension_api.hpp")
+endif()
 
 #
 # FlashVSR operation tests: they build models with the ve1 BlockSparseAttention / BlockSparseAttentionWithCacheWrite /
@@ -295,31 +298,32 @@ target_compile_definitions(${FLASHVSR_TEST_TARGET} PRIVATE
     OV_EXT_MOCK_PREFIX="${CMAKE_SHARED_MODULE_PREFIX}"
     OV_EXT_MOCK_SUFFIX="${CMAKE_SHARED_MODULE_SUFFIX}")
 
-    # The extension gates next to the tests they check, with the same layout as the build tree, so that
-    # `ctest -L OV_EXT` in <ov package>/tests/tests runs them unchanged (the CI job job_cxx_unit_tests.yml does that).
-    set(OV_EXT_GATES_INSTALL_DIR tests/tests)
-    # Not ${TARGET_NAME}: the shared library is installed by the runtime_extension component next to libopenvino.
-    install(TARGETS ${SAMPLE_TARGET}
-            RUNTIME DESTINATION ${OV_EXT_GATES_INSTALL_DIR}
-            LIBRARY DESTINATION ${OV_EXT_GATES_INSTALL_DIR}
-            COMPONENT tests EXCLUDE_FROM_ALL)
-    install(TARGETS ${TEST_TARGET} ${UNIT_TEST_TARGET} ${PREV_TEST_TARGET} ${FLASHVSR_TEST_TARGET}
+# The extension gates next to the tests they check, with the same layout as the build tree, so that
+# `ctest -L OV_EXT` in <ov package>/tests/tests runs them unchanged (the CI job job_cxx_unit_tests.yml does that).
+set(OV_EXT_GATES_INSTALL_DIR tests/tests)
+# Not ${TARGET_NAME}: the shared library is installed by the runtime_extension component next to libopenvino.
+install(TARGETS ${SAMPLE_TARGET}
+        RUNTIME DESTINATION ${OV_EXT_GATES_INSTALL_DIR}
+        LIBRARY DESTINATION ${OV_EXT_GATES_INSTALL_DIR}
+        COMPONENT tests EXCLUDE_FROM_ALL)
+install(TARGETS ${TEST_TARGET} ${UNIT_TEST_TARGET} ${FLASHVSR_TEST_TARGET}
+        RUNTIME DESTINATION ${OV_EXT_GATES_INSTALL_DIR} COMPONENT tests EXCLUDE_FROM_ALL)
+if(TARGET ${PREV_TEST_TARGET})
+    install(TARGETS ${PREV_TEST_TARGET}
             RUNTIME DESTINATION ${OV_EXT_GATES_INSTALL_DIR} COMPONENT tests EXCLUDE_FROM_ALL)
-    install(DIRECTORY ${OV_EXT_ROOT}/tools DESTINATION ${OV_EXT_GATES_INSTALL_DIR} COMPONENT tests
-            FILES_MATCHING PATTERN "*.py")
-    install(DIRECTORY ${OV_EXT_ROOT}/cmake DESTINATION ${OV_EXT_GATES_INSTALL_DIR} COMPONENT tests
-            FILES_MATCHING PATTERN "*.py")
-    # The registry is the input of check_op_completeness.py and check_exports.py; with it the package is
-    # self-contained: a build that ships an operation must keep the two in step.
-    install(FILES ${OV_EXT_ROOT}/ops.yaml DESTINATION ${OV_EXT_GATES_INSTALL_DIR} COMPONENT tests)
-    # The installed gates check the library of the package (runtime/lib/<arch>), not a copy next to the tests.
-    set(INSTALLED_EXTENSION_LIBRARY "./../../../runtime/lib/${OV_EXT_INSTALL_ARCH_SUBDIR}/${CMAKE_SHARED_LIBRARY_PREFIX}${TARGET_NAME}${CMAKE_SHARED_LIBRARY_SUFFIX}")
-    configure_file(${CMAKE_CURRENT_SOURCE_DIR}/ov_ext_gates.CTestfile.in
-                   ${CMAKE_CURRENT_BINARY_DIR}/tests/CTestTestfile.cmake @ONLY)
-    # A module with the name of the shipped library: the sample extension (see above), installed next to the gates.
-    install(FILES $<TARGET_FILE:${SAMPLE_TARGET}> DESTINATION ${OV_EXT_GATES_INSTALL_DIR} COMPONENT tests)
-    install(FILES ${CMAKE_CURRENT_BINARY_DIR}/tests/CTestTestfile.cmake DESTINATION ${OV_EXT_GATES_INSTALL_DIR}
-            COMPONENT tests)
-else()
-    message(STATUS "prev SPI tests are skipped: mocks/sdk_synthetic_v0 has no gpu_extension_api.hpp")
 endif()
+install(DIRECTORY ${OV_EXT_ROOT}/tools DESTINATION ${OV_EXT_GATES_INSTALL_DIR} COMPONENT tests
+        FILES_MATCHING PATTERN "*.py")
+install(DIRECTORY ${OV_EXT_ROOT}/cmake DESTINATION ${OV_EXT_GATES_INSTALL_DIR} COMPONENT tests
+        FILES_MATCHING PATTERN "*.py")
+# The registry is the input of check_op_completeness.py and check_exports.py; with it the package is
+# self-contained: a build that ships an operation must keep the two in step.
+install(FILES ${OV_EXT_ROOT}/ops.yaml DESTINATION ${OV_EXT_GATES_INSTALL_DIR} COMPONENT tests)
+# The installed gates check the library of the package (runtime/lib/<arch>), not a copy next to the tests.
+set(INSTALLED_EXTENSION_LIBRARY "./../../../runtime/lib/${OV_EXT_INSTALL_ARCH_SUBDIR}/${CMAKE_SHARED_LIBRARY_PREFIX}${TARGET_NAME}${CMAKE_SHARED_LIBRARY_SUFFIX}")
+configure_file(${CMAKE_CURRENT_SOURCE_DIR}/ov_ext_gates.CTestfile.in
+               ${CMAKE_CURRENT_BINARY_DIR}/tests/CTestTestfile.cmake @ONLY)
+# A module with the name of the shipped library: the sample extension (see above), installed next to the gates.
+install(FILES $<TARGET_FILE:${SAMPLE_TARGET}> DESTINATION ${OV_EXT_GATES_INSTALL_DIR} COMPONENT tests)
+install(FILES ${CMAKE_CURRENT_BINARY_DIR}/tests/CTestTestfile.cmake DESTINATION ${OV_EXT_GATES_INSTALL_DIR}
+        COMPONENT tests)
