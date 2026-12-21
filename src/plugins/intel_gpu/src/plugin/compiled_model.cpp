@@ -51,6 +51,13 @@ std::shared_ptr<ov::threading::ITaskExecutor> create_task_executor(const std::sh
                                                                                                        false,
                                                                                                        false});
 }
+
+// A blob carries the pass fingerprint (descriptor version 3) only if extension passes are enabled and a loaded runtime
+// extension actually provides some; otherwise it stays a regular v2 blob.
+bool has_runtime_extension_passes(const ExecutionConfig& config) {
+    const auto& ext_registry = config.get_extension_registry();
+    return config.get_enable_runtime_extension_passes() && ext_registry && ext_registry->has_passes();
+}
 }  // namespace
 
 CompiledModel::CompiledModel(std::shared_ptr<ov::Model> model,
@@ -109,14 +116,16 @@ CompiledModel::CompiledModel(cldnn::BinaryInputBuffer& ib,
 
     // Unknown descriptor version => on-disk contract we can't parse safely. Version 3 marks a blob compiled with the
     // extension passes, so it is also rejected when those passes are not enabled (the graph was optimized by them).
-    const bool pass_fingerprint_in_blob = m_config.get_enable_runtime_extension_passes();
+    const bool pass_fingerprint_in_blob = has_runtime_extension_passes(m_config);
     const uint32_t expected_requirements_version =
         pass_fingerprint_in_blob ? runtime_requirements_version_with_pass_fingerprint : runtime_requirements_version;
     uint32_t requirements_version = 0;
     ib >> requirements_version;
     if (requirements_version != expected_requirements_version) {
         OPENVINO_THROW("[GPU] Unsupported compatibility descriptor version ", requirements_version,
-                       " in compiled blob (expected ", expected_requirements_version, ").");
+                       " in compiled blob (expected ", expected_requirements_version, "). A version 3 blob is produced only "
+                       "with ENABLE_RUNTIME_EXTENSION_PASSES enabled and runtime extension passes loaded; the blob and this "
+                       "import must agree on ENABLE_RUNTIME_EXTENSION_PASSES and on the loaded extensions.");
     }
     ib >> m_runtime_requirements;
 
@@ -244,7 +253,7 @@ std::shared_ptr<ov::IAsyncInferRequest> CompiledModel::create_infer_request() co
 //     [ ov::CacheMode ]
 //     [ compatibility-descriptor block:
 //           [ uint64 magic ][ uint32 descriptor layout version ][ descriptor string ] ]
-//     [ pass fingerprint: only in version 3 blobs, i.e. when the extension passes are enabled ]
+//     [ pass fingerprint: only in version 3 blobs, i.e. when the extension passes are enabled and provided ]
 //     [ inputs:  count + per-input  records ]
 //     [ outputs: count + per-output records ]
 //     [ ov::intel_gpu::Graph ]
@@ -265,7 +274,7 @@ void CompiledModel::export_model(std::ostream& model) const {
 
     // Compatibility-descriptor block (see blob format above). The version announces the pass fingerprint that follows
     // the descriptor; without the extension passes the blob stays a v2 blob, which every build imports unchanged.
-    const bool write_pass_fingerprint = m_config.get_enable_runtime_extension_passes();
+    const bool write_pass_fingerprint = has_runtime_extension_passes(m_config);
     const uint64_t requirements_magic = runtime_requirements_magic;
     ob << requirements_magic;
     const uint32_t requirements_version =

@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <memory>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -76,6 +77,9 @@ public:
 
     bool bind_kernels(IGpuKernelRegistry& registry, std::string& error) const override {
         ++m_counters.bind_kernels;
+        if (throw_on_bind) {
+            throw std::runtime_error("injected kernel binder exception");
+        }
         if (fail_after_provider) {
             // Commits one provider, then fails: the registry must not keep it.
             registry.register_provider(ov::DiscreteTypeInfo{m_op_name.c_str(), "test"},
@@ -90,6 +94,7 @@ public:
     }
 
     bool fail_after_provider = false;
+    bool throw_on_bind = false;
 
 private:
     std::string m_provider_id, m_op_name, m_salt;
@@ -107,6 +112,9 @@ public:
 
     bool bind_passes(IGpuPassRegistry& registry, std::string& error) const override {
         ++m_counters.bind_passes;
+        if (throw_on_bind) {
+            throw std::runtime_error("injected pass binder exception");
+        }
         auto* counters = &m_counters;
         for (const auto& name : m_pass_names) {
             const bool ok = registry.register_pass(
@@ -128,6 +136,7 @@ public:
     }
 
     bool fail_after_passes = false;
+    bool throw_on_bind = false;
 
 private:
     std::vector<std::string> m_pass_names;
@@ -177,6 +186,20 @@ struct TempCacheDir {
     TempCacheDir& operator=(const TempCacheDir&) = delete;
     std::filesystem::path path;
 };
+
+bool has_gpu(ov::Core& core) {
+    for (const auto& device : core.get_available_devices()) {
+        if (device.rfind("GPU", 0) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+std::shared_ptr<ov::Model> make_identity_model() {
+    auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, 1024});
+    return std::make_shared<ov::Model>(ov::OutputVector{x}, ov::ParameterVector{x});
+}
 
 int run_registered_passes(const GpuExtensionRegistry::Ptr& registry, Counters& counters) {
     counters.passes_registered = 0;
@@ -253,6 +276,47 @@ TEST(extension_registry, failing_pass_binder_discards_passes_and_kernels) {
     EXPECT_EQ(run_registered_passes(healthy, c1), 1);
     // The rejected extension left no provider behind: its op type is unknown to the healthy registry.
     EXPECT_EQ(healthy->find_provider(std::string("OpB@ve1")), nullptr);
+}
+
+// Binders are third-party code: an exception thrown by one is caught inside create() and reported as an error, it never
+// escapes. The extension is rejected as a whole (kernels included) and a healthy extension still binds on its own.
+TEST(extension_registry, throwing_binder_is_caught_and_reported) {
+    Counters c1, c2, c3;
+    auto kernel_thrower = std::make_shared<MockExtension>("OpA@ve1", "OpA", std::vector<std::string>{"pass.A"}, c1);
+    kernel_thrower->kernel_binder.throw_on_bind = true;
+    auto pass_thrower = std::make_shared<MockExtension>("OpB@ve1", "OpB", std::vector<std::string>{"pass.B"}, c2);
+    pass_thrower->pass_binder.throw_on_bind = true;
+    auto healthy = std::make_shared<MockExtension>("OpC@ve1", "OpC", std::vector<std::string>{"pass.C"}, c3);
+
+    GpuExtensionRegistry::Ptr registry;
+    std::string error;
+    EXPECT_NO_THROW(registry = GpuExtensionRegistry::create({kernel_thrower, healthy}, &error));
+    EXPECT_EQ(registry, nullptr);
+    EXPECT_NE(error.find("injected kernel binder exception"), std::string::npos) << error;
+
+    error.clear();
+    EXPECT_NO_THROW(registry = GpuExtensionRegistry::create({pass_thrower, healthy}, &error));
+    EXPECT_EQ(registry, nullptr);
+    EXPECT_NE(error.find("injected pass binder exception"), std::string::npos) << error;
+
+    ASSERT_NO_THROW(registry = GpuExtensionRegistry::create({healthy}));
+    ASSERT_NE(registry, nullptr);
+    EXPECT_NE(registry->find_provider(std::string("OpC@ve1")), nullptr);
+}
+
+// The same plain (not SOExtension) extension object reported twice is bound once: no false conflict, healthy registry.
+TEST(extension_registry, same_extension_pointer_twice_is_bound_once) {
+    Counters c1;
+    auto a = std::make_shared<MockExtension>("OpA@ve1", "OpA", std::vector<std::string>{"pass.A"}, c1);
+
+    std::string error;
+    const auto registry = GpuExtensionRegistry::create({a, a}, &error);
+    ASSERT_NE(registry, nullptr) << error;
+    EXPECT_TRUE(error.empty()) << error;
+    EXPECT_EQ(c1.bind_kernels, 1);
+    EXPECT_EQ(c1.bind_passes, 1);
+    EXPECT_NE(registry->find_provider(std::string("OpA@ve1")), nullptr);
+    EXPECT_EQ(run_registered_passes(registry, c1), 1);
 }
 
 // A duplicate inside one extension is rejected before anything is committed.
@@ -631,4 +695,100 @@ TEST(extension_registry, blob_version_follows_the_extension_passes) {
         std::istringstream in(passes_blob.str());
         EXPECT_NO_THROW(core.import_model(in, device, passes_config));
     }
+}
+
+// Blob v3 needs both the opt-in and an extension that actually provides passes: the opt-in with a kernel-only extension
+// (no pass, empty fingerprint) still exports and imports a regular v2 blob.
+TEST(extension_registry, blob_stays_v2_for_a_kernel_only_extension) {
+    ov::Core core;
+    if (!has_gpu(core)) {
+        GTEST_SKIP() << "No GPU device available";
+    }
+    Counters counters;
+    auto extension = std::make_shared<MockExtension>("Op@ve1", "Op", std::vector<std::string>{}, counters);
+    extension->provide_passes = false;
+    core.add_extension(extension);
+
+    const std::string device = tests::get_engine_gpu_device_name();
+    const ov::AnyMap passes_config{ov::hint::inference_precision(ov::element::f32), ov::internal::enable_runtime_extension_passes(true)};
+    std::stringstream blob;
+    core.compile_model(make_identity_model(), device, passes_config).export_model(blob);
+
+    std::string fingerprint;
+    EXPECT_EQ(read_blob_header(blob.str(), &fingerprint), ov::intel_gpu::CompiledModel::runtime_requirements_version);
+    EXPECT_EQ(fingerprint, "");
+    std::istringstream in(blob.str());
+    EXPECT_NO_THROW(core.import_model(in, device, passes_config));
+}
+
+// A throwing third-party binder only affects a compilation that asks for the extension passes: a standard model compiles
+// on the same Core without them, and the pass-enabled compilation fails fast with the reason.
+TEST(extension_registry, throwing_binder_fails_only_the_pass_enabled_compilation) {
+    ov::Core core;
+    if (!has_gpu(core)) {
+        GTEST_SKIP() << "No GPU device available";
+    }
+    Counters counters;
+    auto thrower = std::make_shared<MockExtension>("Op@ve1", "Op", std::vector<std::string>{"pass.Op"}, counters);
+    thrower->pass_binder.throw_on_bind = true;
+    core.add_extension(thrower);
+
+    const std::string device = tests::get_engine_gpu_device_name();
+    const auto model = make_identity_model();
+    EXPECT_NO_THROW(core.compile_model(model, device, ov::AnyMap{ov::hint::inference_precision(ov::element::f32)}));
+    try {
+        core.compile_model(
+            model,
+            device,
+            ov::AnyMap{ov::hint::inference_precision(ov::element::f32), ov::internal::enable_runtime_extension_passes(true)});
+        ADD_FAILURE() << "a compilation with the extension passes succeeded although the extension failed to bind";
+    } catch (const ov::Exception& e) {
+        const std::string msg = e.what();
+        EXPECT_NE(msg.find("injected pass binder exception"), std::string::npos) << msg;
+    }
+    // A failed bind registers no pass.
+    EXPECT_EQ(counters.passes_registered, 0);
+}
+
+// The same plain extension object added twice to one Core behaves like a single registration.
+TEST(extension_registry, duplicate_plain_extension_in_core_keeps_the_registry_healthy) {
+    ov::Core probe;
+    if (!has_gpu(probe)) {
+        GTEST_SKIP() << "No GPU device available";
+    }
+    const std::string device = tests::get_engine_gpu_device_name();
+    const ov::AnyMap config{ov::hint::inference_precision(ov::element::f32), ov::internal::enable_runtime_extension_passes(true)};
+    const auto model = make_identity_model();
+    const auto passes_run_with_extension_added = [&](int times) {
+        ov::Core core;
+        Counters counters;
+        auto extension = std::make_shared<MockExtension>("Op@ve1", "Op", std::vector<std::string>{"pass.Op"}, counters);
+        for (int i = 0; i < times; ++i) {
+            EXPECT_NO_THROW(core.add_extension(extension));
+        }
+        EXPECT_NO_THROW(core.compile_model(model, device, config));
+        return counters.passes_registered;
+    };
+    const int once = passes_run_with_extension_added(1);
+    EXPECT_GE(once, 1) << "the extension pass did not run";
+    EXPECT_EQ(passes_run_with_extension_added(2), once);
+}
+
+// Without the opt-in the extension passes stay out of a standard model's way: the pass is never registered and
+// query_model reports the same supported operations as a Core without any extension.
+TEST(extension_registry, standard_model_is_unaffected_without_the_pass_opt_in) {
+    ov::Core core;
+    if (!has_gpu(core)) {
+        GTEST_SKIP() << "No GPU device available";
+    }
+    Counters counters;
+    core.add_extension(std::make_shared<MockExtension>("Op@ve1", "Op", std::vector<std::string>{"pass.Op"}, counters));
+    ov::Core plain;
+
+    const std::string device = tests::get_engine_gpu_device_name();
+    const auto model = make_identity_model();
+    const ov::AnyMap config{ov::hint::inference_precision(ov::element::f32)};
+    EXPECT_EQ(core.query_model(model, device, config), plain.query_model(model, device, config));
+    EXPECT_NO_THROW(core.compile_model(model, device, config));
+    EXPECT_EQ(counters.passes_registered, 0);
 }

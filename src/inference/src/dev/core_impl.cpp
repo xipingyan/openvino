@@ -1164,6 +1164,9 @@ ov::Plugin ov::CoreImpl::get_plugin_impl(const std::string& plugin_name, const s
         } else {
             ext = try_get_extensions(so);
         }
+        if (!ext.empty()) {
+            ++m_extensions_epoch;
+        }
         std::move(ext.begin(), ext.end(), std::back_inserter(m_plugin_registry.at(device_name).m_extensions));
 
         return m_plugins.emplace(instance_key, plugin).first->second;
@@ -1707,6 +1710,7 @@ void ov::CoreImpl::unload_plugin(const std::string& device_name) {
         // probe, so enumerating it never constructs a winner. An unknown name still throws below.
         m_dispatch_map.erase(device_name);
         reg_it->second.m_extensions.clear();
+        ++m_extensions_epoch;
         return;
     }
 
@@ -1715,6 +1719,7 @@ void ov::CoreImpl::unload_plugin(const std::string& device_name) {
         OPENVINO_THROW("Device with \"", device_name, "\" name is not registered in the OpenVINO Runtime");
     }
     m_plugin_registry[device_name].m_extensions.clear();
+    ++m_extensions_epoch;
     m_plugins.erase(device_name);
 }
 
@@ -1895,16 +1900,15 @@ void ov::CoreImpl::add_extensions_unsafe(const std::vector<ov::Extension::Ptr>& 
     // Registered once per core, by identity of the underlying extension object: the process-wide runtime extension
     // registry returns the same ov::Extension objects on every load of a module, so adding the same library again
     // (through add_extension, or to several cores) is idempotent. A legacy `create_extensions` library builds new
-    // objects on every load, so its extensions are never deduplicated.
+    // objects on every load, so its extensions are never deduplicated. Plain (non-SO) extensions are deduplicated by
+    // their own pointer.
     bool added = false;
     for (const auto& ext : exts) {
         auto ext_obj = ext;
-        bool seen = false;
         if (auto so_ext = std::dynamic_pointer_cast<ov::detail::SOExtension>(ext_obj)) {
             ext_obj = so_ext->extension();
-            seen = !m_registered_extensions.emplace(ext_obj.get()).second;
         }
-        if (seen) {
+        if (!m_registered_extensions.emplace(ext_obj.get()).second) {
             continue;
         }
         m_extensions.emplace_back(ext);

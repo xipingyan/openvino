@@ -158,6 +158,10 @@ void CreateExternalOp(ProgramBuilder& p, const std::shared_ptr<ov::Node>& op, co
         OPENVINO_ASSERT(idx < op->get_input_size(), "[GPU] ", op->get_friendly_name(), ": host read input index ", idx, " is out of range");
     }
     auto inout_inputs = get_inout_inputs(*provider, view);
+    OPENVINO_ASSERT(inout_inputs.empty() || !p.is_inner_program(),
+                    "[GPU] ",
+                    op->get_friendly_name(),
+                    ": ArgKind::INOUT inputs are not allowed inside subgraph bodies (If/Loop): the in-place write cannot be bound to the caller's buffer");
     check_inout_inputs(op, inout_inputs);
 
     std::vector<cldnn::optional_data_type> output_types;

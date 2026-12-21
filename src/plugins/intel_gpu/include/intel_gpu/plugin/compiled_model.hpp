@@ -26,7 +26,8 @@ public:
     GpuPassFingerprintMismatch(const std::string& blob_fingerprint, const std::string& expected_fingerprint)
         : ov::Exception("[GPU] Cannot import compiled blob: the set of runtime extension passes changed since it was "
                         "exported (blob pass fingerprint '" +
-                        blob_fingerprint + "', expected '" + expected_fingerprint + "').") {}
+                        blob_fingerprint + "', expected '" + expected_fingerprint +
+                        "'). Check ENABLE_RUNTIME_EXTENSION_PASSES and the loaded runtime extensions.") {}
 };
 
 class CompiledModel : public ov::ICompiledModel {

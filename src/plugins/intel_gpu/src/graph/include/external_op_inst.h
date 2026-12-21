@@ -42,7 +42,7 @@ public:
     static std::vector<layout> calc_output_layouts(const external_op_node& node, const kernel_impl_params& impl_params);
     static layout calc_output_layout(const external_op_node& node, const kernel_impl_params& impl_params) {
         const auto layouts = calc_output_layouts<ov::PartialShape>(node, impl_params);
-        OPENVINO_ASSERT(!layouts.empty(), "[GPU] external_op ", node.id(), ": the operation has no outputs");
+        OPENVINO_ASSERT(layouts.size() == 1, "[GPU] external_op ", node.id(), ": expected exactly one output layout, got ", layouts.size());
         return layouts[0];
     }
 

@@ -2098,6 +2098,16 @@ void program::load(cldnn::BinaryInputBuffer& ib,
 
     // Programs nested into this one (If / Loop bodies) are created with the configuration of the outermost program.
     const bool is_outermost = ib.get_program_config() == nullptr;
+    // Clears the config pointer on every exit path (including exceptions): it must never dangle in the buffer.
+    struct ProgramConfigScope {
+        cldnn::BinaryInputBuffer& buffer;
+        bool owns_config;
+        ~ProgramConfigScope() {
+            if (owns_config) {
+                buffer.set_program_config(nullptr);
+            }
+        }
+    } config_scope{ib, is_outermost};
     if (is_outermost) {
         ib.set_program_config(&_config);
     }
@@ -2351,9 +2361,5 @@ void program::load(cldnn::BinaryInputBuffer& ib,
         if (const auto pad = ov::util::align_padding_size(dev_info.cacheline_size.value_or(0), ib.get_offset()); pad > 0) {
             ib.seek_current_ptr(pad);
         }
-    }
-
-    if (is_outermost) {
-        ib.set_program_config(nullptr);
     }
 }

@@ -236,8 +236,9 @@ struct BufferSpec {
     ov::element::Type type = ov::element::f32;
 };
 
-/// @brief Kernel language: OpenCL C sources compiled at runtime.
-enum class KernelLanguage : uint8_t { OCL = 0 };
+/// @brief Kernel language: OpenCL C or C for Metal (CM) sources compiled at runtime.
+/// CM requires DeviceCaps::use_cm and DeviceCaps::cm_jit_supported; the plugin adds the "-cmc" build option itself.
+enum class KernelLanguage : uint8_t { OCL = 0, CM = 1 };
 
 /// @brief One kernel (stage) of an operation implementation.
 struct StageSpec {

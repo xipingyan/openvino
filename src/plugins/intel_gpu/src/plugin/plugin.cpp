@@ -82,6 +82,15 @@ ov::internal::WeightSharingCtxPtr extract_weight_sharing_context(ov::AnyMap& con
     return ctx;
 }
 
+// Fails fast when the final config (defaults + user properties) requests extension passes but the runtime extensions
+// could not be bound. Compilations that do not request extension passes are unaffected by a broken extension.
+void validate_extension_registry(const ExecutionConfig& config) {
+    if (config.get_enable_runtime_extension_passes() && !config.get_extension_registry_error().empty()) {
+        OPENVINO_THROW("[GPU] Runtime extension passes are enabled (ENABLE_RUNTIME_EXTENSION_PASSES) but binding failed: ",
+                       config.get_extension_registry_error());
+    }
+}
+
 }  // namespace
 
 #define FACTORY_DECLARATION(op_version, op_name) \
@@ -320,12 +329,8 @@ ExecutionConfig Plugin::get_config_for_device(const std::string& device_id) cons
     ExecutionConfig config = m_configs_map.at(device_id);
     std::string extension_registry_error;
     config.set_extension_registry(get_extension_registry(&extension_registry_error));
-    // A runtime extension that cannot be bound does not fail compilations that do not request extension passes
-    // (the binding failure is logged via OPENVINO_WARN once per epoch); compilations that enable extension passes
-    // fail fast here.
-    if (config.get_enable_runtime_extension_passes()) {
-        OPENVINO_ASSERT(extension_registry_error.empty(), "[GPU] ", extension_registry_error);
-    }
+    // A runtime extension that cannot be bound does not fail this call (the binding failure is logged via OPENVINO_WARN
+    // once per epoch); callers check validate_extension_registry() once the user properties are applied.
     config.set_extension_registry_error(std::move(extension_registry_error));
     return config;
 }
@@ -342,6 +347,7 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
     auto user_config = orig_config;
     auto weight_sharing_context = extract_weight_sharing_context(user_config);
     config.set_user_property(user_config, OptionVisibility::RELEASE);
+    validate_extension_registry(config);
 
     auto transformed_model = clone_and_transform_model(model, config, context);
 
@@ -374,6 +380,7 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
     auto user_config = orig_config;
     auto weight_sharing_context = extract_weight_sharing_context(user_config);
     config.set_user_property(user_config, OptionVisibility::RELEASE);
+    validate_extension_registry(config);
 
     auto transformed_model = clone_and_transform_model(model, config, context_impl);
 
@@ -482,6 +489,7 @@ ov::SupportedOpsMap Plugin::query_model(const std::shared_ptr<const ov::Model>& 
 
     ExecutionConfig config = get_config_for_device(device_id);
     config.set_user_property(orig_config, OptionVisibility::RELEASE);
+    validate_extension_registry(config);
     config.finalize(ctx.get(), model.get());
 
     ProgramBuilder prog(ctx->get_engine(), config);
@@ -542,6 +550,7 @@ std::shared_ptr<ov::ICompiledModel> Plugin::import_model(std::istream& model,
 
     ExecutionConfig config = get_config_for_device(device_id);
     config.set_user_property(_orig_config, OptionVisibility::RELEASE);
+    validate_extension_registry(config);
     config.apply_weightless_options();
 
     ov::CacheMode cache_mode = config.get_cache_mode();

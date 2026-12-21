@@ -397,6 +397,28 @@ TEST(external_op_multistage, empty_execution_order_throws) {
     EXPECT_NE(message.find("execution order must contain at least one stage"), std::string::npos) << message;
 }
 
+// The CM gate lives in the plugin: a provider whose validate() accepts the node (it does not reject CM itself) but whose
+// make_stages() returns a CM stage is rejected with use_cm=false, before any kernel is built or dispatched.
+TEST(external_op_multistage, cm_stage_is_rejected_by_the_plugin_when_use_cm_is_off) {
+    auto& engine = get_test_engine();
+    ScriptedProvider::Script script;
+    script.id = "Multistage.CmGate@test";
+    script.stages = {ocl_stage("cm_stage", kPlusOneSource, kXToYWithN)};
+    script.stages[0].language = KernelLanguage::CM;
+    script.dispatch = dispatch_plus_one_or_double;
+    const auto provider = std::make_shared<ScriptedProvider>(script);
+    auto config = make_config(engine, provider);
+    config.set_property(ov::intel_gpu::use_cm(false));
+
+    const auto message = error_of([&] {
+        auto network = network::build_network(engine, make_topology(false, false, script.id), config);
+        network->set_input_data("x", make_f32(engine, 16));
+        network->execute();
+    });
+    EXPECT_NE(message.find("uses KernelLanguage::CM, but CM is not available on this device (use_cm=0"), std::string::npos) << message;
+    EXPECT_EQ(provider->dispatch_calls(0), 0u);
+}
+
 TEST(external_op_multistage, out_of_range_stage_index_throws) {
     auto& engine = get_test_engine();
     ScriptedProvider::Script script;

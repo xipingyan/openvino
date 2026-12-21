@@ -299,6 +299,10 @@ external_op_inst::typed_primitive_inst(network& network, const external_op_node&
     // cache import path (which does not run the optimizer), so no graph optimization can introduce a copy after it.
     // The producers are read from the graph node: the dependency list of the instance is filled later.
     const auto desc = node.get_primitive();
+    OPENVINO_ASSERT(desc->inout_inputs.empty() || !node.get_program().is_body_program(),
+                    "[GPU] external_op ",
+                    desc->id,
+                    ": ArgKind::INOUT inputs are not allowed inside subgraph bodies (If/Loop)");
     for (const auto idx : desc->inout_inputs) {
         OPENVINO_ASSERT(idx < node.get_dependencies().size(),
                         "[GPU] external_op ",

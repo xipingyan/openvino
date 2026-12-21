@@ -135,11 +135,16 @@ GpuExtensionRegistry::Ptr GpuExtensionRegistry::create(const std::vector<ov::Ext
         return nullptr;
     }
     std::shared_ptr<GpuExtensionRegistry> registry(new GpuExtensionRegistry());
+    std::unordered_set<const ov::Extension*> seen_extensions;
     std::vector<std::string> errors;
     for (const auto& ext : extensions) {
         auto ext_obj = ext;
         if (auto so_ext = std::dynamic_pointer_cast<ov::detail::SOExtension>(ext_obj)) {
             ext_obj = so_ext->extension();
+        }
+        // The same extension may be reported more than once (e.g. by the core and by a plugin): bind it only once.
+        if (!ext_obj || !seen_extensions.insert(ext_obj.get()).second) {
+            continue;
         }
         auto provider_ext = ov::as_type_ptr<ov::KernelProviderExtension>(ext_obj);
         if (!provider_ext) {
@@ -157,28 +162,37 @@ GpuExtensionRegistry::Ptr GpuExtensionRegistry::create(const std::vector<ov::Ext
         // Bind into a staging area first: a failing extension must not leave anything behind in the registry.
         Staging staging;
         std::string bind_error;
-        if (kernel_iface != nullptr) {
-            const auto* binder = static_cast<const ext::IGpuKernelBinder_v1*>(kernel_iface);
-            if (!binder->bind_kernels(staging, bind_error)) {
-                errors.push_back("runtime extension " + ext_name + " failed to register kernel providers: " +
-                                 (bind_error.empty() ? std::string{"no reason reported"} : bind_error));
-                continue;
-            }
-        }
         std::string pass_content_hash;
-        if (pass_iface != nullptr) {
-            const auto* binder = static_cast<const ext::IGpuPassBinder_v1*>(pass_iface);
-            const char* hash = binder->content_hash();
-            if (hash == nullptr || hash[0] == '\0') {
-                errors.push_back("runtime extension " + ext_name + " reports an empty pass content hash");
-                continue;
+        // Binders are foreign code: an exception thrown by one is recorded as an error and never escapes create().
+        try {
+            if (kernel_iface != nullptr) {
+                const auto* binder = static_cast<const ext::IGpuKernelBinder_v1*>(kernel_iface);
+                if (!binder->bind_kernels(staging, bind_error)) {
+                    errors.push_back("runtime extension " + ext_name + " failed to register kernel providers: " +
+                                     (bind_error.empty() ? std::string{"no reason reported"} : bind_error));
+                    continue;
+                }
             }
-            pass_content_hash = hash;
-            if (!binder->bind_passes(staging, bind_error)) {
-                errors.push_back("runtime extension " + ext_name + " failed to register passes: " +
-                                 (bind_error.empty() ? std::string{"no reason reported"} : bind_error));
-                continue;
+            if (pass_iface != nullptr) {
+                const auto* binder = static_cast<const ext::IGpuPassBinder_v1*>(pass_iface);
+                const char* hash = binder->content_hash();
+                if (hash == nullptr || hash[0] == '\0') {
+                    errors.push_back("runtime extension " + ext_name + " reports an empty pass content hash");
+                    continue;
+                }
+                pass_content_hash = hash;
+                if (!binder->bind_passes(staging, bind_error)) {
+                    errors.push_back("runtime extension " + ext_name + " failed to register passes: " +
+                                     (bind_error.empty() ? std::string{"no reason reported"} : bind_error));
+                    continue;
+                }
             }
+        } catch (const std::exception& e) {
+            errors.push_back("runtime extension " + ext_name + " threw an exception while binding: " + e.what());
+            continue;
+        } catch (...) {
+            errors.push_back("runtime extension " + ext_name + " threw an unknown exception while binding");
+            continue;
         }
 
         // Cross-extension conflicts are checked before anything is merged.

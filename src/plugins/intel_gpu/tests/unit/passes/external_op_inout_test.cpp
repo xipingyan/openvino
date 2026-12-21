@@ -41,6 +41,7 @@
 #include "openvino/op/assign.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
+#include "openvino/op/if.hpp"
 #include "openvino/op/op.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/read_value.hpp"
@@ -347,6 +348,29 @@ std::shared_ptr<ov::Model> make_model(Cache kind, bool batched = false) {
     return std::make_shared<ov::Model>(results, params);
 }
 
+// An If whose then-body runs the INOUT operation on the body's own Parameters; the else-body passes `x` through.
+std::shared_ptr<ov::Model> make_if_model() {
+    const ov::PartialShape shape{1, kN};
+    auto cond = std::make_shared<ov::op::v0::Parameter>(ov::element::boolean, ov::Shape{});
+    auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, shape);
+    auto cache = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, shape);
+
+    auto then_x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, shape);
+    auto then_cache = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, shape);
+    auto then_result = std::make_shared<ov::op::v0::Result>(std::make_shared<InoutTestOp>(then_x, then_cache));
+    auto else_x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, shape);
+    auto else_cache = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, shape);
+    auto else_result = std::make_shared<ov::op::v0::Result>(else_x);
+
+    auto if_op = std::make_shared<ov::op::v8::If>(cond);
+    if_op->set_then_body(std::make_shared<ov::Model>(ov::ResultVector{then_result}, ov::ParameterVector{then_x, then_cache}));
+    if_op->set_else_body(std::make_shared<ov::Model>(ov::ResultVector{else_result}, ov::ParameterVector{else_x, else_cache}));
+    if_op->set_input(x, then_x, else_x);
+    if_op->set_input(cache, then_cache, else_cache);
+    auto out = if_op->set_output(then_result, else_result);
+    return std::make_shared<ov::Model>(ov::ResultVector{std::make_shared<ov::op::v0::Result>(out)}, ov::ParameterVector{cond, x, cache});
+}
+
 ov::AnyMap f32_config() {
     return {ov::hint::inference_precision(ov::element::f32)};
 }
@@ -470,6 +494,18 @@ TEST_F(ExternalOpInout, binding_failure_root_cause_reaches_the_compile_error) {
         EXPECT_NE(message.find("is not supported"), std::string::npos) << message;
         EXPECT_NE(message.find("binding failed"), std::string::npos) << message;
         EXPECT_NE(message.find("injected kernel binding failure"), std::string::npos) << message;
+    }
+}
+
+// Layer 1 (frontend, ProgramBuilder::is_inner_program()): the in-place write of an operation inside an If body cannot be
+// bound to the caller's buffer, so the model is rejected at compile time.
+TEST_F(ExternalOpInout, inout_input_inside_an_if_body_is_rejected) {
+    try {
+        m_core.compile_model(make_if_model(), test_device_name(), f32_config());
+        ADD_FAILURE() << "an operation with INOUT inputs inside an If body is accepted";
+    } catch (const ov::Exception& e) {
+        const std::string message = e.what();
+        EXPECT_NE(message.find("not allowed inside subgraph bodies"), std::string::npos) << message;
     }
 }
 
@@ -754,6 +790,25 @@ TEST_F(ExternalOpInoutGraph, reorder_dependency_is_rejected) {
     } catch (const ov::Exception& e) {
         const std::string message = e.what();
         EXPECT_NE(message.find("must be bound to the memory of a Parameter"), std::string::npos) << message;
+    }
+}
+
+// Layer 2: the same topology that input_layout_dependency_is_accepted accepts is rejected as the body of an If/Loop
+// (is_body_program()), e.g. when it arrives from the cache import path.
+TEST_F(ExternalOpInoutGraph, body_program_is_rejected) {
+    topology body;
+    body.add(input_layout("x", layout{{1, kN}, data_types::f32, format::bfyx}));
+    body.add(input_layout("cache", layout{{1, kN}, data_types::f32, format::bfyx}));
+    body.add(inout_copy_op("ext", {input_info("x"), input_info("cache")}));
+    auto prog = cldnn::program::build_program(get_test_engine(), body, config(), false, true, true);
+    ASSERT_TRUE(prog->is_body_program());
+    try {
+        cldnn::network net{prog};
+        (void)net;
+        ADD_FAILURE() << "an INOUT input inside a body program is accepted";
+    } catch (const ov::Exception& e) {
+        const std::string message = e.what();
+        EXPECT_NE(message.find("not allowed inside subgraph bodies"), std::string::npos) << message;
     }
 }
 
