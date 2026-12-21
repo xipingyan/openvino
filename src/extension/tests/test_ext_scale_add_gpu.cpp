@@ -208,6 +208,7 @@ ov::AnyMap with_extension_passes(ov::element::Type precision = ov::element::f32)
 // Mul + Add of the fusion pattern of FuseSampleScaleAdd: Multiply(x, 3) + (-0.5), named `mul` and `add`.
 std::shared_ptr<ov::Model> make_mul_add_model() {
     auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, 3, 8, 8});
+    x->set_friendly_name("x");
     auto mul = std::make_shared<ov::op::v1::Multiply>(x, ov::op::v0::Constant::create(ov::element::f32, {}, {3.0f}));
     mul->set_friendly_name("mul");
     auto add = std::make_shared<ov::op::v1::Add>(mul, ov::op::v0::Constant::create(ov::element::f32, {}, {-0.5f}));
@@ -242,10 +243,15 @@ struct CacheSnapshot {
     std::string content_hash;
 };
 
+// The directory also holds the OpenCL kernel caches (*.cl_cache); only the compiled model blob is the subject here.
+bool is_model_blob(const std::filesystem::directory_entry& entry) {
+    return entry.is_regular_file() && entry.path().extension() == ".blob";
+}
+
 CacheSnapshot cache_snapshot(const std::filesystem::path& dir) {
     CacheSnapshot snapshot;
     for (const auto& entry : std::filesystem::recursive_directory_iterator(dir)) {
-        if (!entry.is_regular_file()) {
+        if (!is_model_blob(entry)) {
             continue;
         }
         const auto modified = std::filesystem::last_write_time(entry.path());
@@ -651,7 +657,7 @@ TEST_F(SampleScaleAddGpu, PassFingerprintVariantCacheIsNotShared) {
         EXPECT_NE(first.content_hash, second.content_hash) << "the blob of B did not replace the blob of A";
         size_t files = 0;
         for (const auto& entry : std::filesystem::recursive_directory_iterator(cache.path())) {
-            files += entry.is_regular_file() ? 1 : 0;
+            files += is_model_blob(entry) ? 1 : 0;
         }
         EXPECT_EQ(files, 1u) << "one model and one configuration must produce one compiled blob";
 
