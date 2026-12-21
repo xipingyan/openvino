@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-// Opt-in acceptance smoke: the FlashVSR dit IR exported by the fork (BlockSparseAttention / DraftBlockMask with
-// version="extension") is read and compiled on GPU by a public OpenVINO + this runtime extension, and the
+// Opt-in acceptance smoke: the FlashVSR dit IR exported by the fork (legacy BlockSparseAttention with
+// write_to_cache=true, upgraded to BlockSparseAttentionWithCacheWrite, and DraftBlockMask with version="extension") is read and compiled on GPU by a public OpenVINO + this runtime extension, and the
 // compiled blob is imported back from the model cache.
 // Enable with OV_EXT_FLASHVSR_IR_DIR=<dir containing dit.xml / dit.bin>.
 
@@ -45,7 +45,7 @@ TEST(FlashVsrModelSmoke, DitReadCompileAndCache) {
         size_t bsa = 0, dbm = 0;
         for (const auto& op : model->get_ordered_ops()) {
             const std::string type = op->get_type_name();
-            bsa += type == "BlockSparseAttention";
+            bsa += type == "BlockSparseAttentionWithCacheWrite";
             dbm += type == "DraftBlockMask";
         }
         EXPECT_EQ(bsa, 30u);
@@ -68,7 +68,7 @@ TEST(FlashVsrModelSmoke, DitReadCompileAndCache) {
                 continue;
             }
             const auto type = it->second.as<std::string>();
-            compiled_bsa += type == "BlockSparseAttention";
+            compiled_bsa += type == "BlockSparseAttentionWithCacheWrite";
             compiled_dbm += type == "DraftBlockMask";
         }
         EXPECT_EQ(compiled_bsa, 30u);

@@ -425,6 +425,16 @@ std::vector<uint32_t> BlockSparseAttentionProviderImpl<write>::host_read_inputs(
 }
 
 template <bool write>
+std::vector<uint32_t> BlockSparseAttentionProviderImpl<write>::inout_inputs(const NodeView& view) const {
+    if constexpr (write) {
+        // key_cache / value_cache: the inputs of cache_write_stage() declared ArgKind::INOUT.
+        const auto c = get_config<write>(view);
+        return c.multisource ? std::vector<uint32_t>{1, 2} : std::vector<uint32_t>{};
+    }
+    return {};
+}
+
+template <bool write>
 std::vector<StageSpec> BlockSparseAttentionProviderImpl<write>::make_stages(const NodeView& view) const {
     const auto c = get_config<write>(view);
     const auto g = get_geometry(view, c);

@@ -35,10 +35,11 @@ def parse_value(raw: str):
 EMPTY_OPS = {"ops:", "ops: []"}
 
 # Every key an op entry may carry: the required ones plus the optional ones the checkers read (`gpu_provider` here and
-# in the GPU check below, `dev_api` in check_exports.py). `status` and `gpu_passes` are documentation: an unknown key is
+# in the GPU check below, `dev_api` in check_exports.py). `status`, `gpu_passes` and `legacy_aliases` (the legacy IR versions
+# read through create_from_legacy) are documentation: an unknown key is
 # silently ignored by every checker, so it is reported as a typo instead.
 REQUIRED_KEYS = ("type", "ve", "base", "min_ov", "devices", "header", "source", "spec", "tests")
-OPTIONAL_KEYS = ("gpu_provider", "dev_api", "status", "gpu_passes")
+OPTIONAL_KEYS = ("gpu_provider", "dev_api", "status", "gpu_passes", "legacy_aliases")
 
 
 def parse_ops(path: Path) -> list:
@@ -110,13 +111,15 @@ def check_op(op: dict) -> list:
         err("not registered with ov::OpExtension in src/extension_entry.cpp")
 
     if "GPU" in op["devices"]:
+        # The binder itself or the ve<N> registrations header it delegates to.
         binder_rel = "src/gpu/binder/gpu_runtime_kernel_extension.cpp"
-        binder_path = EXT_DIR / binder_rel
+        registrations_rel = f"src/gpu/ve{op['ve']}/registrations.hpp"
         registered = re.compile(rf"\b{re.escape(name)}::get_type_info_static\s*\(\)")
-        if not binder_path.is_file():
+        candidates = [EXT_DIR / rel for rel in (binder_rel, registrations_rel) if (EXT_DIR / rel).is_file()]
+        if not candidates:
             err(f"missing file {binder_rel}")
-        elif not registered.search(binder_path.read_text(encoding="utf-8")):
-            err(f"GPU provider is not registered: {binder_rel} does not use {name}::get_type_info_static()")
+        elif not any(registered.search(p.read_text(encoding="utf-8")) for p in candidates):
+            err(f"GPU provider is not registered: {binder_rel} / {registrations_rel} do not use {name}::get_type_info_static()")
 
     tests = "".join((EXT_DIR / t).read_text(encoding="utf-8") for t in op["tests"])
     if name not in tests:

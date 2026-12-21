@@ -9,7 +9,7 @@
  * A runtime extension exposes an ov::KernelProviderExtension with target device "GPU" whose
  * query_interface() answers two orthogonal capability interfaces, each independently optional:
  *  - query_interface(kGpuKernelBinderV1Id) returns an IGpuKernelBinder_v1 registering kernel providers
- *    (IGpuKernelProvider): multi-stage OpenCL kernels for an operation type;
+ *    (IGpuKernelProvider): multi-stage OpenCL / CM kernels for an operation type;
  *  - query_interface(kGpuPassBinderV1Id) returns an IGpuPassBinder_v1 registering plugin-side transformations
  *    (IGpuPassRegistry): passes injected into the GPU transformation pipeline.
  * An extension must provide at least one of them. The version of an interface is carried by its id string only,
@@ -236,8 +236,8 @@ struct BufferSpec {
     ov::element::Type type = ov::element::f32;
 };
 
-/// @brief Kernel language: OpenCL C sources compiled at runtime.
-enum class KernelLanguage : uint8_t { OCL = 0 };
+/// @brief Kernel language: OpenCL C or C-for-Metal (CM) sources compiled at runtime. CM needs a device and driver with CM JIT support.
+enum class KernelLanguage : uint8_t { OCL = 0, CM = 1 };
 
 /// @brief One kernel (stage) of an operation implementation.
 struct StageSpec {
