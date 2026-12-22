@@ -62,17 +62,23 @@ std::string layer_type_name_ID(const std::shared_ptr<ov::Node>& op) {
 }
 
 
-ProgramBuilder::ProgramBuilder(std::shared_ptr<ov::Model> model, cldnn::engine& engine, const ExecutionConfig& config, ov::internal::WeightSharingCtxPtr weight_sharing_ctx) :
-    ProgramBuilder(model, engine, config, nullptr, nullptr, false, weight_sharing_ctx) {
+ProgramBuilder::ProgramBuilder(std::shared_ptr<ov::Model> model,
+                               cldnn::engine& engine,
+                               const ExecutionConfig& config,
+                               ov::internal::WeightSharingCtxPtr weight_sharing_ctx,
+                               ExtensionContext ext_ctx) :
+    ProgramBuilder(model, engine, config, nullptr, nullptr, false, weight_sharing_ctx, std::move(ext_ctx)) {
 }
 
 ProgramBuilder::ProgramBuilder(std::shared_ptr<ov::Model> model, cldnn::engine& engine, const ExecutionConfig& config,
                                std::shared_ptr<ov::threading::IStreamsExecutor> task_executor,
                                std::shared_ptr<cldnn::ICompilationContext> compilation_context,
                                bool is_inner_program,
-                               ov::internal::WeightSharingCtxPtr weight_sharing_ctx)
+                               ov::internal::WeightSharingCtxPtr weight_sharing_ctx,
+                               ExtensionContext ext_ctx)
     : m_model(model)
     , m_config(config)
+    , m_ext_ctx(std::move(ext_ctx))
     , m_engine(engine)
     , queryMode(false)
     , m_task_executor(task_executor)
@@ -130,8 +136,9 @@ ProgramBuilder::ProgramBuilder(std::shared_ptr<ov::Model> model, cldnn::engine& 
     m_program = build(ops, is_inner_program);
 }
 
-ProgramBuilder::ProgramBuilder(cldnn::engine& engine, const ExecutionConfig& config)
+ProgramBuilder::ProgramBuilder(cldnn::engine& engine, const ExecutionConfig& config, ExtensionContext ext_ctx)
         : m_config(config)
+        , m_ext_ctx(std::move(ext_ctx))
         , m_engine(engine)
         , queryMode(false) {
     m_task_executor = cldnn::program::make_task_executor(m_config);
@@ -184,7 +191,8 @@ std::shared_ptr<cldnn::program> ProgramBuilder::build(const std::vector<std::sha
                                                 get_compilation_context(),
                                                 false,
                                                 false,
-                                                is_inner_program);
+                                                is_inner_program,
+                                                m_ext_ctx);
     } catch (std::exception& e) {
         OPENVINO_ASSERT(false, "[GPU] ProgramBuilder build failed!\n", e.what());
     }
@@ -234,7 +242,7 @@ void ProgramBuilder::CreateSingleLayerPrimitive(const std::shared_ptr<ov::Node>&
         return;
     }
 
-    const auto& ext_registry = m_config.get_extension_registry();
+    const auto& ext_registry = m_ext_ctx.registry;
     bool is_created = false;
     const ov::NodeTypeInfo* op_type_info = &op->get_type_info();
     while (op_type_info != nullptr) {
@@ -267,6 +275,9 @@ void ProgramBuilder::CreateSingleLayerPrimitive(const std::shared_ptr<ov::Node>&
         // built-in factory (extension-defined operations). A provider registered for an OpenVINO operation type is never
         // reached; such an operation has to be rewritten into an extension operation by a plugin pass instead.
         if (ext_registry) {
+            if (const auto conflict = ext_registry->conflict_error(op->get_type_info()); !conflict.empty()) {
+                OPENVINO_THROW("Operation: ", op->get_friendly_name(), " of type ", op->get_type_name(), ": ", conflict);
+            }
             if (auto provider = ext_registry->find_provider(op->get_type_info())) {
                 CreateExternalOp(*this, op, provider);
                 return;
@@ -279,9 +290,9 @@ void ProgramBuilder::CreateSingleLayerPrimitive(const std::shared_ptr<ov::Node>&
                        "(",
                        op->get_type_info().version_id,
                        ") is not supported",
-                       (m_config.get_extension_registry_error().empty()
+                       (m_ext_ctx.error.empty()
                             ? std::string{}
-                            : " (runtime extension binding failed: " + m_config.get_extension_registry_error() + ")"));
+                            : " (runtime extension binding failed: " + m_ext_ctx.error + ")"));
     }
 }
 
@@ -311,10 +322,8 @@ std::vector<cldnn::input_info> ProgramBuilder::GetInputInfo(const std::shared_pt
 
         // Runtime extension operations always maintain the output port index. query_model finalizes the configuration
         // before the plugin passes run, so an operation created by an extension pass is not known to it yet.
-        if (const auto& registry = m_config.get_extension_registry()) {
-            if (registry->find_provider(prevOp->get_type_info())) {
-                is_legacy_multiple_outputs = false;
-            }
+        if (m_ext_ctx.registry && m_ext_ctx.registry->find_provider(prevOp->get_type_info())) {
+            is_legacy_multiple_outputs = false;
         }
 
         if (prevOp->get_output_size() > 1 && is_legacy_multiple_outputs) {

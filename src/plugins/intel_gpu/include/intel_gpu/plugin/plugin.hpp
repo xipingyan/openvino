@@ -31,9 +31,9 @@ private:
     mutable std::shared_ptr<const GpuExtensionRegistry> m_extension_registry;
     // Why the last snapshot attempt failed (empty if binding succeeded or nothing is loaded).
     mutable std::string m_extension_registry_error;
-    /// @brief Returns the registry snapshot and, through `error`, the reason the snapshot is incomplete (empty on
-    /// success); both are read under the same lock.
-    std::shared_ptr<const GpuExtensionRegistry> get_extension_registry(std::string* error = nullptr) const;
+    /// @brief Returns the registry snapshot together with the reason it is incomplete (empty on success); both are read
+    /// under the same lock, so they always describe the same binding attempt.
+    ExtensionContext get_extension_context() const;
     ExecutionConfig get_config_for_device(const std::string& device_id) const;
 
     std::map<std::string, std::shared_ptr<RemoteContextImpl>> get_default_contexts() const;
@@ -43,8 +43,12 @@ private:
 
     static std::shared_ptr<ov::Model> clone_and_transform_model(const std::shared_ptr<const ov::Model>& model,
                                                                 ExecutionConfig& config,
-                                                                const std::shared_ptr<RemoteContextImpl>& context);
-    static void transform_model(std::shared_ptr<ov::Model>& model, const ExecutionConfig& config, const std::shared_ptr<RemoteContextImpl>& context);
+                                                                const std::shared_ptr<RemoteContextImpl>& context,
+                                                                const ExtensionContext& ext_ctx);
+    static void transform_model(std::shared_ptr<ov::Model>& model,
+                                const ExecutionConfig& config,
+                                const std::shared_ptr<RemoteContextImpl>& context,
+                                const ExtensionContext& ext_ctx);
     static void register_primitives();
     static bool is_weightless_cache_attributes_set(const std::shared_ptr<const ov::Model>& model);
     static void set_weightless_cache_attributes(const std::shared_ptr<const ov::Model>& model);

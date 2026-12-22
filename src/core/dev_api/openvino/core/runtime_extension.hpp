@@ -48,7 +48,6 @@ const char* runtime_extension_static_name(const char (&value)[N]) noexcept {
  *
  * @param ext_name         Static string with the extension library name (a string literal or a `const char*`).
  * @param ext_version      Static string with the extension library version.
- * @param capabilities     OV_EXT_CAP_* bitmap of the library, e.g. `OV_EXT_CAP_OPS | OV_EXT_CAP_GPU_PASSES`.
  * @param make_fn          Function returning std::vector<ov::Extension::Ptr>; called once, in phase 2 only.
  *
  * Usage:
@@ -57,10 +56,10 @@ const char* runtime_extension_static_name(const char (&value)[N]) noexcept {
  *     return {std::make_shared<ov::OpExtension<MyOp>>(), std::make_shared<MyKernelProvider>()};
  * }
  *
- * OPENVINO_RUNTIME_EXTENSION_ENTRY("my_extension", "1.0.0", OV_EXT_CAP_OPS | OV_EXT_CAP_GPU_KERNELS, make_extensions)
+ * OPENVINO_RUNTIME_EXTENSION_ENTRY("my_extension", "1.0.0", make_extensions)
  * @endcode
  */
-#define OPENVINO_RUNTIME_EXTENSION_ENTRY(ext_name, ext_version, capabilities, make_fn)                             \
+#define OPENVINO_RUNTIME_EXTENSION_ENTRY(ext_name, ext_version, make_fn)                                             \
     extern "C" {                                                                                                       \
     static void* ov_detail_runtime_ext_get(void* payload, size_t index) noexcept {                                     \
         if (!payload) {                                                                                                \
@@ -103,7 +102,7 @@ const char* runtime_extension_static_name(const char (&value)[N]) noexcept {
         }                                                                                                              \
         info->toolchain_abi_flags = ov_runtime_extension_current_toolchain_flags();                                    \
         info->compiler_id = ov_runtime_extension_current_compiler_id();                                                \
-        info->capability_flags = static_cast<uint32_t>(capabilities);                                                  \
+        info->reserved0 = 0u;                                                                                          \
         info->reserved = 0u;                                                                                           \
         info->extension_name = ::ov::detail::runtime_extension_static_name(ext_name);                                  \
         info->extension_version = ::ov::detail::runtime_extension_static_name(ext_version);                            \

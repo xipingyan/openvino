@@ -103,7 +103,7 @@ void propagate_constants::run(program& p) {
     }
     // Get OneDNN impls from the main program and propagate them to the internal program
     auto onednn_impls = p.get_layout_optimizer().get_all_onednn_impls_optimization_attribute();
-    auto&& to_replace = calculate(p.get_engine(), p.get_config(), p.get_task_executor(), onednn_impls);
+    auto&& to_replace = calculate(p.get_engine(), p.get_config(), p.get_extension_context(), p.get_task_executor(), onednn_impls);
 
     // remove all nodes which are no longer relevant, i.e. nodes which:
     // 1. are constants, and
@@ -238,6 +238,7 @@ using cache_tuple = std::tuple<std::shared_ptr<weightless_cache_manager>, std::s
 
 std::list<std::tuple<primitive_id, memory::ptr, cache_tuple>> propagate_constants::calculate(engine& engine,
                                                                                              const ExecutionConfig& config,
+                                                                                             const ov::intel_gpu::ExtensionContext& ext_ctx,
                                                                                              std::shared_ptr<ov::threading::IStreamsExecutor> task_executor,
                                                                                              const std::map<primitive_type_id, bool>& onednn_impls) {
     if (!has_non_trivial_constants) {
@@ -248,7 +249,7 @@ std::list<std::tuple<primitive_id, memory::ptr, cache_tuple>> propagate_constant
     cf_config.set_property(ov::intel_gpu::optimize_data(false));
     cf_config.set_property(ov::intel_gpu::custom_outputs(const_outputs));
     cf_config.finalize(engine);
-    auto prog = program::build_program(engine, nodes, cf_config, task_executor, true, onednn_impls);
+    auto prog = program::build_program(engine, nodes, cf_config, task_executor, true, onednn_impls, ext_ctx);
     network::ptr net = network::allocate_network(engine, prog, true, true);
     std::map<primitive_id, cache_tuple> weightless_cache_map;
     for (auto& cin : const_inputs) {

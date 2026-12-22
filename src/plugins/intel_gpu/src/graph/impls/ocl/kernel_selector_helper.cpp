@@ -69,8 +69,8 @@ kernel_selector::dev_type get_device_type(cldnn::device_type type) {
 namespace cldnn {
 
 namespace {
-// Result per device for a successful probe: probing never changes the outcome, so it is done once per process and the
-// hot callers only pay the lookup. Failures are not cached (they may depend on the driver being fixed at run time).
+// Result per device, successful or not: probing never changes the outcome, so it is done once per process and the
+// hot callers only pay the lookup. A failed probe is cached too, so it is not retried within the process.
 // Concurrent probes on the same device repeat the work instead of holding a global lock.
 std::mutex& cm_jit_support_cache_mutex() {
     static std::mutex m;

@@ -163,10 +163,12 @@ program::program(engine& engine_ref,
                  std::shared_ptr<ICompilationContext> compilation_context,
                  bool is_internal,
                  bool no_optimizations,
-                 bool is_body_program)
+                 bool is_body_program,
+                 ov::intel_gpu::ExtensionContext ext_ctx)
     : _engine(engine_ref),
       _stream(_engine.create_stream(config)),
       _config(config),
+      _ext_ctx(std::move(ext_ctx)),
       _task_executor(std::move(task_executor)),
       processing_order(),
       is_internal(is_internal),
@@ -213,10 +215,12 @@ program::program(engine& engine_ref,
                  const ExecutionConfig& config,
                  std::shared_ptr<ov::threading::IStreamsExecutor> task_executor,
                  bool is_internal,
-                 std::optional<std::map<primitive_type_id, bool>> onednn_impls)
+                 std::optional<std::map<primitive_type_id, bool>> onednn_impls,
+                 ov::intel_gpu::ExtensionContext ext_ctx)
     : _engine(engine_ref),
       _stream(_engine.create_stream(config)),
       _config(config),
+      _ext_ctx(std::move(ext_ctx)),
       _task_executor(std::move(task_executor)),
       processing_order(),
       is_internal(is_internal),
@@ -230,10 +234,11 @@ program::program(engine& engine_ref,
     build_program(is_internal);
 }
 
-program::program(engine& engine, const ExecutionConfig& config)
+program::program(engine& engine, const ExecutionConfig& config, ov::intel_gpu::ExtensionContext ext_ctx)
     : _engine(engine),
       _stream(_engine.create_stream({})),
       _config(config),
+      _ext_ctx(std::move(ext_ctx)),
       processing_order() {
     init_primitives();
     _config.finalize(_engine);
@@ -247,7 +252,7 @@ program::~program() = default;
 
 void program::update_cm_jit_support() {
     _cm_jit_supported =
-        _config.get_extension_registry() != nullptr && _config.get_use_cm() && check_cm_jit_support(_engine, _config);
+        _ext_ctx.registry != nullptr && _config.get_use_cm() && check_cm_jit_support(_engine, _config);
 }
 
 void program::init_program() {
@@ -302,8 +307,9 @@ program::ptr program::build_program(engine& engine,
                                     std::shared_ptr<ov::threading::IStreamsExecutor> task_executor,
                                     bool is_internal,
                                     bool no_optimizations,
-                                    bool is_body_program) {
-    return std::make_shared<program>(engine, topology, config, task_executor, nullptr, is_internal, no_optimizations, is_body_program);
+                                    bool is_body_program,
+                                    ov::intel_gpu::ExtensionContext ext_ctx) {
+    return std::make_shared<program>(engine, topology, config, task_executor, nullptr, is_internal, no_optimizations, is_body_program, std::move(ext_ctx));
 }
 
 program::ptr program::build_program(engine& engine,
@@ -313,8 +319,17 @@ program::ptr program::build_program(engine& engine,
                                     std::shared_ptr<ICompilationContext> compilation_context,
                                     bool is_internal,
                                     bool no_optimizations,
-                                    bool is_body_program) {
-    return std::make_shared<program>(engine, topology, config, task_executor, compilation_context, is_internal, no_optimizations, is_body_program);
+                                    bool is_body_program,
+                                    ov::intel_gpu::ExtensionContext ext_ctx) {
+    return std::make_shared<program>(engine,
+                                     topology,
+                                     config,
+                                     task_executor,
+                                     compilation_context,
+                                     is_internal,
+                                     no_optimizations,
+                                     is_body_program,
+                                     std::move(ext_ctx));
 }
 
 program::ptr program::build_program(engine& engine,
@@ -322,8 +337,9 @@ program::ptr program::build_program(engine& engine,
                                     const ExecutionConfig& config,
                                     bool is_internal,
                                     bool no_optimizations,
-                                    bool is_body_program) {
-    return std::make_shared<program>(engine, topology, config, nullptr, nullptr, is_internal, no_optimizations, is_body_program);
+                                    bool is_body_program,
+                                    ov::intel_gpu::ExtensionContext ext_ctx) {
+    return std::make_shared<program>(engine, topology, config, nullptr, nullptr, is_internal, no_optimizations, is_body_program, std::move(ext_ctx));
 }
 
 program::ptr program::build_program(engine& engine,
@@ -331,8 +347,9 @@ program::ptr program::build_program(engine& engine,
                                     const ExecutionConfig& config,
                                     std::shared_ptr<ov::threading::IStreamsExecutor> task_executor,
                                     bool is_internal,
-                                    std::optional<std::map<primitive_type_id, bool>> onednn_impls) {
-    return std::make_shared<program>(engine, nodes, config, task_executor, is_internal, std::move(onednn_impls));
+                                    std::optional<std::map<primitive_type_id, bool>> onednn_impls,
+                                    ov::intel_gpu::ExtensionContext ext_ctx) {
+    return std::make_shared<program>(engine, nodes, config, task_executor, is_internal, std::move(onednn_impls), std::move(ext_ctx));
 }
 
 program_node& program::get_node(primitive_id const& id) {
@@ -612,6 +629,9 @@ void program::pre_optimize_graph(bool is_internal) {
         apply_opt_pass<prepare_buffer_fusing>();
     }
 
+    // runtime extension kernels read and write dense arrays: copy padded inputs / outputs through reorders
+    apply_opt_pass<legalize_dense_io>();
+
     // check if there exists some layout incompatibilities and add an reorder node if required
     apply_opt_pass<add_required_reorders>();
 
@@ -888,14 +908,10 @@ void program::apply_needed_padding(program_node& node, program_node& prev_node, 
         return;
     }
 
-    // Special handling for input nodes and for nodes that only write dense outputs (runtime extension kernels).
-    if (prev_node.is_type<input_layout>() || prev_node.is_type<mutable_data>() || prev_node.requires_dense_io()) {
-        // The node may have several outputs: the reorder must read the output port the node is connected to
-        const auto port = static_cast<size_t>(node.get_dependency_with_port(0).second);
-        target_layout = prev_node.get_output_layout(false, port);
+    // Special handling for input nodes
+    if (prev_node.is_type<input_layout>() || prev_node.is_type<mutable_data>()) {
         target_layout.data_padding = needed_padding;
-
-        auto r_prim = std::make_shared<reorder>("reorder_input_" + node.id(), input_info(prev_node.id(), port), target_layout);
+        auto r_prim = std::make_shared<reorder>("reorder_input_" + node.id(), prev_node.id(), target_layout);
         add_intermediate(r_prim, node, 0);
         get_or_create(r_prim).recalc_output_layouts(false);
         return;
@@ -2096,12 +2112,6 @@ void program::load(cldnn::BinaryInputBuffer& ib,
                    std::shared_ptr<ov::intel_gpu::GpuWeightlessCacheMap> cache_attr_map) {
     init_program();
 
-    // Programs nested into this one (If / Loop bodies) are created with the configuration of the outermost program.
-    const bool is_outermost = ib.get_program_config() == nullptr;
-    if (is_outermost) {
-        ib.set_program_config(&_config);
-    }
-
     std::shared_ptr<WeightsMemory> weights_memory = nullptr;
     std::string weights_path = _config.get_weights_path();
     if (_config.get_enable_weightless()) {
@@ -2351,9 +2361,5 @@ void program::load(cldnn::BinaryInputBuffer& ib,
         if (const auto pad = ov::util::align_padding_size(dev_info.cacheline_size.value_or(0), ib.get_offset()); pad > 0) {
             ib.seek_current_ptr(pad);
         }
-    }
-
-    if (is_outermost) {
-        ib.set_program_config(nullptr);
     }
 }

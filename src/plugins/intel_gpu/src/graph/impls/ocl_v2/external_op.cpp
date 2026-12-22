@@ -151,13 +151,14 @@ public:
     [[nodiscard]] KernelData get_kernel_data(const RuntimeParams& params) const override {
         OPENVINO_ASSERT(m_spec.has_value(), "[GPU] external_op: stage specification is not available");
         const auto& spec = *m_spec;
-        OPENVINO_ASSERT(spec.language == gpu_ext::KernelLanguage::OCL,
+        OPENVINO_ASSERT(spec.language == gpu_ext::KernelLanguage::OCL || spec.language == gpu_ext::KernelLanguage::CM,
                         "[GPU] external_op ",
                         m_ctx->provider_id,
                         ": stage '",
                         spec.name,
                         "' uses an unsupported kernel language ",
                         static_cast<uint32_t>(spec.language));
+        const bool is_cm = spec.language == gpu_ext::KernelLanguage::CM;
 
         const std::string entry_point = "ext_" + sanitize(m_ctx->provider_id) + "_" + sanitize(spec.name) + "_s" + std::to_string(m_stage_idx) + "_" +
                                         std::to_string(params.hash()) + (params.is_dynamic() ? "__sa" : "");
@@ -177,11 +178,15 @@ public:
 
         KernelData kd;
         kd.code = std::make_shared<KernelString>();
-        kd.code->language = KernelLanguage::OCLC_V2;
+        kd.code->language = is_cm ? KernelLanguage::CM : KernelLanguage::OCLC_V2;
         kd.code->entry_point = entry_point;
         kd.code->jit = "";
         kd.code->undefs = "";
         kd.code->options = spec.build_options;
+        // The plugin is the single source of truth for the CM front-end switch: providers do not have to pass it.
+        if (is_cm && kd.code->options.find("-cmc") == std::string::npos) {
+            kd.code->options += " -cmc";
+        }
         // Extension sources may define helper functions with arbitrary names: compile each stage as a separate program
         kd.code->batch_compilation = false;
         kd.code->has_microkernels = false;
@@ -276,6 +281,13 @@ public:
             }
         }
         return copy;
+    }
+
+    cldnn::event::ptr execute(const std::vector<cldnn::event::ptr>& events, cldnn::primitive_inst& instance) override {
+        // An aliased output that does not share the memory of its input is initialized here, before the first stage:
+        // the kernels then update it in place, and never touch the memory of the input.
+        static_cast<const cldnn::external_op_inst&>(instance).copy_unshared_aliases(events);
+        return PrimitiveImplOCL::execute(events, instance);
     }
 
     void save(cldnn::BinaryOutputBuffer& ob) const override {
@@ -470,6 +482,18 @@ std::unique_ptr<primitive_impl> ExternalOpImpl::create_impl(const program_node& 
                         ": stage names must be non-empty and unique, got '",
                         spec.name,
                         "'");
+    }
+    for (const auto& spec : specs) {
+        OPENVINO_ASSERT(spec.language != gpu_ext::KernelLanguage::CM || (ctx->caps.use_cm && ctx->caps.cm_jit_supported),
+                        "[GPU] external_op ",
+                        ctx->provider_id,
+                        ": stage '",
+                        spec.name,
+                        "' uses KernelLanguage::CM, but CM is not available on this device (use_cm=",
+                        ctx->caps.use_cm,
+                        ", cm_jit_supported=",
+                        ctx->caps.cm_jit_supported,
+                        ")");
     }
     // The in-place writes are only routed to the caller for the inputs declared by inout_inputs() (the declaration is
     // fixed at compilation, the bindings are created here): an undeclared binding would write a buffer nobody reads.

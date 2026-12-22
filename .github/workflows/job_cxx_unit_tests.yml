@@ -297,7 +297,7 @@ jobs:
       # git (purity, public API diff, version-script link) stay in the build. A build without
       # ENABLE_OV_RUNTIME_EXTENSION has no such directory and the step is skipped.
       - name: Runtime extension tests
-        if: ${{ runner.os == 'Linux' && hashFiles('install/tests/tests') != '' }}
+        if: ${{ runner.os == 'Linux' && hashFiles('install/tests/tests/CTestTestfile.cmake') != '' }}
         working-directory: ${{ env.INSTALL_TEST_DIR }}/tests
         run: |
           ${{ env.SOURCE_COMMAND }} ${{ env.SETUPVARS }}

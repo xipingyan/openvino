@@ -288,13 +288,10 @@ public:
     // keeps its position in the virtual table.
 
     /**
-     * @brief Returns extensions registered in the core that target the given device.
-     * Only ov::KernelProviderExtension objects whose target device equals `device_name` exactly (no device index
-     * normalization, e.g. "GPU.1" does NOT match "GPU") are returned. Returned pointers keep the owning library alive.
-     * @param device_name Device name
-     * @return Matching extensions (possibly wrapped into ov::detail::SOExtension)
+     * @brief Returns a copy of all extensions registered in the core and in its plugins. Returned pointers keep the
+     * owning library alive; a plugin selects the extensions it understands by their type.
      */
-    virtual std::vector<ov::Extension::Ptr> get_extensions_for_device(const std::string& device_name) const;
+    virtual std::vector<ov::Extension::Ptr> get_extensions_copy() const;
 
     /**
      * @brief Returns a monotonically increasing counter that changes whenever extensions are added to the core.

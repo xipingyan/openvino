@@ -73,6 +73,7 @@ set(GPU_GRAPH_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/graph_optimizer/fuse_primitives_with_layout.cpp
     ${CMAKE_CURRENT_LIST_DIR}/graph_optimizer/graph_initializations.cpp
     ${CMAKE_CURRENT_LIST_DIR}/graph_optimizer/handle_reshape.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/graph_optimizer/legalize_dense_io.cpp
     ${CMAKE_CURRENT_LIST_DIR}/graph_optimizer/mark_nodes.cpp
     ${CMAKE_CURRENT_LIST_DIR}/graph_optimizer/mark_runtime_skippable_nodes.cpp
     ${CMAKE_CURRENT_LIST_DIR}/graph_optimizer/mark_shape_of_subgraphs.cpp

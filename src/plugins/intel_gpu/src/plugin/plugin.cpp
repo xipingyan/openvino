@@ -82,6 +82,22 @@ ov::internal::WeightSharingCtxPtr extract_weight_sharing_context(ov::AnyMap& con
     return ctx;
 }
 
+// Fails fast when the final config (defaults + user properties) requests extension passes but the runtime extensions
+// could not be bound. Compilations that do not request extension passes are unaffected by a broken extension.
+void validate_extension_registry(const ExecutionConfig& config, const ExtensionContext& ext_ctx) {
+    if (config.get_enable_runtime_extension_passes() && !ext_ctx.error.empty()) {
+        OPENVINO_THROW("[GPU] Runtime extension passes are enabled (ENABLE_RUNTIME_EXTENSION_PASSES) but binding failed: ",
+                       ext_ctx.error);
+    }
+}
+
+// Operations served by a runtime extension kernel provider always need the new shape inference.
+void allow_new_shape_infer_for_extension_ops(ExecutionConfig& config, const ov::Model& model, const ExtensionContext& ext_ctx) {
+    if (model_has_extension_op(model, ext_ctx)) {
+        config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    }
+}
+
 }  // namespace
 
 #define FACTORY_DECLARATION(op_version, op_name) \
@@ -162,9 +178,12 @@ void Plugin::create_weightless_cache_attributes(const std::shared_ptr<const ov::
     config.set_property(ov::intel_gpu::weightless_attr(cache_attr_map));
 }
 
-void Plugin::transform_model(std::shared_ptr<ov::Model>& model, const ExecutionConfig& config, const std::shared_ptr<RemoteContextImpl>& context) {
+void Plugin::transform_model(std::shared_ptr<ov::Model>& model,
+                             const ExecutionConfig& config,
+                             const std::shared_ptr<RemoteContextImpl>& context,
+                             const ExtensionContext& ext_ctx) {
     OV_ITT_SCOPED_TASK(itt::domains::intel_gpu_plugin, "Plugin::transform_model");
-    TransformationsPipeline transformations(config, context);
+    TransformationsPipeline transformations(config, context, ext_ctx);
 
     auto start = Time::now();
     transformations.apply(model);
@@ -173,7 +192,8 @@ void Plugin::transform_model(std::shared_ptr<ov::Model>& model, const ExecutionC
 
 std::shared_ptr<ov::Model> Plugin::clone_and_transform_model(const std::shared_ptr<const ov::Model>& model,
                                                              ExecutionConfig& config,
-                                                             const std::shared_ptr<RemoteContextImpl>& context) {
+                                                             const std::shared_ptr<RemoteContextImpl>& context,
+                                                             const ExtensionContext& ext_ctx) {
     OV_ITT_SCOPED_TASK(itt::domains::intel_gpu_plugin, "Plugin::clone_and_transform_model");
     GPU_DEBUG_DEFINE_MEM_LOGGER("Plugin::clone_and_transform_model");
 
@@ -218,7 +238,7 @@ std::shared_ptr<ov::Model> Plugin::clone_and_transform_model(const std::shared_p
             set_weightless_cache_attributes(cloned_model);
         }
     }
-    transform_model(cloned_model, config_copy, context);
+    transform_model(cloned_model, config_copy, context, ext_ctx);
 
     // Transformations for some reason may drop output tensor names, so here we copy those from the original model
     auto new_results = cloned_model->get_results();
@@ -290,44 +310,29 @@ Plugin::Plugin() {
     m_compiled_model_runtime_properties["OV_VERSION"] = ov_version.buildNumber;
 }
 
-std::shared_ptr<const GpuExtensionRegistry> Plugin::get_extension_registry(std::string* error) const {
+ExtensionContext Plugin::get_extension_context() const {
     auto core = get_core();
     if (!core) {
-        if (error != nullptr) {
-            error->clear();
-        }
-        return nullptr;
+        return {};
     }
     std::lock_guard<std::mutex> lock(m_extension_registry_mutex);
     const auto epoch = core->get_extensions_epoch();
     if (epoch != m_extension_registry_epoch) {
-        // The device name is the literal the C ABI handshake reports; Core does not normalize it.
         m_extension_registry_error.clear();
-        m_extension_registry = GpuExtensionRegistry::create(core->get_extensions_for_device("GPU"), &m_extension_registry_error);
+        m_extension_registry = GpuExtensionRegistry::create(core->get_extensions_copy(), &m_extension_registry_error);
         if (!m_extension_registry_error.empty()) {
             OPENVINO_WARN("[GPU] Runtime extension binding failed: ", m_extension_registry_error);
         }
         m_extension_registry_epoch = epoch;
     }
-    // Reported under the same lock as the snapshot, so the two always describe the same binding attempt.
-    if (error != nullptr) {
-        *error = m_extension_registry_error;
-    }
-    return m_extension_registry;
+    // Copied under the same lock as the snapshot, so the two always describe the same binding attempt. A runtime
+    // extension that cannot be bound does not fail this call (the binding failure is logged via OPENVINO_WARN once per
+    // epoch); callers check validate_extension_registry() once the user properties are applied.
+    return {m_extension_registry, m_extension_registry_error};
 }
 
 ExecutionConfig Plugin::get_config_for_device(const std::string& device_id) const {
-    ExecutionConfig config = m_configs_map.at(device_id);
-    std::string extension_registry_error;
-    config.set_extension_registry(get_extension_registry(&extension_registry_error));
-    // A runtime extension that cannot be bound does not fail compilations that do not request extension passes
-    // (the binding failure is logged via OPENVINO_WARN once per epoch); compilations that enable extension passes
-    // fail fast here.
-    if (config.get_enable_runtime_extension_passes()) {
-        OPENVINO_ASSERT(extension_registry_error.empty(), "[GPU] ", extension_registry_error);
-    }
-    config.set_extension_registry_error(std::move(extension_registry_error));
-    return config;
+    return m_configs_map.at(device_id);
 }
 
 std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<const ov::Model>& model, const ov::AnyMap& orig_config) const {
@@ -339,12 +344,15 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
     OPENVINO_ASSERT(m_configs_map.find(device_id) != m_configs_map.end(), "[GPU] compile_model: Couldn't find config for GPU with id ", device_id);
 
     ExecutionConfig config = get_config_for_device(device_id);
+    const auto ext_ctx = get_extension_context();
     auto user_config = orig_config;
     auto weight_sharing_context = extract_weight_sharing_context(user_config);
     config.set_user_property(user_config, OptionVisibility::RELEASE);
+    validate_extension_registry(config, ext_ctx);
 
-    auto transformed_model = clone_and_transform_model(model, config, context);
+    auto transformed_model = clone_and_transform_model(model, config, context, ext_ctx);
 
+    allow_new_shape_infer_for_extension_ops(config, *transformed_model, ext_ctx);
     config.finalize(context.get(), transformed_model.get());
 
     if (config.get_offload_ratio() > 0) {
@@ -355,7 +363,7 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
 
     {
         OV_ITT_SCOPED_TASK(itt::domains::intel_gpu_plugin, "Plugin::compile_model::CreateCompiledModel");
-        return std::make_shared<CompiledModel>(transformed_model, shared_from_this(), context, config, weight_sharing_context);
+        return std::make_shared<CompiledModel>(transformed_model, shared_from_this(), context, config, weight_sharing_context, ext_ctx);
     }
 }
 
@@ -371,12 +379,15 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
     OPENVINO_ASSERT(m_configs_map.find(device_id) != m_configs_map.end(), "[GPU] compile_model: Couldn't find config for GPU with id ", device_id);
 
     ExecutionConfig config = get_config_for_device(device_id);
+    const auto ext_ctx = get_extension_context();
     auto user_config = orig_config;
     auto weight_sharing_context = extract_weight_sharing_context(user_config);
     config.set_user_property(user_config, OptionVisibility::RELEASE);
+    validate_extension_registry(config, ext_ctx);
 
-    auto transformed_model = clone_and_transform_model(model, config, context_impl);
+    auto transformed_model = clone_and_transform_model(model, config, context_impl, ext_ctx);
 
+    allow_new_shape_infer_for_extension_ops(config, *transformed_model, ext_ctx);
     config.finalize(context_impl.get(), transformed_model.get());
 
     if (config.get_offload_ratio() > 0) {
@@ -386,7 +397,7 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
     }
 
 
-    return std::make_shared<CompiledModel>(transformed_model, shared_from_this(), context_impl, config, weight_sharing_context);
+    return std::make_shared<CompiledModel>(transformed_model, shared_from_this(), context_impl, config, weight_sharing_context, ext_ctx);
 }
 
 ov::SoPtr<ov::IRemoteContext> Plugin::create_context(const ov::AnyMap& remote_properties) const {
@@ -481,19 +492,22 @@ ov::SupportedOpsMap Plugin::query_model(const std::shared_ptr<const ov::Model>& 
     auto ctx = get_default_context(device_id);
 
     ExecutionConfig config = get_config_for_device(device_id);
+    const auto ext_ctx = get_extension_context();
     config.set_user_property(orig_config, OptionVisibility::RELEASE);
+    validate_extension_registry(config, ext_ctx);
+    allow_new_shape_infer_for_extension_ops(config, *model, ext_ctx);
     config.finalize(ctx.get(), model.get());
 
-    ProgramBuilder prog(ctx->get_engine(), config);
+    ProgramBuilder prog(ctx->get_engine(), config, ext_ctx);
 
     float query_model_ratio = config.get_query_model_ratio();
 
     auto supported = ov::get_supported_nodes(
         model,
-        [&config, &ctx](std::shared_ptr<ov::Model>& model) {
+        [&config, &ctx, &ext_ctx](std::shared_ptr<ov::Model>& model) {
             std::map<std::string, ov::PartialShape> shapes;
             std::map<std::string, std::pair<int64_t, int64_t>> batch_dim;
-            transform_model(model, config, ctx);
+            transform_model(model, config, ctx, ext_ctx);
         },
         [&prog](std::shared_ptr<ov::Node> node) {
             return prog.is_op_supported(node);
@@ -541,16 +555,19 @@ std::shared_ptr<ov::ICompiledModel> Plugin::import_model(std::istream& model,
     auto weight_sharing_context = extract_weight_sharing_context(_orig_config);
 
     ExecutionConfig config = get_config_for_device(device_id);
+    const auto ext_ctx = get_extension_context();
     config.set_user_property(_orig_config, OptionVisibility::RELEASE);
+    validate_extension_registry(config, ext_ctx);
     config.apply_weightless_options();
 
     ov::CacheMode cache_mode = config.get_cache_mode();
     ov::EncryptionCallbacks encryption_callbacks = config.get_cache_encryption_callbacks();
 
+    auto program_config = std::make_shared<const ExecutionConfig>(config);
     std::unique_ptr<cldnn::BinaryInputBuffer> ib_ptr =
         encryption_callbacks.decrypt
-            ? std::make_unique<cldnn::EncryptedBinaryInputBuffer>(model, context_impl->get_engine(), encryption_callbacks.decrypt)
-            : std::make_unique<cldnn::BinaryInputBuffer>(model, context_impl->get_engine(), g_current_tensor_base);
+            ? std::make_unique<cldnn::EncryptedBinaryInputBuffer>(model, context_impl->get_engine(), encryption_callbacks.decrypt, ext_ctx, program_config)
+            : std::make_unique<cldnn::BinaryInputBuffer>(model, context_impl->get_engine(), g_current_tensor_base, false, ext_ctx, program_config);
     auto& ib = *ib_ptr;
 
     ov::CacheMode loaded_cache_mode = ov::CacheMode::OPTIMIZE_SPEED;
@@ -581,7 +598,7 @@ std::shared_ptr<ov::ICompiledModel> Plugin::import_model(std::istream& model,
         }
     }
 
-    return std::make_shared<CompiledModel>(ib, shared_from_this(), context_impl, config, loaded_from_cache, weight_sharing_context);
+    return std::make_shared<CompiledModel>(ib, shared_from_this(), context_impl, config, loaded_from_cache, weight_sharing_context, ext_ctx);
 }
 
 std::shared_ptr<ov::ICompiledModel> Plugin::import_model(const ov::Tensor& model,
@@ -829,6 +846,16 @@ ov::Any Plugin::get_metric(const std::string& name, const ov::AnyMap& options) c
     if (name == ov::intel_gpu::runtime_type) {
         return decltype(ov::intel_gpu::runtime_type)::value_type {std::string(cldnn::get_runtime_cache_tag())};
     }
+    if (name == ov::intel_gpu::runtime_extension_pass_fingerprint) {
+        // Empty unless the extension passes are enabled (in the options or the device config) and the loaded runtime
+        // extensions provide some, so compilations without the passes keep their cache keys unchanged.
+        const auto enabled_it = options.find(ov::internal::enable_runtime_extension_passes.name());
+        const bool passes_enabled = enabled_it != options.end() ? enabled_it->second.as<bool>()
+                                                                : m_configs_map.at(iter->first).get_enable_runtime_extension_passes();
+        const auto registry = get_extension_context().registry;
+        return decltype(ov::intel_gpu::runtime_extension_pass_fingerprint)::value_type{
+            passes_enabled && registry ? registry->pass_fingerprint() : std::string{}};
+    }
     if (name == ov::intel_gpu::driver_version) {
         return decltype(ov::intel_gpu::driver_version)::value_type {device_info.driver_version};
     }
@@ -888,6 +915,7 @@ std::vector<ov::PropertyName> Plugin::get_caching_properties() {
         ov::PropertyName{ov::hint::kv_cache_precision.name(), PropertyMutability::RW},
         ov::PropertyName{ov::internal::enable_runtime_extension_passes.name(), PropertyMutability::RW},
         ov::PropertyName{ov::intel_gpu::runtime_type.name(), PropertyMutability::RO},
+        ov::PropertyName{ov::intel_gpu::runtime_extension_pass_fingerprint.name(), PropertyMutability::RO},
     };
 
     return caching_properties;
@@ -1057,6 +1085,8 @@ uint32_t Plugin::get_max_batch_size(const ov::AnyMap& options) const {
     // Initialize the context before use
     context->initialize();
 
+    const auto ext_ctx = get_extension_context();
+    allow_new_shape_infer_for_extension_ops(config, *model, ext_ctx);
     config.finalize(context.get(), model.get());
 
     size_t base_batch_size = 16; // empirically decided for DG1
@@ -1118,9 +1148,9 @@ uint32_t Plugin::get_max_batch_size(const ov::AnyMap& options) const {
             return static_cast<uint32_t>(max_batch_size);
         }
 
-        TransformationsPipeline transformations(config, context);
+        TransformationsPipeline transformations(config, context, ext_ctx);
         transformations.apply(cloned_model);
-        program = std::make_shared<ProgramBuilder>(cloned_model, engine, config);
+        program = std::make_shared<ProgramBuilder>(cloned_model, engine, config, nullptr, ext_ctx);
         std::pair<int64_t, int64_t> device_memory_usage = program->get_compiled_program()->get_estimated_device_mem_usage();
         if (device_memory_usage.first == static_cast<int64_t>(-1L) && device_memory_usage.second == static_cast<int64_t>(-1L)) {
             return static_cast<uint32_t>(max_batch_size);
@@ -1182,7 +1212,7 @@ uint32_t Plugin::get_optimal_batch_size(const ov::AnyMap& options) const {
 
     float L3_cache_size = static_cast<float>(device_info.max_global_cache_size);
     auto config = get_config_for_device(device_id);
-    auto cloned_model = clone_and_transform_model(model, config, context);
+    auto cloned_model = clone_and_transform_model(model, config, context, get_extension_context());
     ov::MemBandwidthPressure memPressure = ov::mem_bandwidth_pressure_tolerance(cloned_model, L3_cache_size);
     uint32_t batch = 1;
     if (memPressure.max_mem_tolerance != ov::MemBandwidthPressure::UNKNOWN) {

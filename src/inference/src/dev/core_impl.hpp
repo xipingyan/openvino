@@ -313,8 +313,6 @@ private:
 
     void add_extensions_unsafe(const std::vector<ov::Extension::Ptr>& extensions) const;
 
-    std::vector<ov::Extension::Ptr> get_extensions_copy() const;
-
 public:
     CoreImpl();
     ~CoreImpl() override = default;
@@ -387,7 +385,7 @@ public:
 
     void add_extension(const std::vector<ov::Extension::Ptr>& extensions);
 
-    std::vector<ov::Extension::Ptr> get_extensions_for_device(const std::string& device_name) const override;
+    std::vector<ov::Extension::Ptr> get_extensions_copy() const override;
 
     uint64_t get_extensions_epoch() const override;
 

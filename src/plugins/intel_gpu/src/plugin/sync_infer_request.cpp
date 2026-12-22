@@ -1204,24 +1204,28 @@ std::vector<cldnn::event::ptr> SyncInferRequest::prepare_input(const std::string
     // Inputs written in place by an extension kernel (INOUT) must be checked before anything is allocated, reallocated or
     // copied below: rejecting after create_or_share_device_tensor() would already have allocated the buffer that the
     // in-place write is lost in, and the plugin does not copy inputs back. Only a tensor the plugin can bind to the
-    // kernel without copying is accepted. The no-copy branches below carry the same check: it decides on the memory the
-    // plugin actually binds there (a device tensor that may be shared after the checks).
-    if (m_inout_inputs.count(internal_name) != 0) {
-        // Whether the tensor handed to this function reaches the kernel through a copy.
-        bool would_copy = is_temporary_repacked_input || convert_needed || is_generic_remote;
-        if (!is_generic_remote && !is_remote_tensor_impl) {
-            // Host / USM tensor bound directly only when it lands in USM host memory: any other allocation is copied.
-            const auto mem_type = engine.detect_usm_allocation_type(user_tensor->data());
-            if (is_usm_host_tensor) {
-                would_copy |= element_type == ::data_type_for_remote_tensor(element_type) &&
-                              usm_host_ptr->get_impl()->get_original_memory()->get_allocation_type() != cldnn::allocation_type::usm_host;
-            } else {
-                would_copy |= element_type != ::data_type_for_remote_tensor(element_type) || mem_type != cldnn::allocation_type::usm_host;
-            }
+    // kernel without copying is accepted. This is the single INOUT check of prepare_input().
+    auto is_copied_to_device = [&]() {
+        if (is_temporary_repacked_input || convert_needed || is_generic_remote) {
+            return true;
         }
-        if (would_copy) {
-            check_inout_input_is_not_copied(m_inout_inputs, internal_name);
+        if (is_remote_tensor_impl) {
+            return false;
         }
+        const bool same_type = element_type == ::data_type_for_remote_tensor(element_type);
+        if (usm_host_ptr) {
+            // A USM host tensor of this context is bound directly at line 1237; one from another context falls through
+            // to the host-copy path and must be rejected.
+            return !is_usm_host_tensor ||
+                   (same_type && usm_host_ptr->get_impl()->get_original_memory()->get_allocation_type() != cldnn::allocation_type::usm_host);
+        }
+        // A host tensor is shared with the kernel only when it lands in USM host memory and
+        // create_or_share_device_tensor() is allowed to wrap it (iGPU, USM host usable): any other case is copied.
+        const bool can_share_host_ptr = engine.get_device_info().dev_type == cldnn::device_type::integrated_gpu && can_use_usm_host(engine, total_output_bytes);
+        return !same_type || !can_share_host_ptr || engine.detect_usm_allocation_type(user_tensor->data()) != cldnn::allocation_type::usm_host;
+    };
+    if (m_inout_inputs.count(internal_name) != 0 && is_copied_to_device()) {
+        check_inout_input_is_not_copied(m_inout_inputs, internal_name);
     }
 
     if (is_remote_tensor_impl) {

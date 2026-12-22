@@ -42,7 +42,7 @@ public:
     static std::vector<layout> calc_output_layouts(const external_op_node& node, const kernel_impl_params& impl_params);
     static layout calc_output_layout(const external_op_node& node, const kernel_impl_params& impl_params) {
         const auto layouts = calc_output_layouts<ov::PartialShape>(node, impl_params);
-        OPENVINO_ASSERT(!layouts.empty(), "[GPU] external_op ", node.id(), ": the operation has no outputs");
+        OPENVINO_ASSERT(layouts.size() == 1, "[GPU] external_op ", node.id(), ": expected exactly one output layout, got ", layouts.size());
         return layouts[0];
     }
 
@@ -68,6 +68,17 @@ public:
     /// @brief Compile time view: make_input_view() plus the output descriptors of `params`.
     /// Dynamic dimensions are reported as -1.
     static ov::intel_gpu::ext::NodeView make_node_view(const kernel_impl_params& params);
+
+    /// @brief Copies every aliased input that did not share its memory with the output (see external_op::output_aliases),
+    /// so that the kernel can update the output in place. Must be called before the kernels are enqueued.
+    void copy_unshared_aliases(const std::vector<event::ptr>& events) const;
+
+protected:
+    /// Binds the outputs whose alias can share the memory of the input (see external_op::output_aliases).
+    void on_execute() override;
+
+private:
+    std::vector<std::pair<uint32_t, uint32_t>> m_shared_aliases;
 };
 
 using external_op_inst = typed_primitive_inst<external_op>;

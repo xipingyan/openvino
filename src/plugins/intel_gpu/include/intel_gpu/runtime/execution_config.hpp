@@ -15,8 +15,6 @@
 
 namespace ov::intel_gpu {
 
-class GpuExtensionRegistry;
-
 struct ExecutionConfig : public ov::PluginConfig {
     ExecutionConfig();
     ExecutionConfig(std::initializer_list<ov::AnyMap::value_type> values) : ExecutionConfig() { set_property(ov::AnyMap(values)); }
@@ -38,23 +36,6 @@ struct ExecutionConfig : public ov::PluginConfig {
     const ov::AnyMap& get_user_properties() const { return m_user_properties; }
     void apply_weightless_options();
 
-    // Snapshot of runtime extensions (kernel providers / plugin passes) available for this compilation.
-    // Not a property: it is never serialized and is shared between copies of the config.
-    void set_extension_registry(std::shared_ptr<const GpuExtensionRegistry> registry) {
-        m_extension_registry = std::move(registry);
-    }
-    const std::shared_ptr<const GpuExtensionRegistry>& get_extension_registry() const {
-        return m_extension_registry;
-    }
-    // Why the snapshot above failed to bind (empty if binding succeeded or nothing is loaded). It travels with the
-    // snapshot so that a compilation that does not reach a provider can still report the root cause.
-    void set_extension_registry_error(std::string error) {
-        m_extension_registry_error = std::move(error);
-    }
-    const std::string& get_extension_registry_error() const {
-        return m_extension_registry_error;
-    }
-
 protected:
     void finalize_impl(const IRemoteContext* context) override;
     void apply_model_specific_options(const IRemoteContext* context, const ov::Model& model) override;
@@ -67,10 +48,6 @@ protected:
     void apply_priority_hints(const cldnn::device_info& info);
 
     #include "intel_gpu/runtime/options.inl"
-
-private:
-    std::shared_ptr<const GpuExtensionRegistry> m_extension_registry;
-    std::string m_extension_registry_error;
 };
 
 }  // namespace ov::intel_gpu

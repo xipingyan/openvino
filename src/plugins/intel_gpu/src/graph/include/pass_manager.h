@@ -135,6 +135,14 @@ private:
     static void mark_node(program_node& node);
 };
 
+class legalize_dense_io : public base_pass {
+public:
+    legalize_dense_io() : base_pass("legalize_dense_io") {}
+
+private:
+    void run(program& p) override;
+};
+
 class prepare_buffer_fusing : public base_pass {
 public:
     prepare_buffer_fusing() : base_pass("prepare_buffer_fusing") {}
@@ -253,7 +261,8 @@ public:
 private:
     void run(program& p) override;
     std::list<std::tuple<primitive_id, memory::ptr, std::tuple<std::shared_ptr<weightless_cache_manager>, std::shared_ptr<layout>, std::shared_ptr<reorder>>>>
-    calculate(engine& engine, const ExecutionConfig& config, std::shared_ptr<ov::threading::IStreamsExecutor> task_executor,
+    calculate(engine& engine, const ExecutionConfig& config, const ov::intel_gpu::ExtensionContext& ext_ctx,
+              std::shared_ptr<ov::threading::IStreamsExecutor> task_executor,
               const std::map<primitive_type_id, bool>& onednn_impls);
     static bool has_non_const_user(program_node& node);
     void handle_constant(program& prog, program_node& node);
