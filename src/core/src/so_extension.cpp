@@ -390,7 +390,18 @@ RuntimeExtensionEntryPoints detect_entry_points(const std::shared_ptr<void>& so)
     return entries;
 }
 
+// The single-phase entry point of the pre-release ABI: the legacy extension interface (created in process, not exported
+// by this library) uses the same symbol, so it is also the last resort of load_extensions().
+constexpr const char* kCreateExtensionsEntryName = "create_extensions";
+
 }  // namespace
+
+bool ov::detail::has_extension_entry_points(const std::shared_ptr<void>& so) {
+    if (detect_entry_points(so).state != EntryPointState::NONE) {
+        return true;
+    }
+    return find_entry(so, kCreateExtensionsEntryName) != nullptr;
+}
 
 std::vector<ov::Extension::Ptr> ov::detail::load_extensions(std::shared_ptr<void>& so) {
     const auto entries = detect_entry_points(so);
@@ -413,14 +424,12 @@ std::vector<ov::Extension::Ptr> ov::detail::load_extensions(std::shared_ptr<void
 
     using CreateFunction = void(std::vector<Extension::Ptr>&);
     std::vector<Extension::Ptr> extensions;
-    void* create_extensions = nullptr;
-    try {
-        create_extensions = ov::util::get_symbol(so, "create_extensions");
-    } catch (const std::runtime_error& e) {
+    void* create_extensions = find_entry(so, kCreateExtensionsEntryName);
+    if (create_extensions == nullptr) {
         OPENVINO_THROW(kNoExtensionEntryPointPrefix,
-                       ". This error happened: ",
-                       e.what(),
-                       ". The library exports neither runtime extension entry points nor 'create_extensions'");
+                       ". The library exports neither runtime extension entry points nor '",
+                       kCreateExtensionsEntryName,
+                       "'");
     }
     reinterpret_cast<CreateFunction*>(create_extensions)(extensions);
 

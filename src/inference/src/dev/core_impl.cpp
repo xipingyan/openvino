@@ -382,19 +382,13 @@ std::filesystem::path get_cache_model_path(const ov::AnyMap& config) {
 }
 
 std::vector<ov::Extension::Ptr> try_get_extensions(std::shared_ptr<void>& so) {
-    try {
-        return ov::detail::load_extensions(so);
-    } catch (const ov::Exception& e) {
-        // A plugin that does not export any extension entry point is expected: it simply has no extensions. Any other
-        // failure comes from the loading itself (e.g. a runtime extension handshake or validation error) and is
-        // reported, never silently reduced to "no extensions".
-        if (std::string{e.what()}.find(ov::detail::kNoExtensionEntryPointPrefix) == std::string::npos) {
-            throw;
-        }
-        return {};
-    } catch (const std::runtime_error&) {
+    // A plugin that does not export any extension entry point is expected: it simply has no extensions. Decided before
+    // loading, so that any failure load_extensions() reports comes from the loading itself (e.g. a runtime extension
+    // handshake or validation error) and is never silently reduced to "no extensions".
+    if (!so || !ov::detail::has_extension_entry_points(so)) {
         return {};
     }
+    return ov::detail::load_extensions(so);
 }
 
 std::string get_blob_id_or_compute(const ov::AnyMap& user_config, std::function<std::string()>&& calculate_blob_id) {

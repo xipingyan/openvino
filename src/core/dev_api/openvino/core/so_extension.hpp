@@ -14,7 +14,8 @@ namespace detail {
 
 /**
  * @brief Prefix of the error of the last resort when a library exports neither runtime extension nor legacy entry
- * points. Callers that treat a non-extension library as benign (a plugin loaded by ov::Core) match on this prefix.
+ * points. Diagnostic only: it is part of the message of load_extensions(), never a way to tell "no extension" apart
+ * from "a broken extension" - call has_extension_entry_points() before loading instead of matching this text.
  */
 inline constexpr const char* kNoExtensionEntryPointPrefix = "Cannot add extension. Cannot find entry point";
 
@@ -65,6 +66,15 @@ OPENVINO_API void validate_runtime_extension_info(const OvRuntimeExtensionInfo& 
  * @throws ov::Exception if the entry points are incomplete or the handshake fails.
  */
 OPENVINO_API std::vector<Extension::Ptr> load_extensions(std::shared_ptr<void>& so);
+
+/**
+ * @brief Tells whether a loaded library can be asked for extensions at all: it exports a runtime extension entry point
+ * (any of the two phase pair, or the pre-release single-phase one, which load_extensions() then rejects with a clear
+ * diagnostic instead of reporting "no extensions") or the legacy `create_extensions` symbol.
+ * A caller that treats a library without extensions as benign (e.g. a plugin loaded by ov::Core) must branch on this
+ * predicate and let load_extensions() report every actual loading failure.
+ */
+OPENVINO_API bool has_extension_entry_points(const std::shared_ptr<void>& so);
 
 /**
  * @brief Loads extensions from a library file: the single path shared by ov::Core::add_extension(path) and every other
