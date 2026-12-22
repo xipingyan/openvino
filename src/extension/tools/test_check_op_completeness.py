@@ -55,9 +55,11 @@ class LegacyRetirement(unittest.TestCase):
         self.assertEqual(len(errors), 1, errors)
         self.assertIn("expired", errors[0])
 
-    def test_an_unknown_ov_version_does_not_expire_the_retirement(self):
-        self.assertEqual(checker.check_legacy_retirement(
-            {"type": "Op", "legacy_aliases": ["extension"], "legacy_retire_in": "2020.1"}, None), [])
+    def test_an_unknown_ov_version_fails_when_legacy_aliases_present(self):
+        errors = checker.check_legacy_retirement(
+            {"type": "Op", "legacy_aliases": ["extension"], "legacy_retire_in": "2020.1"}, None)
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("OpenVINO version is unknown", errors[0])
 
 
 class LegacyRetirementVersionBoundary(unittest.TestCase):

@@ -121,8 +121,8 @@ def check_legacy_retirement(op: dict, ov_version: tuple[int, ...] | None) -> lis
     if isinstance(retire_in, list) or not LEGACY_RETIRE_IN_RE.match(str(retire_in)):
         return [f"R6 {name}: legacy_retire_in must be MAJOR.MINOR or MAJOR.MINOR.PATCH, got '{retire_in}'"]
     if ov_version is None:
-        # The version could not be read: the pair is well formed but the retirement cannot be evaluated.
-        return errors
+        return [f"R6 {name}: declares legacy_aliases with legacy_retire_in '{retire_in}', "
+                f"but OpenVINO version is unknown (pass --ov-version MAJOR.MINOR[.PATCH])"]
 
     target = parse_version(str(retire_in))
     # Compare on the PATCH level at most: (2028, 0) < (2028, 0, 0) would compare the prefixes as "not expired", which is
