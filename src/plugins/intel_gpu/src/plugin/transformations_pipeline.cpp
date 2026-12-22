@@ -1017,11 +1017,17 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
     if (infer_precision != ov::element::dynamic && !fp_precision_supported(infer_precision)) {
         infer_precision = fallback_precision;
     }
-    // One probe for the whole call: the process-wide CM JIT check runs once, and the pass-time caps below and the
-    // program-time caps (ops/external_op.cpp) see the same answer.
-    const bool cm_jit_probe = check_cm_jit_support(m_context->get_engine(), config);
+    // Lazy probe: short-circuits on non-xe2/xe3 models that do not run extension passes (R2: zero effect on models
+    // without extensions), while caching the answer locally so the two sites below share one probe.
+    std::optional<bool> cm_jit_probe;
+    auto probe_cm_jit = [&]() {
+        if (!cm_jit_probe) {
+            cm_jit_probe = check_cm_jit_support(m_context->get_engine(), config);
+        }
+        return *cm_jit_probe;
+    };
     const bool cm_jit_supported = (device_info.arch == cldnn::gpu_arch::xe2 || device_info.arch == cldnn::gpu_arch::xe3) &&
-                                  cm_jit_probe;
+                                  probe_cm_jit();
 
     // Runtime extensions: plugin-side passes. They run only for a compilation that asks for them
     // (ov::internal::enable_runtime_extension_passes), so loading an extension does not change other compilations.
@@ -1034,10 +1040,9 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
     if (ext_registry && ext_registry->has_passes()) {
         const bool use_cm = config.get_use_cm();
         ext_pass_ctx.inference_precision = infer_precision;
-        // The probe is hoisted above and shared with cm_jit_supported, so the caps a pass sees are the ones the program
-        // computes later. Only the probe is passed: the architecture gate belongs to make_ext_device_caps() callers, so
-        // cm_jit_supported would narrow the caps to xe2/xe3 while the program reports them for every architecture.
-        ext_pass_ctx.device = make_ext_device_caps(device_info, use_cm, use_cm && cm_jit_probe);
+        // Share the lazy probe with cm_jit_supported without imposing the xe2/xe3 arch gate: program-time caps
+        // (ops/external_op.cpp) also report CM JIT support without an arch restriction.
+        ext_pass_ctx.device = make_ext_device_caps(device_info, use_cm, use_cm && probe_cm_jit());
         // Extension passes may rely on fused names to copy_runtime_info.
         ov::pass::InitNodeInfo().run_on_model(func);
         if (ext_registry->run_passes(ext::GpuPassStage::PRE_GPU_TRANSFORMATIONS, func, ext_pass_ctx)) {

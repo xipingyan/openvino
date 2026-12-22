@@ -1205,7 +1205,7 @@ std::vector<cldnn::event::ptr> SyncInferRequest::prepare_input(const std::string
     // copied below: rejecting after create_or_share_device_tensor() would already have allocated the buffer that the
     // in-place write is lost in, and the plugin does not copy inputs back. Only a tensor the plugin can bind to the
     // kernel without copying is accepted. This is the fail-fast check of prepare_input(). The host-copy branch below
-    // (line 1333) keeps its own check_inout_input_is_not_copied() call as the safety net: it is reached without the early
+    // keeps its own check_inout_input_is_not_copied() call as the safety net: it is reached without the early
     // check when a tensor the plugin does not expect to copy is copied after all. The type-conversion and generic-remote
     // branches are covered by the early check alone.
     auto is_copied_to_device = [&]() {
