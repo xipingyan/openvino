@@ -296,18 +296,18 @@ jobs:
       # next to themselves, so the step works in its directory; the source-level gates that need the OpenVINO tree or
       # git (purity, public API diff, version-script link) stay in the build. A build without
       # ENABLE_OV_RUNTIME_EXTENSION has no such directory and the step is skipped.
+      # One ctest run is the whole extension matrix: every test binary installed next to the gates
+      # (functional, unit, prev SPI, FlashVSR, and UT-DEVAPI when a developer API operation header is built) and every
+      # Python gate is registered there with the OV_EXT label, so the JUnit report of the run is the report of all of
+      # them: no test binary is run outside ctest.
       - name: Runtime extension tests
         if: ${{ runner.os == 'Linux' && hashFiles('install/tests/tests/CTestTestfile.cmake') != '' }}
         working-directory: ${{ env.INSTALL_TEST_DIR }}/tests
         run: |
           ${{ env.SOURCE_COMMAND }} ${{ env.SETUPVARS }}
           export PYTHONDONTWRITEBYTECODE=1
-          ctest -L OV_EXT --output-on-failure
-          for test_binary in ov_runtime_extension_tests ov_runtime_extension_unit_tests ov_runtime_extension_prev_spi_tests ov_runtime_extension_devapi_tests; do
-            if [[ -f ${test_binary} ]]; then
-              ./${test_binary} --gtest_print_time=1 --gtest_output=xml:${{ env.INSTALL_TEST_DIR }}/TEST-${test_binary}.xml || exit 1
-            fi
-          done
+          ctest -L OV_EXT --output-on-failure \
+                --output-junit ${{ env.INSTALL_TEST_DIR }}/TEST-OVRuntimeExtension.xml
 
       - name: Upload Test Results
         uses: ababushk/upload-artifact@ebc7d74ace101c08868aed05dba2aaf274b9a2c7 # main
