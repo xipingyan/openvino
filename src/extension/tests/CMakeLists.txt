@@ -169,7 +169,9 @@ target_compile_definitions(${TEST_TARGET} PRIVATE
     OV_EXT_DUPLICATE_B_PATH="$<TARGET_FILE:ov_runtime_ext_mock_duplicate_b>"
     OV_EXT_MOCK_DIR="${CMAKE_CURRENT_BINARY_DIR}/mocks"
     OV_EXT_MOCK_PREFIX="${CMAKE_SHARED_MODULE_PREFIX}"
-    OV_EXT_MOCK_SUFFIX="${CMAKE_SHARED_MODULE_SUFFIX}")
+    OV_EXT_MOCK_SUFFIX="${CMAKE_SHARED_MODULE_SUFFIX}"
+    # RT-6: the loader test also loads a shared library that is not an extension (libopenvino itself).
+    OV_EXT_SHARED_LIBRARY_SUFFIX="${CMAKE_SHARED_LIBRARY_SUFFIX}")
 
 install(TARGETS ${TEST_TARGET} RUNTIME DESTINATION tests COMPONENT tests EXCLUDE_FROM_ALL)
 
@@ -181,6 +183,10 @@ install(TARGETS ${TEST_TARGET} RUNTIME DESTINATION tests COMPONENT tests EXCLUDE
 # library) and nothing else, so both targets are built only when at least one operation header exists. Otherwise they
 # would have nothing to check and UT-HDR would call add_library() with no source.
 #
+# The gates install directory is defined here (and not with the other install() rules below): the two conditional targets
+# install into it, and a package gate (ctest -L OV_EXT) can only see a binary that is next to its CTestTestfile.cmake.
+#
+set(OV_EXT_GATES_INSTALL_DIR tests/tests)
 file(GLOB_RECURSE OV_EXT_DEV_API_HEADERS CONFIGURE_DEPENDS ${OV_EXT_ROOT}/include/openvino/extension/dev/*.hpp)
 list(FILTER OV_EXT_DEV_API_HEADERS EXCLUDE REGEX "/visibility\\.hpp$")
 if(OV_EXT_DEV_API_HEADERS)
@@ -193,7 +199,7 @@ if(OV_EXT_DEV_API_HEADERS)
     add_executable(${DEVAPI_TEST_TARGET} ${CMAKE_CURRENT_SOURCE_DIR}/test_dev_api.cpp)
     target_link_libraries(${DEVAPI_TEST_TARGET} PRIVATE gtest_main openvino::runtime::extension)
     target_compile_definitions(${DEVAPI_TEST_TARGET} PRIVATE OV_EXT_LIBRARY_PATH="$<TARGET_FILE:${TARGET_NAME}>")
-    install(TARGETS ${DEVAPI_TEST_TARGET} RUNTIME DESTINATION tests COMPONENT tests EXCLUDE_FROM_ALL)
+    install(TARGETS ${DEVAPI_TEST_TARGET} RUNTIME DESTINATION ${OV_EXT_GATES_INSTALL_DIR} COMPONENT tests EXCLUDE_FROM_ALL)
 endif()
 
 #
@@ -300,7 +306,7 @@ target_compile_definitions(${FLASHVSR_TEST_TARGET} PRIVATE
 
 # The extension gates next to the tests they check, with the same layout as the build tree, so that
 # `ctest -L OV_EXT` in <ov package>/tests/tests runs them unchanged (the CI job job_cxx_unit_tests.yml does that).
-set(OV_EXT_GATES_INSTALL_DIR tests/tests)
+# OV_EXT_GATES_INSTALL_DIR is defined above, before the conditional targets that install into it.
 # Not ${TARGET_NAME}: the shared library is installed by the runtime_extension component next to libopenvino.
 install(TARGETS ${SAMPLE_TARGET}
         RUNTIME DESTINATION ${OV_EXT_GATES_INSTALL_DIR}
@@ -321,6 +327,14 @@ install(DIRECTORY ${OV_EXT_ROOT}/cmake DESTINATION ${OV_EXT_GATES_INSTALL_DIR} C
 install(FILES ${OV_EXT_ROOT}/ops.yaml DESTINATION ${OV_EXT_GATES_INSTALL_DIR} COMPONENT tests)
 # The installed gates check the library of the package (runtime/lib/<arch>), not a copy next to the tests.
 set(INSTALLED_EXTENSION_LIBRARY "./../../../runtime/lib/${OV_EXT_INSTALL_ARCH_SUBDIR}/${CMAKE_SHARED_LIBRARY_PREFIX}${TARGET_NAME}${CMAKE_SHARED_LIBRARY_SUFFIX}")
+# UT-DEVAPI is installed here only when it is built: the gate is emitted under the same condition, so a package without
+# the binary has no test for it and a package with it runs it under ctest -L OV_EXT (no separate CI step).
+if(TARGET ${DEVAPI_TEST_TARGET})
+    set(OV_EXT_DEVAPI_TEST_BLOCK "add_test(ov_ext_devapi_tests ./ov_runtime_extension_devapi_tests)\nset_tests_properties(ov_ext_devapi_tests PROPERTIES LABELS \"OV_EXT\")")
+else()
+    set(OV_EXT_DEVAPI_TEST_BLOCK "# UT-DEVAPI: not built in this configuration (no developer API operation header)")
+endif()
+set(OV_EXT_DEVAPI_TEST_PROPERTIES "# UT-DEVAPI properties are set next to its add_test()")
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/ov_ext_gates.CTestfile.in
                ${CMAKE_CURRENT_BINARY_DIR}/tests/CTestTestfile.cmake @ONLY)
 # A module with the name of the shipped library: the sample extension (see above), installed next to the gates.
