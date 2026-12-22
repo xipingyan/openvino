@@ -19,8 +19,10 @@ bool has_padding(const layout& l) {
     return l.data_padding || l.data_padding.is_dynamic();
 }
 
+// to_tensor_desc() (ops/external_op.cpp) rejects a dynamic rank when the program is built, so dependencies of
+// dense-I/O nodes have a static rank.
 bool has_dense_format(const layout& l) {
-    return l.get_partial_shape().rank().is_dynamic() || l.format == format::get_default_format(l.get_rank());
+    return l.format == format::get_default_format(l.get_rank());
 }
 
 // An in-place crop is a (possibly runtime-only) padded view of its input
@@ -38,9 +40,7 @@ void legalize_inputs(program& p, program_node& node) {
             continue;
         }
         dense_layout.data_padding = padding{};
-        if (dense_layout.get_partial_shape().rank().is_static()) {
-            dense_layout.format = format::get_default_format(dense_layout.get_rank());
-        }
+        dense_layout.format = format::get_default_format(dense_layout.get_rank());
         // The id contains the output port and the input index: one dependency may be connected to several inputs
         auto reorder_node = std::make_shared<reorder>(dep->id() + "_out" + std::to_string(port) + "_dense_reorder_" + node.id() + "_in" + std::to_string(i),
                                                       input_info(dep->id(), port),
