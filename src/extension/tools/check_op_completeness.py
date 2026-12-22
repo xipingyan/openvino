@@ -11,14 +11,27 @@ only and has no operation of its own. The check prints `0 op(s), OK`.
 and which the library only reregisters for the read side. They must be `status: deprecated` and carry a non-empty
 `retire_target`, they must be registered with `ov::OpExtension<...>` in src/extension_entry.cpp, and they are exempt from
 the `ve<N>` / `OPENVINO_OP` header and the GPU provider checks. The `ops:` entries keep the full check.
+
+An op that declares `legacy_aliases` (the legacy IR versions it reads through create_from_legacy) must also declare
+`legacy_retire_in: MAJOR.MINOR[.PATCH]`, the first OpenVINO release in which the aliases are removed. The release the
+check compares against is `--ov-version`, defaulting to the version of this tree (src/core/include/openvino/core/
+version.hpp, else cmake/developer_package/version.cmake), so a plain `python3 tools/check_op_completeness.py` works in
+the source tree, in the installed package (<ov package>/tests/tests, where the version is passed by the build) and in a
+standalone checkout of the extension. Once the release reaches `legacy_retire_in` the entry is expired and the check
+fails: the aliases have to be removed in that release, not rescheduled silently.
 """
 
+import argparse
 import re
 import sys
 from pathlib import Path
 
 EXT_DIR = Path(__file__).resolve().parents[1]
+# The OpenVINO tree of this checkout (empty in the installed package: <ov package>/tests/tests).
+OV_ROOT = EXT_DIR.parents[1]
 BASE_CLASS = "ov::op::Op"
+# Where the version of the tree is read from, in order: the C++ header, then the CMake module.
+OV_VERSION_SOURCES = ("src/core/include/openvino/core/version.hpp", "cmake/developer_package/version.cmake")
 
 
 def class_bases(header: str, name: str) -> list | None:
@@ -45,18 +58,81 @@ BRIDGE_KEY = "compat_bridge"
 EMPTY_SECTIONS = {f"{OPS_KEY}:", f"{OPS_KEY}: []", f"{BRIDGE_KEY}: []"}
 
 # Every key an op entry may carry: the required ones plus the optional ones the checkers read (`gpu_provider` here and
-# in the GPU check below, `dev_api` in check_exports.py). `status`, `gpu_passes` and `legacy_aliases` (the legacy IR versions
-# read through create_from_legacy) are documentation: an unknown key is
-# silently ignored by every checker, so it is reported as a typo instead.
+# in the GPU check below, `dev_api` in check_exports.py). `status` and `gpu_passes` are documentation: an unknown key is
+# silently ignored by every checker, so it is reported as a typo instead. `legacy_aliases` and `legacy_retire_in` are
+# checked against each other and against the OpenVINO version (see check_legacy_retirement).
 REQUIRED_KEYS = ("type", "ve", "base", "min_ov", "devices", "header", "source", "spec", "tests")
-OPTIONAL_KEYS = ("gpu_provider", "dev_api", "status", "gpu_passes", "legacy_aliases")
+OPTIONAL_KEYS = ("gpu_provider", "dev_api", "status", "gpu_passes", "legacy_aliases", "legacy_retire_in")
 
 # A compat_bridge entry has no header of its own (the class lives in libopenvino), has no GPU provider (the classes are
 # not ours) and may carry the retirement contract: `retire_target` and `legacy_aliases` are the only optional keys it may
 # use, so `gpu_provider`, `dev_api` and `gpu_passes` are reported as typos instead of being silently accepted.
 BRIDGE_REQUIRED_KEYS = ("type", "ve", "base", "min_ov", "devices", "source", "spec", "tests")
-BRIDGE_OPTIONAL_KEYS = ("status", "retire_target", "legacy_aliases")
+BRIDGE_OPTIONAL_KEYS = ("status", "retire_target", "legacy_aliases", "legacy_retire_in")
 BRIDGE_REQUIRED_STATUS = "deprecated"
+
+# `legacy_retire_in`: MAJOR.MINOR or MAJOR.MINOR.PATCH (a bare `2028` has no meaning against OpenVINO releases).
+LEGACY_RETIRE_IN_RE = re.compile(r"^\d+\.\d+(?:\.\d+)?$")
+
+
+def parse_version(raw: str) -> tuple[int, ...] | None:
+    """Parses `MAJOR.MINOR[.PATCH[.TWEAK]]`; a shorter tuple compares as the prefix rule needs (2028.0 == 2028.0.0)."""
+    raw = raw.strip()
+    if not re.fullmatch(r"\d+(?:\.\d+)*", raw):
+        return None
+    return tuple(int(part) for part in raw.split("."))
+
+
+def detect_ov_version() -> tuple[int, ...] | None:
+    """The OpenVINO version of this checkout, or None when neither the header nor the CMake module is present."""
+    header = OV_ROOT / OV_VERSION_SOURCES[0]
+    if header.is_file():
+        text = header.read_text(encoding="utf-8")
+        parts = [re.search(rf"#define\s+OPENVINO_VERSION_{name}\s+(\d+)", text) for name in ("MAJOR", "MINOR", "PATCH")]
+        if all(parts):
+            return tuple(int(m.group(1)) for m in parts)
+    cmake = OV_ROOT / OV_VERSION_SOURCES[1]
+    if cmake.is_file():
+        text = cmake.read_text(encoding="utf-8")
+        parts = [re.search(rf"set\(OpenVINO_VERSION_{name}\s+(\d+)\)", text) for name in ("MAJOR", "MINOR", "PATCH")]
+        if all(parts):
+            return tuple(int(m.group(1)) for m in parts)
+    return None
+
+
+def check_legacy_retirement(op: dict, ov_version: tuple[int, ...] | None) -> list[str]:
+    """`legacy_aliases` and `legacy_retire_in` must be declared together, and the retirement must still be ahead."""
+    errors = []
+    name = op.get("type", "<unnamed>")
+    aliases = op.get("legacy_aliases", [])
+    retire_in = op.get("legacy_retire_in")
+
+    if not aliases and retire_in is None:
+        return errors
+    if not aliases:
+        return [f"R6 {name}: has legacy_retire_in '{retire_in}' but no legacy_aliases (remove the retirement date)"]
+    # `parse_value` keeps a one-item flow list (`legacy_aliases: [extension]`) as a list and a block item (`- extension`)
+    # as one too: a bare string is the flow form without brackets (`legacy_aliases: extension`), which is not a list.
+    if isinstance(aliases, str):
+        return [f"R6 {name}: legacy_aliases must be a non-empty list, got '{aliases}'"]
+    if retire_in is None:
+        return [f"R6 {name}: declares legacy_aliases but no legacy_retire_in "
+                f"(the first OpenVINO release MAJOR.MINOR[.PATCH] in which the legacy readers are removed)"]
+    if isinstance(retire_in, list) or not LEGACY_RETIRE_IN_RE.match(str(retire_in)):
+        return [f"R6 {name}: legacy_retire_in must be MAJOR.MINOR or MAJOR.MINOR.PATCH, got '{retire_in}'"]
+    if ov_version is None:
+        # The version could not be read: the pair is well formed but the retirement cannot be evaluated.
+        return errors
+
+    target = parse_version(str(retire_in))
+    # Compare on the PATCH level at most: (2028, 0) < (2028, 0, 0) would compare the prefixes as "not expired", which is
+    # exactly the intent (2028.0 is the 2028.0.0 release).
+    width = max(len(target), len(ov_version), 3)
+    expired = tuple(ov_version) + (0,) * (width - len(ov_version)) >= tuple(target) + (0,) * (width - len(target))
+    if expired:
+        errors.append(f"R6 {name}: legacy readers are expired: legacy_retire_in '{retire_in}' is reached by OpenVINO "
+                      f"{'.'.join(map(str, ov_version))} (remove the legacy_aliases {aliases} in this release)")
+    return errors
 
 
 def parse_ops(path: Path) -> tuple[list, list]:
@@ -88,7 +164,7 @@ def parse_ops(path: Path) -> tuple[list, list]:
     return sections[OPS_KEY], sections[BRIDGE_KEY]
 
 
-def check_op(op: dict) -> list[str]:
+def check_op(op: dict, ov_version: tuple[int, ...] | None = None) -> list[str]:
     errors = []
     name = op.get("type", "<unnamed>")
 
@@ -150,10 +226,11 @@ def check_op(op: dict) -> list[str]:
     tests = "".join((EXT_DIR / t).read_text(encoding="utf-8") for t in op["tests"])
     if name not in tests:
         err("not referenced by its tests")
+    errors += check_legacy_retirement(op, ov_version)
     return errors
 
 
-def check_bridge_op(op: dict) -> list[str]:
+def check_bridge_op(op: dict, ov_version: tuple[int, ...] | None = None) -> list[str]:
     """The compat_bridge contract: a deprecated reregistration of an op whose class lives in libopenvino.
 
     No header / OPENVINO_OP / ve<N> namespace / GPU provider is checked: the op belongs to ie_internal_opset. The
@@ -192,10 +269,29 @@ def check_bridge_op(op: dict) -> list[str]:
     entry = (EXT_DIR / "src" / "extension_entry.cpp").read_text(encoding="utf-8")
     if not re.search(rf"OpExtension<[^>]*\b{re.escape(name)}>", entry):
         err("not registered with ov::OpExtension in src/extension_entry.cpp")
+    errors += check_legacy_retirement(op, ov_version)
     return errors
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    parser.add_argument("--ov-version",
+                        default=None,
+                        help="OpenVINO release the legacy_retire_in dates are compared with, MAJOR.MINOR[.PATCH] "
+                             "(default: the version of this tree, read from " + " or ".join(OV_VERSION_SOURCES) + ")")
+    args = parser.parse_args(argv)
+    if args.ov_version is None:
+        ov_version = detect_ov_version()
+        if ov_version is None:
+            print("check_op_completeness: the OpenVINO version is unknown (neither "
+                  + " nor ".join(OV_VERSION_SOURCES)
+                  + " is in the tree) and --ov-version was not given: legacy_retire_in is not evaluated")
+    else:
+        ov_version = parse_version(args.ov_version)
+        if ov_version is None:
+            print(f"check_op_completeness: --ov-version '{args.ov_version}' is not MAJOR.MINOR[.PATCH]")
+            return 1
+
     errors: list[str] = []
     try:
         ops, bridge = parse_ops(EXT_DIR / "ops.yaml")
@@ -209,12 +305,14 @@ def main() -> int:
     for dup in {t for t in bridge_types if bridge_types.count(t) > 1}:
         errors.append(f"R6 {dup}: registered more than once in compat_bridge")
     for op in ops:
-        errors += check_op(op)
+        errors += check_op(op, ov_version)
     for op in bridge:
-        errors += check_bridge_op(op)
+        errors += check_bridge_op(op, ov_version)
     for e in errors:
         print(e)
-    print(f"check_op_completeness: {len(ops)} op(s), {len(bridge)} compat_bridge op(s), " + ("FAILED" if errors else "OK"))
+    version_note = f"OpenVINO {'.'.join(map(str, ov_version))}, " if ov_version else ""
+    print(f"check_op_completeness: {version_note}{len(ops)} op(s), {len(bridge)} compat_bridge op(s), "
+          + ("FAILED" if errors else "OK"))
     return 1 if errors else 0
 
 

@@ -51,6 +51,47 @@ TEST(RuntimeExtensionLoaders, LegacyEntryPointIsNotExported) {
     EXPECT_NE(dlsym(handle, OV_RUNTIME_EXTENSION_CREATE_ENTRY_NAME), nullptr);
 }
 
+// RT-6: has_extension_entry_points() is the predicate a loader branches on to tell "this library is not an extension"
+// (benign) apart from "this extension failed" (an error load_extensions() must report).
+TEST(RuntimeExtensionLoaders, EntryPointPredicateTellsAnExtensionLibraryFromAPlainOne) {
+    std::shared_ptr<void> extension_so;
+    ASSERT_NO_THROW(extension_so = ov::util::load_shared_object(sample_library()));
+    ASSERT_NE(extension_so, nullptr);
+    EXPECT_TRUE(ov::detail::has_extension_entry_points(extension_so))
+        << "the runtime extension library is not recognized by its entry points";
+
+    // A shared library that is not an extension exports neither handshake entry point nor the legacy one: a loader must
+    // skip it instead of reporting a broken extension. Both the build tree and the package keep it next to libopenvino.
+    const auto lib_dir = extension_library().parent_path();
+    const auto plain_library = lib_dir / ("libopenvino" + std::string(OV_EXT_SHARED_LIBRARY_SUFFIX));
+    ASSERT_TRUE(std::filesystem::exists(plain_library)) << plain_library;
+    std::shared_ptr<void> plain_so;
+    ASSERT_NO_THROW(plain_so = ov::util::load_shared_object(plain_library));
+    ASSERT_NE(plain_so, nullptr);
+    EXPECT_FALSE(ov::detail::has_extension_entry_points(plain_so))
+        << "a library without extension entry points is reported as an extension library";
+}
+
+// RT-6: the predicate never replaces loading. A library that exports entry points but cannot be used (here the
+// pre-release single-phase ABI) throws in load_extensions() instead of being reported as a library without extensions,
+// and it is never pinned.
+TEST(RuntimeExtensionLoaders, ABrokenExtensionLibraryThrowsInsteadOfLoadingNothing) {
+    const auto path = mock_library("pre_release_create_only");
+    auto so = ov::util::load_shared_object(path);
+    ASSERT_NE(so, nullptr);
+    EXPECT_TRUE(ov::detail::has_extension_entry_points(so)) << "the pre-release entry point is an entry point";
+    ov::Core core;
+    try {
+        core.add_extension(path);
+        ADD_FAILURE() << "a library built against the pre-release runtime-extension ABI is accepted";
+    } catch (const ov::Exception& e) {
+        const std::string message = e.what();
+        EXPECT_NE(message.find("pre-release"), std::string::npos) << message;
+        EXPECT_EQ(message.find(ov::detail::kNoExtensionEntryPointPrefix), std::string::npos)
+            << "a broken extension is reported as a library without entry points: " << message;
+    }
+}
+
 // Phase 2 of the library runs once per process, however many loaders and cores register it.
 TEST(RuntimeExtensionLoaders, PhaseTwoRunsOnceForEveryLoader) {
     void* handle = open_sample_library();

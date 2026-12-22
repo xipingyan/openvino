@@ -244,8 +244,19 @@ if(OV_EXT_STANDALONE)
     enable_testing()
 endif()
 set(OV_EXT_PUBLIC_API_BASE "auto" CACHE STRING "Git revision the R11 public API check compares with ('auto': merge-base with master)")
+# The legacy_retire_in dates of ops.yaml are compared with the version of the build: in the installed package
+# (<ov package>/tests/tests) the OpenVINO tree is not next to the script, so the version is passed explicitly. The script
+# falls back to the same version header when it runs from the source tree (a plain `python3 tools/...` invocation).
+if(DEFINED OpenVINO_VERSION AND NOT OpenVINO_VERSION STREQUAL "")
+    set(OV_EXT_OP_COMPLETENESS_VERSION_ARG --ov-version "${OpenVINO_VERSION}")
+else()
+    set(OV_EXT_OP_COMPLETENESS_VERSION_ARG)
+endif()
 add_test(NAME ov_ext_op_completeness
-         COMMAND ${Python3_EXECUTABLE} ${OV_EXT_ROOT}/tools/check_op_completeness.py)
+         COMMAND ${Python3_EXECUTABLE} ${OV_EXT_ROOT}/tools/check_op_completeness.py ${OV_EXT_OP_COMPLETENESS_VERSION_ARG})
+# RT-7: the legacy retirement rule of the checker, unit tested (the cases a rewrite of check_op_completeness.py breaks).
+add_test(NAME ov_ext_op_completeness_unit
+         COMMAND ${Python3_EXECUTABLE} ${OV_EXT_ROOT}/tools/test_check_op_completeness.py)
 add_test(NAME ov_ext_purity_ext_includes
          COMMAND ${Python3_EXECUTABLE} ${OV_EXT_ROOT}/tools/check_purity.py --ext-includes)
 # R9: src/extension/src/ (the binder included) has no version conditional; the synthetic branches of the test mock are
@@ -273,7 +284,8 @@ add_test(NAME ov_ext_embed_kernels_hash
          COMMAND ${Python3_EXECUTABLE} ${OV_EXT_ROOT}/tools/test_embed_kernels.py)
 add_test(NAME ov_ext_cm_header_drift
          COMMAND ${Python3_EXECUTABLE} ${OV_EXT_ROOT}/tools/check_cm_header_drift.py)
-set_tests_properties(ov_ext_op_completeness ov_ext_purity_ext_includes ov_ext_purity_no_version_ifs ov_ext_purity_dev_api
+set_tests_properties(ov_ext_op_completeness ov_ext_op_completeness_unit
+                     ov_ext_purity_ext_includes ov_ext_purity_no_version_ifs ov_ext_purity_dev_api
                      ov_ext_purity_ov_tree ov_ext_purity_interface_libs ov_ext_purity_public_api ov_ext_embed_kernels_hash
                      ov_ext_cm_header_drift ov_ext_version_script ov_ext_exports ov_ext_spi_snapshot
                      PROPERTIES LABELS OV_EXT)
