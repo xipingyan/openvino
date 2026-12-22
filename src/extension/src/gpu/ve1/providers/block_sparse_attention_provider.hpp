@@ -19,9 +19,15 @@ enum class BsaVariant {
 /**
  * @brief CM provider of the ve1 attention ops (ported from the FlashVSR OpenVINO fork).
  *
- * Stages (fixed per op variant so that indices stay valid after a compiled model is imported):
- *  - SINGLE_SOURCE: 0 prefill, 1 decode, 2 decode_finalization; execution_order() runs {1, 2} when Lq == 1
- *    (split-KV decode, ignores block_mask exactly like the fork) and {0} otherwise;
+ * Stages (fixed per op variant so that indices stay valid after a compiled model is imported). A stage index is the
+ * position in the list returned by make_stages(); the kernel at a position is the same for every form:
+ *  - SINGLE_SOURCE: 0 decode, 1 decode_finalization, 2 prefill. The list follows the static Lq (input 0, dim 1), so
+ *    only the kernels the node runs are compiled: Lq > 1 gives {prefill} (size 1, index 0), Lq == 1 gives
+ *    {decode, decode_finalization} (size 2, indices 0 and 1, the split-KV decode that ignores block_mask exactly like
+ *    the fork). With a dynamic Lq the list is the full {decode, decode_finalization, prefill} (size 3) and
+ *    execution_order() selects {0, 1} for a run-time Lq == 1 and {2} otherwise. Index 0 is the only position whose
+ *    kernel depends on the run-time extent: dispatch() runs decode there when is_decode() holds, prefill otherwise.
+ *    internal_buffers() mirrors the list: the three decode scratch buffers exist only for a decode execution.
  *  - DUAL_SOURCE:   0 prefill_multisource;
  *  - CACHE_WRITE:   0 prefill_multisource, 1 cache_write_k, 2 cache_write_v.
  *

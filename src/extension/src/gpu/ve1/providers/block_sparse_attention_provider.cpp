@@ -24,7 +24,7 @@ constexpr int64_t kByChannelGroupSize = 16;
 enum InternalBuffer : uint32_t { EXP_SUMS = 0, MAX_LOGITS = 1, TMP_OUT = 2 };
 
 // Stage indices (see the class comment in the header).
-enum SingleSourceStage : uint32_t { PREFILL = 0, DECODE = 1, DECODE_FINALIZATION = 2 };
+enum SingleSourceStage : uint32_t { DECODE = 0, DECODE_FINALIZATION = 1, PREFILL = 2 };
 enum MultiSourceStage : uint32_t { PREFILL_MS = 0, CACHE_WRITE_K = 1, CACHE_WRITE_V = 2 };
 
 // Operation layout, fixed by the op class that owns the provider (the variant), never inferred from the input count:
@@ -301,8 +301,47 @@ void dispatch_cache_write(const RuntimeView& view, const Config& c, bool is_key,
                    Scalar::make_i32(static_cast<int32_t>(dim_or_zero(cache, 1)))};
 }
 
+// Single source only: the dual-source and write-back variants are always prefill-shaped (one multisource attention
+// stage, optionally followed by the in-place cache writes).
 bool is_decode(const RuntimeView& view, const Config& c) {
     return !c.multisource && dim_or_zero(view.inputs.at(0), 1) == 1;
+}
+
+// Lq (input 0, dim 1) and Lk (input 1, dim 1) are only readable when they are static. validate() requires a static
+// batch / num_heads / head_size but accepts dynamic extents, so both cases reach make_stages().
+bool is_static_lq(const NodeView& view) {
+    return is_static_dim(view.inputs.at(0), 1);
+}
+
+bool lq_is_one(const NodeView& view) {
+    return is_static_lq(view) && view.inputs.at(0).dims[1] == 1;
+}
+
+// Single source: the op runs one prefill call or a split-KV decode of one query token. The stage list follows the
+// static Lq, so that a prefill node never compiles the two decode kernels (and never allocates their scratch) and a
+// decode node never compiles the prefill kernel:
+//   static Lq > 1   {prefill}
+//   static Lq == 1  {decode, decode_finalization}
+//   dynamic Lq      {decode, decode_finalization, prefill}, selected at execution time by execution_order()
+// The last form is the one whose stage list has to cover both run-time paths: the plugin builds the stage list once
+// per node and caches it, while execution_order() is re-evaluated on every execution, so the decode stages of a
+// dynamic node cannot be dropped whatever the rest of the geometry is.
+//
+// Position i of the list is exactly stage index i, and the order in every list is that of SingleSourceStage, so an
+// index is never out of bounds of the list it is used with and never names a different kernel in another form:
+//   0 DECODE, 1 DECODE_FINALIZATION, 2 PREFILL.
+// A static prefill list has size 1 (index 0 = prefill), a static decode list size 2 (0 = decode, 1 = finalization) and
+// a dynamic list size 3. stage_idx selects the kernel by position in the list, and dispatch() resolves index 0 by the
+// run-time extent (decode for Lq == 1, prefill otherwise), which is the only place where the same index means two
+// kernels — and that is exactly the dynamic list, where index 2 is the prefill fallback.
+std::vector<StageSpec> single_source_stages(const Geometry& g, const Config& c, const NodeView& view) {
+    if (lq_is_one(view)) {
+        return {decode_stage(g, c), decode_finalization_stage(g)};
+    }
+    if (!is_static_lq(view)) {
+        return {decode_stage(g, c), decode_finalization_stage(g), prefill_stage(g, c)};
+    }
+    return {prefill_stage(g, c)};
 }
 
 }  // namespace
@@ -446,7 +485,7 @@ std::vector<StageSpec> BlockSparseAttentionProviderImpl<variant>::make_stages(co
         }
         return stages;
     }
-    return {prefill_stage(g, c), decode_stage(g, c), decode_finalization_stage(g)};
+    return single_source_stages(g, c, view);
 }
 
 template <BsaVariant variant>
@@ -455,6 +494,8 @@ std::vector<BufferSpec> BlockSparseAttentionProviderImpl<variant>::internal_buff
     if (!is_decode(view, c)) {
         return {};
     }
+    // The scratch belongs to decode_stage() / decode_finalization_stage(). A RuntimeView always carries a concrete Lq,
+    // so !is_decode() already covers both static and run-time Lq > 1: only a decode execution allocates the scratch.
     const auto g = get_geometry(view, c);
     const size_t bh = g.B * g.Hq;
     const size_t num_partitions = num_kv_partitions(g.Lk);
@@ -474,6 +515,15 @@ std::vector<uint32_t> BlockSparseAttentionProviderImpl<variant>::execution_order
         }
         return order;
     }
+    if (n_stages == 1) {
+        // A single stage is the static prefill form: index 0 of a size-1 list is the prefill kernel.
+        return {DECODE};
+    }
+    if (n_stages == 2) {
+        // The static decode form: decode, then its finalization.
+        return {DECODE, DECODE_FINALIZATION};
+    }
+    // Dynamic Lq: one implementation carries all three stages and the runtime extent selects the path.
     if (is_decode(view, c)) {
         return {DECODE, DECODE_FINALIZATION};
     }
@@ -510,8 +560,9 @@ void BlockSparseAttentionProviderImpl<variant>::dispatch(uint32_t stage_idx,
     }
 
     const size_t num_partitions = num_kv_partitions(g.Lk);
-    switch (stage_idx) {
-    case PREFILL: {
+
+    // stage_idx is the position in the stage list make_stages() returned for this node (SingleSourceStage order).
+    if (stage_idx == PREFILL) {
         const size_t wg_count = ceil_div(g.Lq, wg_size * q_step);
         out.gws = {1, g.B * g.Hq, wg_count * wg_size};
         out.lws = {1, 1, wg_size};
@@ -522,21 +573,34 @@ void BlockSparseAttentionProviderImpl<variant>::dispatch(uint32_t stage_idx,
         out.scalars.push_back(Scalar::make_i32(static_cast<int32_t>(ceil_div(g.Lk, c.block_size_kv))));
         return;
     }
-    case DECODE:
+    if (stage_idx == DECODE_FINALIZATION) {
+        out.gws = {1, g.B * g.Hq, 1};
+        out.lws = {1, 1, 1};
+        out.scalars.push_back(Scalar::make_i32(static_cast<int32_t>(num_partitions)));
+        return;
+    }
+    if (stage_idx == DECODE) {
+        if (!is_decode(view, c)) {
+            // Index 0 is the only position whose kernel depends on the run-time extent: it is decode in the size-2
+            // static list and in a dynamic list, and prefill in the size-1 static prefill list.
+            const size_t wg_count = ceil_div(g.Lq, wg_size * q_step);
+            out.gws = {1, g.B * g.Hq, wg_count * wg_size};
+            out.lws = {1, 1, wg_size};
+            out.scalars.push_back(Scalar::make_f32(read_scale(view, c)));
+            out.scalars.push_back(Scalar::make_i32(static_cast<int32_t>(g.Lq)));
+            out.scalars.push_back(Scalar::make_i32(static_cast<int32_t>(g.Lk)));
+            out.scalars.push_back(Scalar::make_i32(static_cast<int32_t>(ceil_div(g.Lq, c.block_size_q))));
+            out.scalars.push_back(Scalar::make_i32(static_cast<int32_t>(ceil_div(g.Lk, c.block_size_kv))));
+            return;
+        }
         out.gws = {1, g.B * g.Hq, num_partitions};
         out.lws = {1, 1, 1};
         out.scalars.push_back(Scalar::make_f32(read_scale(view, c)));
         out.scalars.push_back(Scalar::make_i32(static_cast<int32_t>(g.Lk)));
         out.scalars.push_back(Scalar::make_i32(static_cast<int32_t>(ceil_div(g.Lk, c.block_size_kv))));
         return;
-    case DECODE_FINALIZATION:
-        out.gws = {1, g.B * g.Hq, 1};
-        out.lws = {1, 1, 1};
-        out.scalars.push_back(Scalar::make_i32(static_cast<int32_t>(num_partitions)));
-        return;
-    default:
-        OPENVINO_THROW(view.provider_id, ": unexpected stage ", stage_idx);
     }
+    OPENVINO_THROW(view.provider_id, ": unexpected stage ", stage_idx);
 }
 
 template class BlockSparseAttentionProviderImpl<BsaVariant::SINGLE_SOURCE>;  // BlockSparseAttention

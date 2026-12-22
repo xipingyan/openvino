@@ -456,6 +456,28 @@ RuntimeView make_bsa_runtime(const NodeView& view, uint32_t scale_idx, float sca
     return rv;
 }
 
+// Advances the run-time view of a dynamic-Lq node to the extent `lq`: key / value follow it.
+RuntimeView with_runtime_lq(RuntimeView rv, int64_t lq) {
+    rv.inputs[0].dims[1] = lq;
+    rv.inputs[1].dims[1] = lq;
+    rv.inputs[2].dims[1] = lq;
+    return rv;
+}
+
+// Single-source stage indices (SingleSourceStage in the provider). A stage index is a position in the list make_stages()
+// returns for the node, so an index selected by execution_order() is also a valid index of that list.
+constexpr uint32_t kDecode = 0;
+constexpr uint32_t kDecodeFinalization = 1;
+constexpr uint32_t kPrefill = 2;
+
+// Scalar counts of the single-source kernels. The scale is the fixed-size prefix of both the prefill argument list
+// ({scale, q_len, kv_len, num_q_blocks, num_k_blocks}: 5) and the decode one ({scale, kv_len, num_k_blocks}: 3); the
+// finalization kernel carries only num_partitions (1). The three counts are distinct, so the count identifies the kernel
+// dispatch() resolved for a stage index.
+constexpr size_t kPrefillScalars = 5;
+constexpr size_t kDecodeScalars = 3;
+constexpr size_t kDecodeFinalizationScalars = 1;
+
 // DraftBlockMask node view of the fixed 6-input form [q_windows, k_ring_windows, k_cur_windows, local_mask, topk,
 // valid_slots]. Geometry: Nq = 4 query windows of block_s = 128 tokens, D = 4 split into num_heads = 2, a ring of
 // Nk_ring = 4 windows (num_slots slots of Nk_ring / num_slots windows each), Nk_cur = 2 current windows, HW = 2.
@@ -555,12 +577,21 @@ TEST(BlockSparseAttentionProviderLogic, BlockMaskBatchIsOneOrB) {
     }
 }
 
+// Single source with a static Lq: only the kernels the node runs are staged (a prefill node carries no decode kernel,
+// a decode node carries no prefill kernel). RT-10.2.
 TEST(BlockSparseAttentionProviderLogic, StageLayoutPerVariant) {
-    const auto single = BlockSparseAttentionProvider().make_stages(make_bsa_view(5));
-    ASSERT_EQ(single.size(), 3u);
-    EXPECT_EQ(single[0].name, "prefill");
-    EXPECT_EQ(single[1].name, "decode");
-    EXPECT_EQ(single[2].name, "decode_finalization");
+    // static Lq == 1: the split-KV decode path.
+    auto decode_view = make_bsa_view(5);
+    decode_view.inputs[0].dims[1] = 1;
+    const auto decode = BlockSparseAttentionProvider().make_stages(decode_view);
+    ASSERT_EQ(decode.size(), 2u);
+    EXPECT_EQ(decode[0].name, "decode");
+    EXPECT_EQ(decode[1].name, "decode_finalization");
+
+    // static Lq > 1 (the helper's 256-token prompt): the prefill path.
+    const auto prefill = BlockSparseAttentionProvider().make_stages(make_bsa_view(5));
+    ASSERT_EQ(prefill.size(), 1u);
+    EXPECT_EQ(prefill[0].name, "prefill");
 
     const auto dual = DualSourceBlockSparseAttentionProvider().make_stages(make_bsa_view(7));
     ASSERT_EQ(dual.size(), 1u);
@@ -571,6 +602,66 @@ TEST(BlockSparseAttentionProviderLogic, StageLayoutPerVariant) {
     EXPECT_EQ(write[0].name, "prefill_multisource");
     EXPECT_EQ(write[1].name, "cache_write_k");
     EXPECT_EQ(write[2].name, "cache_write_v");
+}
+
+// Single source, dynamic Lq: one implementation has to carry all three stages, because the plugin builds the stage list
+// once per node and only execution_order() sees the run-time extent. The list does not depend on Lk, so a node cannot
+// compile a decode stage it may never select. The order is that of SingleSourceStage (decode, decode_finalization,
+// prefill), so a position means the same kernel in every form.
+TEST(BlockSparseAttentionProviderLogic, DynamicLqKeepsEveryReachableStage) {
+    for (const int64_t lk : {-1, 256}) {
+        auto dynamic = make_bsa_view(5);
+        dynamic.inputs[0].dims[1] = -1;
+        dynamic.inputs[1].dims[1] = lk;
+        const auto stages = BlockSparseAttentionProvider().make_stages(dynamic);
+        ASSERT_EQ(stages.size(), 3u) << "dynamic Lq with Lk = " << lk;
+        EXPECT_EQ(stages[kDecode].name, "decode");
+        EXPECT_EQ(stages[kDecodeFinalization].name, "decode_finalization");
+        EXPECT_EQ(stages[kPrefill].name, "prefill");
+    }
+    // The dual-source / write-back variants keep one stage list for every shape.
+    EXPECT_EQ(DualSourceBlockSparseAttentionProvider().make_stages(make_bsa_view(7)).size(), 1u);
+    EXPECT_EQ(BlockSparseAttentionWithCacheWriteProvider().make_stages(make_bsa_view(8)).size(), 3u);
+}
+
+// The decode scratch (exp_sums / max_logits / tmp_out, the ArgKind::INTERNAL bindings of the decode stages) exists
+// exactly when the decode stages exist, so an index 0, 1, 2 of internal_buffers() always has its buffer.
+TEST(BlockSparseAttentionProviderLogic, InternalBuffersFollowTheStageList) {
+    BlockSparseAttentionProvider provider;
+    const auto expect_decode_buffers = [](const std::vector<BufferSpec>& buffers) {
+        ASSERT_EQ(buffers.size(), 3u);
+        for (const auto& b : buffers) {
+            EXPECT_GT(b.elements, 0u);
+        }
+    };
+
+    // static Lq > 1: no decode stage, no scratch.
+    EXPECT_TRUE(provider.internal_buffers(make_bsa_runtime(make_bsa_view(5), 4, 1.0f)).empty());
+    // static Lq == 1: the decode stages exist, so their scratch does.
+    auto decode_view = make_bsa_view(5);
+    decode_view.inputs[0].dims[1] = 1;
+    expect_decode_buffers(provider.internal_buffers(make_bsa_runtime(decode_view, 4, 1.0f)));
+    // Dynamic Lq: the scratch follows the run-time extent, i.e. the stages execution_order() selects.
+    {
+        auto dynamic = make_bsa_view(5);
+        dynamic.inputs[0].dims[1] = -1;
+        const auto dynamic_prefill = make_bsa_runtime(dynamic, 4, 1.0f);
+        EXPECT_TRUE(provider.internal_buffers(dynamic_prefill).empty()) << "run-time Lq > 1 runs the prefill stage";
+        expect_decode_buffers(provider.internal_buffers(with_runtime_lq(dynamic_prefill, 1)));
+    }
+    // A single run-time token may also arrive with an Lk the node did not declare.
+    {
+        auto dynamic = make_bsa_view(5);
+        dynamic.inputs[0].dims[1] = -1;
+        dynamic.inputs[1].dims[1] = -1;
+        auto rv = with_runtime_lq(make_bsa_runtime(dynamic, 4, 1.0f), 1);
+        rv.inputs[1].dims[1] = 300;  // two split-KV partitions
+        const auto buffers = provider.internal_buffers(rv);
+        ASSERT_EQ(buffers.size(), 3u);
+        EXPECT_EQ(buffers[0].elements, 2u * 2u);  // B * Hq * num_partitions
+        EXPECT_EQ(buffers[1].elements, 2u * 2u);
+        EXPECT_EQ(buffers[2].elements, 2u * 2u * static_cast<size_t>(E));  // * head_size
+    }
 }
 
 // `scale` is a mandatory input of every variant: it is the only host read, at index 4 (single) / 6 (dual, write).
@@ -614,19 +705,175 @@ TEST(BlockSparseAttentionProviderLogic, DispatchReadsScaleFromItsFixedInput) {
 }
 
 TEST(BlockSparseAttentionProviderLogic, ExecutionOrderPerVariant) {
-    // Single source: decode (Lq == 1) runs {decode, decode_finalization}, everything else {prefill}.
+    // Single source, static Lq: the order addresses the stage list make_stages() returned (1 stage for the prompt,
+    // 2 for the single token), so every index is in bounds of that list.
     BlockSparseAttentionProvider single;
-    auto prefill_view = make_bsa_runtime(make_bsa_view(5), 4, 1.0f);
-    EXPECT_EQ(single.execution_order(prefill_view, 3), (std::vector<uint32_t>{0}));
-    auto decode_view = make_bsa_runtime(make_bsa_view(5), 4, 1.0f);
-    decode_view.inputs[0].dims[1] = 1;
-    EXPECT_EQ(single.execution_order(decode_view, 3), (std::vector<uint32_t>{1, 2}));
+    const auto prefill_view = make_bsa_runtime(make_bsa_view(5), 4, 1.0f);
+    const auto prefill_stages = single.make_stages(make_bsa_view(5));
+    ASSERT_EQ(prefill_stages.size(), 1u);
+    EXPECT_EQ(prefill_stages[0].name, "prefill");
+    EXPECT_EQ(single.execution_order(prefill_view, 1), (std::vector<uint32_t>{kDecode})) << "index 0 selects prefill";
+    auto decode_node = make_bsa_view(5);
+    decode_node.inputs[0].dims[1] = 1;
+    const auto decode_stages = single.make_stages(decode_node);
+    ASSERT_EQ(decode_stages.size(), 2u);
+    EXPECT_EQ(decode_stages[0].name, "decode");
+    EXPECT_EQ(decode_stages[1].name, "decode_finalization");
+    const auto decode_view = make_bsa_runtime(decode_node, 4, 1.0f);
+    EXPECT_EQ(single.execution_order(decode_view, 2), (std::vector<uint32_t>{kDecode, kDecodeFinalization}));
+
+    // Single source, dynamic Lq: all three stages exist (decode, decode_finalization, prefill) and the run-time extent
+    // chooses between the decode pair and the prefill stage.
+    auto dynamic_node = make_bsa_view(5);
+    dynamic_node.inputs[0].dims[1] = -1;
+    dynamic_node.inputs[1].dims[1] = -1;
+    ASSERT_EQ(single.make_stages(dynamic_node).size(), 3u);
+    const auto dynamic_prefill = make_bsa_runtime(dynamic_node, 4, 1.0f);
+    EXPECT_EQ(single.execution_order(dynamic_prefill, 3), (std::vector<uint32_t>{kPrefill}));
+    EXPECT_EQ(single.execution_order(with_runtime_lq(dynamic_prefill, 1), 3),
+              (std::vector<uint32_t>{kDecode, kDecodeFinalization}));
+    // Dynamic Lq only (Lk static): the same three stages, whatever Lk is.
+    auto dynamic_lq_only = make_bsa_view(5);
+    dynamic_lq_only.inputs[0].dims[1] = -1;
+    ASSERT_EQ(single.make_stages(dynamic_lq_only).size(), 3u);
+    EXPECT_EQ(single.execution_order(make_bsa_runtime(dynamic_lq_only, 4, 1.0f), 3),
+              (std::vector<uint32_t>{kPrefill}));
+    EXPECT_EQ(single.execution_order(with_runtime_lq(make_bsa_runtime(dynamic_lq_only, 4, 1.0f), 1), 3),
+              (std::vector<uint32_t>{kDecode, kDecodeFinalization}));
 
     // Dual source: the single attention stage; write-back: attention, then the in-place cache writes.
     DualSourceBlockSparseAttentionProvider dual;
     EXPECT_EQ(dual.execution_order(make_bsa_runtime(make_bsa_view(7), 6, 1.0f), 1), (std::vector<uint32_t>{0}));
     BlockSparseAttentionWithCacheWriteProvider write;
     EXPECT_EQ(write.execution_order(make_bsa_runtime(make_bsa_view(8), 6, 1.0f), 3), (std::vector<uint32_t>{0, 1, 2}));
+
+    // The dual-source / write-back order never depends on the query extent.
+    auto dual_decode = make_bsa_view(7);
+    dual_decode.inputs[0].dims[1] = 1;
+    EXPECT_EQ(dual.execution_order(make_bsa_runtime(dual_decode, 6, 1.0f), 1), (std::vector<uint32_t>{0}));
+    auto write_decode = make_bsa_view(8);
+    write_decode.inputs[0].dims[1] = 1;
+    EXPECT_EQ(write.execution_order(make_bsa_runtime(write_decode, 6, 1.0f), 3), (std::vector<uint32_t>{0, 1, 2}));
+}
+
+// The stage index handed to dispatch() is a position of the list make_stages() returned for the node, so it is never
+// out of bounds of that list and names the same kernel in every form that has the position. dispatch() is checked for
+// every case (static Lq > 1, static Lq == 1, dynamic Lq with run-time Lq > 1, dynamic Lq with run-time Lq == 1):
+//  - static Lq > 1   [prefill]                        index 0 -> prefill
+//  - static Lq == 1  [decode, decode_finalization]    index 0 -> decode, 1 -> decode_finalization
+//  - dynamic Lq      [decode, decode_finalization, prefill]
+//                    run-time Lq > 1  order {2}: 2 -> prefill
+//                    run-time Lq == 1 order {0, 1}: 0 -> decode, 1 -> decode_finalization
+// The kernel is identified by its scalar count (5 prefill, 3 decode, 1 finalization) and by its work size: the prefill
+// grid is [1, B*Hq, ceil(Lq / 128) * 16] with lws [1, 1, 16], both decode stages are [1, B*Hq, partitions] /
+// [1, B*Hq, 1] with lws [1, 1, 1].
+TEST(BlockSparseAttentionProviderLogic, DispatchFollowsTheStageLayout) {
+    BlockSparseAttentionProvider provider;
+    const auto expect_dispatch = [](const IGpuKernelProvider& p,
+                                    uint32_t stage_idx,
+                                    const RuntimeView& rv,
+                                    size_t scalars,
+                                    const std::array<size_t, 3>& gws,
+                                    const char* what) {
+        DispatchSpec d;
+        ASSERT_NO_THROW(p.dispatch(stage_idx, rv, d)) << what << ": stage " << stage_idx;
+        ASSERT_EQ(d.scalars.size(), scalars) << what << ": stage " << stage_idx;
+        EXPECT_EQ(d.gws, gws) << what << ": stage " << stage_idx;
+        const std::array<size_t, 3> lws = scalars == kPrefillScalars ? std::array<size_t, 3>{1, 1, 16}
+                                                                     : std::array<size_t, 3>{1, 1, 1};
+        EXPECT_EQ(d.lws, lws) << what << ": stage " << stage_idx;
+        // gws is a multiple of lws (the plugin requirement).
+        for (size_t i = 0; i < 3; ++i) {
+            EXPECT_EQ(d.gws[i] % d.lws[i], 0u) << what << ": stage " << stage_idx << " dimension " << i;
+        }
+    };
+
+    // Geometry of make_bsa_view(5): B = 1, Hq = 2, Lk = 256 -> one split-KV partition.
+    const std::array<size_t, 3> bh{1, 2, 1};
+
+    // Static Lq > 1 (the 256-token prompt): one stage, index 0 is prefill. 256 tokens / (16 * 8 per q_step 8) = 2 work
+    // groups of 16 work items.
+    {
+        const auto rv = make_bsa_runtime(make_bsa_view(5), 4, 1.0f);
+        ASSERT_EQ(provider.make_stages(rv).size(), 1u);
+        expect_dispatch(provider, 0, rv, kPrefillScalars, {1, 2, 2 * 16}, "static Lq > 1");
+    }
+
+    // Static Lq == 1: two stages, index 0 decode then index 1 decode_finalization.
+    {
+        auto view = make_bsa_view(5);
+        view.inputs[0].dims[1] = 1;
+        const auto rv = make_bsa_runtime(view, 4, 1.0f);
+        ASSERT_EQ(provider.make_stages(rv).size(), 2u);
+        expect_dispatch(provider, 0, rv, kDecodeScalars, bh, "static Lq == 1");
+        expect_dispatch(provider, 1, rv, kDecodeFinalizationScalars, bh, "static Lq == 1");
+    }
+
+    // Dynamic Lq, run-time Lq > 1: three stages, the order selects index 2 (prefill) and runs it on the run-time extent.
+    {
+        auto view = make_bsa_view(5);
+        view.inputs[0].dims[1] = -1;
+        view.inputs[1].dims[1] = -1;
+        const auto rv = make_bsa_runtime(view, 4, 1.0f);
+        ASSERT_EQ(provider.make_stages(rv).size(), 3u);
+        ASSERT_EQ(provider.execution_order(rv, 3), (std::vector<uint32_t>{kPrefill}));
+        // No run-time geometry: the extent is unknown, so this only pins the kernel and the scalar count.
+        DispatchSpec d;
+        ASSERT_NO_THROW(provider.dispatch(kPrefill, rv, d));
+        EXPECT_EQ(d.scalars.size(), kPrefillScalars);
+        EXPECT_EQ(d.lws, (std::array<size_t, 3>{1, 1, 16}));
+
+        // A concrete run-time prefill: 128 tokens -> one work group of 16.
+        const auto prefill_128 = with_runtime_lq(rv, 128);
+        expect_dispatch(provider, kPrefill, prefill_128, kPrefillScalars, {1, 2, 16}, "dynamic Lq, run-time Lq > 1");
+        // Index 0 at run time Lq > 1 is the prefill kernel as well: that is the same position of the size-1 static list.
+        expect_dispatch(provider, kDecode, prefill_128, kPrefillScalars, {1, 2, 16}, "dynamic Lq, run-time Lq > 1");
+        // 300 tokens -> three work groups of 16.
+        expect_dispatch(provider, kPrefill, with_runtime_lq(rv, 300), kPrefillScalars, {1, 2, 3 * 16},
+                        "dynamic Lq, run-time Lq > 1");
+    }
+
+    // Dynamic Lq, run-time Lq == 1: the order selects {decode, decode_finalization}; both are dispatched, and their work
+    // size follows the run-time Lk through the number of split-KV partitions.
+    {
+        auto view = make_bsa_view(5);
+        view.inputs[0].dims[1] = -1;
+        view.inputs[1].dims[1] = -1;
+        auto rv = with_runtime_lq(make_bsa_runtime(view, 4, 1.0f), 1);
+        ASSERT_EQ(provider.execution_order(rv, 3), (std::vector<uint32_t>{kDecode, kDecodeFinalization}));
+        // Lk == 0 still runs one partition (the finalization kernel writes the zero output).
+        auto rv_empty = rv;
+        rv_empty.inputs[1].dims[1] = 0;
+        expect_dispatch(provider, kDecode, rv_empty, kDecodeScalars, bh, "dynamic Lq, run-time Lq == 1");
+        expect_dispatch(provider, kDecodeFinalization, rv, kDecodeFinalizationScalars, bh,
+                        "dynamic Lq, run-time Lq == 1");
+        // 300 KV tokens -> two partitions.
+        auto rv_300 = rv;
+        rv_300.inputs[1].dims[1] = 300;
+        expect_dispatch(provider, kDecode, rv_300, kDecodeScalars, {1, 2, 2}, "dynamic Lq, run-time Lq == 1");
+        expect_dispatch(provider, kDecodeFinalization, rv_300, kDecodeFinalizationScalars, {1, 2, 1},
+                        "dynamic Lq, run-time Lq == 1");
+        // The finalization kernel's only scalar is the partition count of the run-time Lk.
+        DispatchSpec d;
+        provider.dispatch(kDecodeFinalization, rv_300, d);
+        ASSERT_EQ(d.scalars.size(), 1u);
+        EXPECT_EQ(d.scalars[0].type, Scalar::Type::i32);
+        EXPECT_EQ(d.scalars[0].v.i32, 2);
+        // A 256-token run-time Lk of the same node is one partition.
+        auto rv_256 = rv;
+        rv_256.inputs[1].dims[1] = 256;
+        provider.dispatch(kDecodeFinalization, rv_256, d);
+        ASSERT_EQ(d.scalars.size(), 1u);
+        EXPECT_EQ(d.scalars[0].v.i32, 1);
+    }
+
+    // Out-of-range indices of the single-source form are rejected rather than run silently. Only index 3 is outside the
+    // enum: dispatchers validate the index against dispatch(), not against the per-node list.
+    {
+        const auto rv = make_bsa_runtime(make_bsa_view(5), 4, 1.0f);
+        DispatchSpec d;
+        EXPECT_THROW(provider.dispatch(3, rv, d), ov::Exception);
+    }
 }
 
 TEST(BlockSparseAttentionWithCacheWriteProviderLogic, DeclaresTheCacheWritesInout) {
