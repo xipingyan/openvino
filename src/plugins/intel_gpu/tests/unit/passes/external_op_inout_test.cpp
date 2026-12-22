@@ -455,18 +455,16 @@ enum class DoubleBound {
 
 std::shared_ptr<ov::Model> make_double_bound_model(DoubleBound kind) {
     const ov::Shape shape = {1, kN};
-    auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, shape);
-    x->output(0).set_names({"x"});
-    ov::ParameterVector params{x};
+    ov::ParameterVector params;
     ov::SinkVector sinks;
-    std::shared_ptr<ov::Node> cache;
+    std::shared_ptr<ov::Node> op;
     if (kind == DoubleBound::PARAMETER) {
-        cache = x;
-    }
-    // Input 0 and input 1 are the same output: one producer, two input indices.
-    auto op = std::make_shared<InoutTestOp>(cache, cache);
-    ov::ResultVector results{std::make_shared<ov::op::v0::Result>(op)};
-    if (kind != DoubleBound::PARAMETER) {
+        auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, shape);
+        x->output(0).set_names({"x"});
+        params.push_back(x);
+        // Input 0 and input 1 are the same output: one producer, two input indices.
+        op = std::make_shared<InoutTestOp>(x, x);
+    } else {
         // Built like make_model(READ_VALUE): the op is the only consumer of the ReadValue and the state is written back
         // through Assign(op, variable), so the check does not depend on the order in which the lowerings run.
         auto variable = std::make_shared<ov::op::util::Variable>(ov::op::util::VariableInfo{shape, ov::element::f32, "cache"});
@@ -475,8 +473,8 @@ std::shared_ptr<ov::Model> make_double_bound_model(DoubleBound kind) {
             variable);
         op = std::make_shared<InoutTestOp>(read_value, read_value);
         sinks.push_back(std::make_shared<ov::op::v6::Assign>(op, variable));
-        results = {std::make_shared<ov::op::v0::Result>(op)};
     }
+    ov::ResultVector results{std::make_shared<ov::op::v0::Result>(op)};
     return std::make_shared<ov::Model>(results, sinks, params);
 }
 
