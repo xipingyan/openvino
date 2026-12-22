@@ -908,9 +908,10 @@ void program::apply_needed_padding(program_node& node, program_node& prev_node, 
         return;
     }
 
-    // Special handling for input nodes
+    // Special handling for input nodes.
     if (prev_node.is_type<input_layout>() || prev_node.is_type<mutable_data>()) {
         target_layout.data_padding = needed_padding;
+
         auto r_prim = std::make_shared<reorder>("reorder_input_" + node.id(), prev_node.id(), target_layout);
         add_intermediate(r_prim, node, 0);
         get_or_create(r_prim).recalc_output_layouts(false);

@@ -15,7 +15,7 @@ namespace cldnn {
 
 /// @brief Generic primitive executed by a kernel provider registered by a runtime extension
 /// (see openvino/runtime/extension/gpu_extension_api.hpp).
-/// @details The provider is looked up by `provider_id` in the GPU extension registry stored in the program config.
+/// @details The provider is looked up by `provider_id` in the GPU extension registry stored in the program's `ExtensionContext`.
 /// Attributes are kept as a canonical typed byte encoding so that they survive model cache export / import.
 struct external_op : public primitive_base<external_op> {
     CLDNN_DECLARE_PRIMITIVE(external_op)
