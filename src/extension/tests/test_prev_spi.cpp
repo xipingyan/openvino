@@ -51,10 +51,10 @@ const ov::KernelProviderExtension* sample_gpu_extension(const std::vector<ov::Ex
 
 // The snapshot really is the SPI 0 layout: no ArgKind::INOUT, no SPI 1 binder interfaces.
 //
-// The framework skeleton (src/extension/src/gpu/binder) is SPI 1 code by construction: it derives from
-// IGpuKernelBinder_v1 / IGpuPassBinder_v1, which SPI 0 does not declare, and it carries no version conditional, so it is
-// built against master only (check_purity.py --no-version-ifs, R9). What SPI 0 sees is the extension object and the
-// binder of the sample, both built against the snapshot.
+// The framework skeleton (src/extension/src/gpu/binder) is SPI 1 code by construction: it provides GpuExtension, which
+// SPI 0 does not declare, and it carries no version conditional, so it is built against master only
+// (check_purity.py --no-version-ifs, R9). What SPI 0 sees is the extension object and the binder of the sample, both
+// built against the snapshot.
 TEST(PrevSpi, SnapshotIsTheSpi0Layout) {
     static_assert(OV_GPU_EXTENSION_SPI_VERSION == 0, "this binary must be built against the SPI 0 snapshot");
     // SPI 1 ids exist only as strings in this test: SPI 0 answers none of them.

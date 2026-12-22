@@ -23,7 +23,7 @@ adaptation mechanism *executed*, not just documented:
 
 - Test artifact only: it is never installed and the production binder (`src/extension/src/gpu/binder/`) is never
   compiled against it. The production binder has no `#if OV_GPU_EXTENSION_SPI_VERSION` at all: the first released SPI
-  already carries `ArgKind::INOUT` and `IGpuPassBinder_v1`, so the shipped source is built for exactly one SPI.
+  already carries `ArgKind::INOUT` and `GpuExtension::bind`, so the shipped source is built for exactly one SPI.
 - The snapshot defines its SPI and must not branch on it (`check_purity.py --no-version-ifs`).
 - Do not edit it to match a release: that is what [../sdk_prev](../sdk_prev/README.md) is for.
 

@@ -6,6 +6,11 @@
 
 An empty registry (`ops:` with no entries, or the flow form `ops: []`) is valid: the library then ships the framework
 only and has no operation of its own. The check prints `0 op(s), OK`.
+
+`compat_bridge:` entries are the POC compatibility bridge: op types whose classes live in libopenvino (ie_internal_opset)
+and which the library only reregisters for the read side. They must be `status: deprecated` and carry a non-empty
+`retire_target`, they must be registered with `ov::OpExtension<...>` in src/extension_entry.cpp, and they are exempt from
+the `ve<N>` / `OPENVINO_OP` header and the GPU provider checks. The `ops:` entries keep the full check.
 """
 
 import re
@@ -16,23 +21,28 @@ EXT_DIR = Path(__file__).resolve().parents[1]
 BASE_CLASS = "ov::op::Op"
 
 
-def class_bases(header: str, name: str):
+def class_bases(header: str, name: str) -> list | None:
     """Returns the base classes of `class|struct name` declared in the header, or None if it is not found."""
     match = re.search(rf"\b(?:class|struct)\s+(?:[A-Z][A-Z0-9_]*\s+)?{re.escape(name)}\b\s*(?:final\s*)?:\s*([^{{;]+)\{{", header)
     if not match:
         return None
-    return [re.sub(r"^(?:public|protected|private)\s+", "", base.strip()).lstrip(":") for base in match.group(1).split(",")]
+    return [re.sub(r"^(?:public|protected|private)\s+", "", base.strip()).lstrip(":")
+            for base in match.group(1).split(",")]
 
 
-def parse_value(raw: str):
+def parse_value(raw: str) -> str | list[str]:
     raw = raw.strip()
     if raw.startswith("[") and raw.endswith("]"):
         return [item.strip() for item in raw[1:-1].split(",") if item.strip()]
+    if len(raw) > 1 and raw[0] == raw[-1] and raw[0] in "\"'":
+        return raw[1:-1]
     return raw
 
 
-# The registry key, with no entry (block form) or with the flow form of an empty sequence.
-EMPTY_OPS = {"ops:", "ops: []"}
+# The registry keys, with an empty registry in the block form (`ops:`) or in the flow form (`ops: []`).
+OPS_KEY = "ops"
+BRIDGE_KEY = "compat_bridge"
+EMPTY_SECTIONS = {f"{OPS_KEY}:", f"{OPS_KEY}: []", f"{BRIDGE_KEY}: []"}
 
 # Every key an op entry may carry: the required ones plus the optional ones the checkers read (`gpu_provider` here and
 # in the GPU check below, `dev_api` in check_exports.py). `status`, `gpu_passes` and `legacy_aliases` (the legacy IR versions
@@ -41,28 +51,44 @@ EMPTY_OPS = {"ops:", "ops: []"}
 REQUIRED_KEYS = ("type", "ve", "base", "min_ov", "devices", "header", "source", "spec", "tests")
 OPTIONAL_KEYS = ("gpu_provider", "dev_api", "status", "gpu_passes", "legacy_aliases")
 
+# A compat_bridge entry has no header of its own (the class lives in libopenvino), has no GPU provider (the classes are
+# not ours) and may carry the retirement contract: `retire_target` and `legacy_aliases` are the only optional keys it may
+# use, so `gpu_provider`, `dev_api` and `gpu_passes` are reported as typos instead of being silently accepted.
+BRIDGE_REQUIRED_KEYS = ("type", "ve", "base", "min_ov", "devices", "source", "spec", "tests")
+BRIDGE_OPTIONAL_KEYS = ("status", "retire_target", "legacy_aliases")
+BRIDGE_REQUIRED_STATUS = "deprecated"
 
-def parse_ops(path: Path) -> list:
-    """Parses the restricted flat YAML format used by ops.yaml (no external dependency)."""
-    ops = []
+
+def parse_ops(path: Path) -> tuple[list, list]:
+    """Parses the restricted flat YAML format used by ops.yaml (no external dependency).
+
+    Returns the `ops:` and the `compat_bridge:` entries as two lists.
+    """
+    sections = {OPS_KEY: [], BRIDGE_KEY: []}
+    current = OPS_KEY
     for line in path.read_text(encoding="utf-8").splitlines():
         stripped = line.split("#", 1)[0].rstrip()
-        if not stripped.strip() or stripped.strip() in EMPTY_OPS:
-            continue
         item = stripped.strip()
+        if not item or item in EMPTY_SECTIONS:
+            continue
+        # A section header is a bare key line (`ops:` / `compat_bridge:`), never a `key: value` line.
+        header = item[:-1].strip()
+        if not item.startswith("- ") and item.endswith(":") and header in sections:
+            current = header
+            continue
         if item.startswith("- "):
-            ops.append({})
+            sections[current].append({})
             item = item[2:]
-        if not ops:
+        if not sections[current]:
             raise ValueError(f"unexpected line in {path.name}: {line}")
         key, sep, value = item.partition(":")
         if not sep:
             raise ValueError(f"expected 'key: value' in {path.name}: {line}")
-        ops[-1][key.strip()] = parse_value(value)
-    return ops
+        sections[current][-1][key.strip()] = parse_value(value)
+    return sections[OPS_KEY], sections[BRIDGE_KEY]
 
 
-def check_op(op: dict) -> list:
+def check_op(op: dict) -> list[str]:
     errors = []
     name = op.get("type", "<unnamed>")
 
@@ -127,21 +153,68 @@ def check_op(op: dict) -> list:
     return errors
 
 
-def main() -> int:
+def check_bridge_op(op: dict) -> list[str]:
+    """The compat_bridge contract: a deprecated reregistration of an op whose class lives in libopenvino.
+
+    No header / OPENVINO_OP / ve<N> namespace / GPU provider is checked: the op belongs to ie_internal_opset. The
+    registration in src/extension_entry.cpp and the retirement contract are checked.
+    """
     errors = []
+    name = op.get("type", "<unnamed>")
+
+    def err(msg):
+        errors.append(f"R6 {name} (compat_bridge): {msg}")
+
+    for key in BRIDGE_REQUIRED_KEYS:
+        if key not in op:
+            err(f"missing key '{key}'")
+    for key in op:
+        if key not in BRIDGE_REQUIRED_KEYS and key not in BRIDGE_OPTIONAL_KEYS:
+            err(f"unknown key '{key}'")
+    if errors:
+        return errors
+
+    if op.get("status") != BRIDGE_REQUIRED_STATUS:
+        err(f"status must be '{BRIDGE_REQUIRED_STATUS}' (a compat_bridge entry is a retirement candidate), got '{op.get('status', '<none>')}'")
+    if not op.get("retire_target", "").strip():
+        err("missing key 'retire_target' (non-empty condition under which the bridge is removed)")
+    for rel in [op["source"], op["spec"]] + list(op["tests"]):
+        if not (EXT_DIR / rel).is_file():
+            err(f"missing file {rel}")
+    if errors:
+        return errors
+
+    # The op name must appear in its tests: a test file that only shares a header with the op does not cover it.
+    tests = "".join((EXT_DIR / t).read_text(encoding="utf-8") for t in op["tests"])
+    if name not in tests:
+        err("not referenced by its tests")
+
+    entry = (EXT_DIR / "src" / "extension_entry.cpp").read_text(encoding="utf-8")
+    if not re.search(rf"OpExtension<[^>]*\b{re.escape(name)}>", entry):
+        err("not registered with ov::OpExtension in src/extension_entry.cpp")
+    return errors
+
+
+def main() -> int:
+    errors: list[str] = []
     try:
-        ops = parse_ops(EXT_DIR / "ops.yaml")
+        ops, bridge = parse_ops(EXT_DIR / "ops.yaml")
     except (OSError, ValueError) as e:
         print(f"check_op_completeness: {e}")
         return 1
     types = [op.get("type") for op in ops]
     for dup in {t for t in types if types.count(t) > 1}:
         errors.append(f"R6 {dup}: registered more than once")
+    bridge_types = [op.get("type") for op in bridge]
+    for dup in {t for t in bridge_types if bridge_types.count(t) > 1}:
+        errors.append(f"R6 {dup}: registered more than once in compat_bridge")
     for op in ops:
         errors += check_op(op)
+    for op in bridge:
+        errors += check_bridge_op(op)
     for e in errors:
         print(e)
-    print(f"check_op_completeness: {len(ops)} op(s), " + ("FAILED" if errors else "OK"))
+    print(f"check_op_completeness: {len(ops)} op(s), {len(bridge)} compat_bridge op(s), " + ("FAILED" if errors else "OK"))
     return 1 if errors else 0
 
 

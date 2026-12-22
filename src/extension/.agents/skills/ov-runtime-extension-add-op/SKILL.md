@@ -33,8 +33,8 @@ first op of a release starts from an empty registry and an empty binder.
 | 5 | Register `OpExtension<Op>` | EDIT `src/extension/src/extension_entry.cpp` | yes |
 | 6 | GPU provider | NEW `src/extension/src/gpu/ve1/providers/<op>_provider.{hpp,cpp}` | if GPU |
 | 7 | OCL kernel | NEW `src/extension/src/gpu/ve1/kernels/ocl/<op>.cl` | if GPU |
-| 8 | Bind provider in `GpuKernelBinder::bind_kernels()` | EDIT `src/extension/src/gpu/binder/gpu_runtime_kernel_extension.cpp` | if GPU |
-| 9 | Plugin-side PRE pass (bound through `IGpuPassBinder_v1`) | NEW `src/extension/src/gpu/ve1/passes/<pass>.{hpp,cpp}`, EDIT the pass binder in `src/extension/src/gpu/binder/gpu_runtime_kernel_extension.cpp` | optional |
+| 8 | Bind provider in `GpuRuntimeKernelExtension::bind()` | EDIT `src/extension/src/gpu/binder/gpu_runtime_kernel_extension.cpp` | if GPU |
+| 9 | Plugin-side PRE pass (bound through `GpuExtension::bind()`) | NEW `src/extension/src/gpu/ve1/passes/<pass>.{hpp,cpp}`, EDIT `GpuRuntimeKernelExtension::bind()` in `src/extension/src/gpu/binder/gpu_runtime_kernel_extension.cpp` | optional |
 | 10 | Tests (public op, provider logic, GPU) + test CMake | EDIT `src/extension/tests/{test_utils.hpp,test_public_op.cpp,test_provider_logic.cpp,CMakeLists.txt}`, NEW `src/extension/tests/test_<op>_gpu.cpp` | yes |
 | 11 | Build and run checks | none (commands) | yes |
 
@@ -246,9 +246,10 @@ Kernel rules:
 
 ## Step 8 - Bind the provider
 
-File: EDIT `src/extension/src/gpu/binder/gpu_runtime_kernel_extension.cpp`, `GpuKernelBinder::bind_kernels()` (the
+File: EDIT `src/extension/src/gpu/binder/gpu_runtime_kernel_extension.cpp`, `GpuRuntimeKernelExtension::bind()` (the
 framework binder that PR #30 ships binds nothing and returns `true`). This is the only place an operation of the library
-binds its provider: there is no per-`ve<N>` registration file. Include the op and provider headers and register:
+binds its provider: there is no per-`ve<N>` registration file. Include the op and provider headers and register through
+the `IGpuExtensionRegistry` handed to `bind()`:
 
 ```cpp
 return registry.register_provider(ve<N>::<Op>::get_type_info_static(),
@@ -265,14 +266,14 @@ plugin needs no change. In the execution graph (`get_runtime_model`,
 
 ## Step 9 - Optional plugin-side pass
 
-Files: NEW `src/extension/src/gpu/ve1/passes/<pass>.{hpp,cpp}`, EDIT `GpuPassBinder::bind_passes()` in
+Files: NEW `src/extension/src/gpu/ve1/passes/<pass>.{hpp,cpp}`, EDIT `GpuRuntimeKernelExtension::bind()` in
 `src/extension/src/gpu/binder/gpu_runtime_kernel_extension.cpp`.
 Only if the op is produced by a fusion/decomposition. Two examples live in `tests/mocks/sample/sample_extension.cpp`:
 `FuseSampleScaleAdd` (`Add(Mul(x, alpha), beta) -> SampleScaleAdd`) and `FuseSampleScaleAddRelu`
 (`Relu(SampleScaleAdd) -> SampleScaleAdd(relu)`), registered right after it.
-Passes are registered through `IGpuPassBinder_v1::bind_passes()` at `PRE_GPU_TRANSFORMATIONS` only (`POST_GPU_TRANSFORMATIONS`
+Passes are registered through `IGpuPassRegistry::register_pass()`, reached from `GpuExtension::bind()`, at `PRE_GPU_TRANSFORMATIONS` only (`POST_GPU_TRANSFORMATIONS`
 does not exist in the SPI). **The registration order is the execution order**: a pass that consumes what another pass
-produces must be registered right after it. `content_hash()` of the pass binder must change when any pass changes.
+produces must be registered right after it. `GpuExtension::content_hash()` must change when any pass changes.
 The passes run only for a compilation that sets `ov::internal::enable_runtime_extension_passes`
 (`ENABLE_RUNTIME_EXTENSION_PASSES`); tests must pass it in the compile config.
 Naming convention of a fused node (same as built-in fusions): keep the friendly
@@ -329,8 +330,8 @@ layout below are all in `tests/mocks/sample/sample_extension.cpp`.
 | Entry | `src/extension/src/extension_entry.cpp` (framework only in PR #30) |
 | Provider | `src/extension/src/gpu/ve<N>/providers/<op>_provider.{hpp,cpp}` |
 | Kernel | `src/extension/src/gpu/ve<N>/kernels/ocl/<op>.cl` |
-| Registration | `src/extension/src/gpu/binder/gpu_runtime_kernel_extension.cpp` (`GpuKernelBinder::bind_kernels`) |
-| Pass (optional) | `src/extension/src/gpu/ve<N>/passes/<pass>.{hpp,cpp}`, bound in `GpuPassBinder::bind_passes` |
+| Registration | `src/extension/src/gpu/binder/gpu_runtime_kernel_extension.cpp` (`GpuRuntimeKernelExtension::bind`) |
+| Pass (optional) | `src/extension/src/gpu/ve<N>/passes/<pass>.{hpp,cpp}`, bound in `GpuRuntimeKernelExtension::bind` |
 | Build | `src/extension/CMakeLists.txt` (globs, no per-file edits), `src/extension/tests/CMakeLists.txt` |
 | Tests | `src/extension/tests/test_public_op.cpp`, `src/extension/tests/test_provider_logic.cpp`, `src/extension/tests/test_spi_binding.cpp`, `src/extension/tests/test_ext_scale_add_gpu.cpp`, `src/extension/tests/test_utils.hpp` |
 | Sample (reference, test only) | `src/extension/tests/mocks/sample/sample_extension.cpp` |
@@ -342,7 +343,7 @@ layout below are all in `tests/mocks/sample/sample_extension.cpp`.
 - Attribute missing in `visit_attributes()`: lost in IR, `NodeFactory` and GPU.
 - `StageSpec::args` order differs from the kernel parameter order.
 - Kernel not named `KERNEL_NAME` or not under `src/gpu/ve<N>/kernels/ocl/` (not embedded).
-- Op not registered in `GpuKernelBinder::bind_kernels()`: `check_op_completeness.py` fails (it reads
+- Op not registered in `GpuRuntimeKernelExtension::bind()` (and the `ve<N>` registrations header it delegates to): `check_op_completeness.py` fails (it reads
   `src/gpu/binder/gpu_runtime_kernel_extension.cpp`).
 - Hand written `content_hash()`.
 - `internal_buffers()` or `infer_outputs()` depending on tensor values.

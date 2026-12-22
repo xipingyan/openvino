@@ -100,8 +100,10 @@ export macro and is never installed.
 
 ## GPU
 
-Kernel providers implement `ov::intel_gpu::ext::IGpuKernelProvider`; plugin-side passes implement
-`ov::intel_gpu::ext::IGpuPassBinder_v1` (PRE transformations only). The GPU plugin executes providers through its
+Kernel providers implement `ov::intel_gpu::ext::IGpuKernelProvider`; everything the extension adds is registered in
+`ov::intel_gpu::ext::GpuExtension::bind()`, which receives one `IGpuExtensionRegistry`
+(`IGpuKernelRegistry::register_kernel_provider()` for providers, `IGpuPassRegistry::register_pass()` for
+plugin-side passes — PRE transformations only). The GPU plugin executes providers through its
 generic `external_op` primitive (the exec graph reports the extension op type, e.g. `SampleScaleAdd` for the sample,
 with `ext_provider`, `ext_attr.*` and the fused op names), supports static and dynamic shapes, and stores
 `provider_id` + `content_hash` in exported blobs so cached models are rebuilt when the kernels change. The adapter

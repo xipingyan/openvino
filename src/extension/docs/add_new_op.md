@@ -27,7 +27,7 @@
      `openvino/runtime/extension/op_attributes.hpp` (e.g. `float` becomes
      `double`);
    - keep geometry / dispatch math in pure functions testable without GPU;
-   - bind it in `GpuKernelBinder::bind_kernels()` of
+   - bind it in `GpuRuntimeKernelExtension::bind()` of
      `src/gpu/binder/gpu_runtime_kernel_extension.cpp` with
      `registry.register_provider(<Type>::get_type_info_static(),
      std::make_shared<<Type>Provider>(), error)`.

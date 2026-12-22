@@ -36,7 +36,8 @@ def load_ops(ops_yaml: Path):
     spec = importlib.util.spec_from_file_location("check_op_completeness", EXT_DIR / "tools" / "check_op_completeness.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    return module.parse_ops(ops_yaml)
+    # parse_ops returns (ops, compat_bridge): the export gate covers the ve<N> operations only.
+    return module.parse_ops(ops_yaml)[0]
 
 
 def run(*cmd):

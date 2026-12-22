@@ -15,7 +15,7 @@ which are bound to the runtime build.
 | OV patch | Same on Linux (SONAME `libopenvino.so.<soversion>`; the extension library has the same suffix, `ov_add_library_version` is called unconditionally and `ENABLE_LIBRARY_VERSIONING` decides) | loader, `check_exports.py` |
 | Cross-release compatibility window | None: no compatibility mode. A library built for another release is refused (SONAME, OpenVINO version, C ABI, toolchain) instead of being half-supported | handshake + `check_exports.py` |
 | C ABI | Incompatible manifest change → MAJOR; tail-only append → MINOR | handshake |
-| GPU SPI | `OV_GPU_EXTENSION_SPI_VERSION`, incremented with every change. Within one release each capability interface is versioned by its id (`IGpuKernelBinder_v1`, `IGpuPassBinder_v1`): an incompatible change of the types requires a new id, so several binders can coexist in one release | `query_interface` |
+| GPU SPI | `OV_GPU_EXTENSION_SPI_VERSION`, incremented with every change. Within one release the types are versioned by `GpuExtension::bind()`, which receives one `IGpuExtensionRegistry` holding both registries (`IGpuKernelRegistry`, `IGpuPassRegistry`): an incompatible change of the types requires a new SPI version, and an extension built for another version is refused | handshake, `GpuExtension::bind()` |
 | Toolchain | C++ ABI flags fingerprint must match | handshake |
 | Op semantics | `ve<N>`, independent from all of the above | `ops.yaml` |
 
@@ -23,7 +23,7 @@ which are bound to the runtime build.
 
 The same `master` source is built twice, each time against the SDK of the release it is meant for (never one binary for two
 releases: the rules above stay strict). The production sources are written against **exactly one SPI**: SPI 1 is the
-first released layout and already carries `ArgKind::INOUT` and `IGpuPassBinder_v1`, so `src/gpu/binder/` contains no
+first released layout and already carries `ArgKind::INOUT` and `GpuExtension::bind()`, so `src/gpu/binder/` contains no
 `#if OV_GPU_EXTENSION_SPI_VERSION` at all (R9, enforced by `check_purity.py --no-version-ifs`, which is a separate
 ctest gate).
 

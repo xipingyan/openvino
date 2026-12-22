@@ -48,7 +48,7 @@ snapshots never merge: `sdk_prev` is the truth of a release, `sdk_synthetic_v0` 
   `OV_GPU_EXTENSION_SPI_VERSION <op> k` literal of the sources compiled with the snapshot, and zero conditionals when
   `snap == master`.
 - The production binder (`src/extension/src/gpu/binder/`) is **not** compiled against a snapshot: it has no version
-  conditional at all (first released SPI = the SPI that already carries `ArgKind::INOUT` and `IGpuPassBinder_v1`, R9),
+  conditional at all (first released SPI = the SPI that already carries `ArgKind::INOUT` and `GpuExtension::bind`, R9),
   and `check_purity.py --no-version-ifs` enforces that.
 - Limits: only the SPI layer is simulated. libopenvino itself (`ov::Node`, `ov::Extension`, plugin behaviour) is still
   the one of master, so the C++ ABI and the SONAME of a real N-1 are not verified. When released packages with the SPI
