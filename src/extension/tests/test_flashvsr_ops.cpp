@@ -1812,7 +1812,7 @@ std::shared_ptr<ov::Model> make_internal_ops_model() {
     auto rms = std::make_shared<RMS>(x, gamma, 1e-6, element::f32);
     RoPE::Config config;
     config.rotary_ndims = 8;
-    config.cos_sin_ndims = 4;  // not serialized until B3 (a separate upstream PR): see expect_internal_ops_read()
+    config.cos_sin_ndims = 4;
     auto rope = std::make_shared<RoPE>(ov::OutputVector{rms, cos, sin}, config);
     return std::make_shared<ov::Model>(ov::OutputVector{rope}, ov::ParameterVector{x, gamma, cos, sin});
 }
@@ -1823,10 +1823,8 @@ void expect_internal_ops_read(ov::Core& core, const SerializedModel& ir) {
     ASSERT_NE(find_op<ov::op::internal::RMS>(model), nullptr);
     auto rope = find_op<ov::op::internal::RoPE>(model);
     ASSERT_NE(rope, nullptr);
-    // `cos_sin_ndims` is only serialized once B3 (`RoPE::visit_attributes`) lands as its own upstream PR
-    // (docs/upstream_ledger.md, plan §3 stage 2). Without it the attribute reads back as its default 0, so this asserts
-    // what this branch can guarantee: the rest of the configuration round-trips and the op is readable.
     EXPECT_EQ(rope->get_config().rotary_ndims, 8u);
+    EXPECT_EQ(rope->get_config().cos_sin_ndims, 4u);
 }
 
 }  // namespace
@@ -1866,5 +1864,57 @@ TEST(FlashVsrOpsIr, InternalOpsReadWithOwnRegistration) {
             add_internal_ops();
         }
         expect_internal_ops_read(core, ir);
+    }
+}
+
+TEST(FlashVsrOpsIr, InternalRoPECosSinNdimsGpuRoundTripParity) {
+    ov::Core core;
+    bool has_gpu = false;
+    for (const auto& d : core.get_available_devices()) {
+        has_gpu |= d.rfind("GPU", 0) == 0;
+    }
+    if (!has_gpu) {
+        GTEST_SKIP() << "No GPU device available";
+    }
+    core.add_extension(extension_library());
+
+    auto direct_model = make_internal_ops_model();
+    const auto ir = serialize(direct_model);
+    auto reloaded_model = core.read_model(ir.xml, ir.weights());
+    auto rope = find_op<ov::op::internal::RoPE>(reloaded_model);
+    ASSERT_NE(rope, nullptr);
+    EXPECT_EQ(rope->get_config().cos_sin_ndims, 4u);
+
+    auto run = [&](const std::shared_ptr<ov::Model>& model) {
+        auto compiled = core.compile_model(model, "GPU");
+        auto req = compiled.create_infer_request();
+        ov::Tensor x(element::f32, {1, 4, 2, 8});
+        ov::Tensor gamma(element::f32, {8});
+        ov::Tensor cos_t(element::f32, {1, 1, 4, 4});
+        ov::Tensor sin_t(element::f32, {1, 1, 4, 4});
+        auto fill = [](ov::Tensor& t, float base, float step) {
+            auto* p = t.data<float>();
+            for (size_t i = 0; i < t.get_size(); ++i) {
+                p[i] = base + step * static_cast<float>(i % 13);
+            }
+        };
+        fill(x, -0.5f, 0.1f);
+        fill(gamma, 0.8f, 0.05f);
+        fill(cos_t, 0.5f, 0.03f);
+        fill(sin_t, -0.4f, 0.04f);
+        req.set_input_tensor(0, x);
+        req.set_input_tensor(1, gamma);
+        req.set_input_tensor(2, cos_t);
+        req.set_input_tensor(3, sin_t);
+        req.infer();
+        const auto out = req.get_output_tensor(0);
+        return std::vector<float>(out.data<const float>(), out.data<const float>() + out.get_size());
+    };
+
+    const auto ref = run(direct_model);
+    const auto got = run(reloaded_model);
+    ASSERT_EQ(ref.size(), got.size());
+    for (size_t i = 0; i < ref.size(); ++i) {
+        EXPECT_NEAR(got[i], ref[i], 1e-4f) << "mismatch at index " << i;
     }
 }
