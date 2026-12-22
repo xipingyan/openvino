@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "intel_gpu/runtime/device_info.hpp"
+#include "intel_gpu/runtime/execution_config.hpp"
 #include "intel_gpu/runtime/extension_context.hpp"
 #include "openvino/core/extension.hpp"
 #include "openvino/core/model.hpp"
@@ -22,6 +23,12 @@ ext::GpuArch to_ext_gpu_arch(cldnn::gpu_arch arch);
 
 /// @brief Device capabilities exposed to runtime extensions.
 ext::DeviceCaps make_ext_device_caps(const cldnn::device_info& info, bool use_cm, bool cm_jit_supported);
+
+/// @brief Fails fast when the final config (defaults + user properties) requests runtime extension passes but the
+/// extensions could not be bound. Compilations that do not request extension passes are unaffected by a broken
+/// extension. The single check of every entry point that can run extension passes (compile / import / query_model and the
+/// batch size heuristics that transform the model).
+void validate_extension_registry(const cldnn::ExecutionConfig& config, const ExtensionContext& ext_ctx);
 
 /**
  * @brief Immutable snapshot of the GPU runtime extensions registered in an ov::Core.

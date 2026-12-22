@@ -55,6 +55,13 @@ ext::DeviceCaps make_ext_device_caps(const cldnn::device_info& info, bool use_cm
     return caps;
 }
 
+void validate_extension_registry(const cldnn::ExecutionConfig& config, const ExtensionContext& ext_ctx) {
+    if (config.get_enable_runtime_extension_passes() && !ext_ctx.error.empty()) {
+        OPENVINO_THROW("[GPU] Runtime extension passes are enabled (ENABLE_RUNTIME_EXTENSION_PASSES) but binding failed: ",
+                       ext_ctx.error);
+    }
+}
+
 namespace {
 
 struct StagedKernel {

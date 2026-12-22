@@ -5,7 +5,8 @@
 // ArgKind::INOUT: an input of a runtime extension kernel that the kernel also writes in place. The plugin records the
 // INOUT inputs in the external_op primitive, and rejects the model at three layers:
 //  Layer 1 (compile time, ProgramBuilder): the producer must be a Parameter or a ReadValue, and the write must be ordered
-//          against every other reader of that data (R31-1, R31-7: no tautological type assertion);
+//          against every other reader of that data, and the producer must be bound to that one input index only (R31-1,
+//          R31-7, R31-9: no tautological type assertion, no producer shared by two inputs);
 //  Layer 2 (final graph, external_op_inst constructor): the input must be bound to an input_layout or an optimized
 //          read_value, and must be dense - on the compile path and on the cache import path alike;
 //  Layer 3 (inference, SyncInferRequest): a tensor the plugin would copy into a separate device buffer (a plain host
@@ -200,6 +201,47 @@ class InoutExtension final : public GpuExtension {
 public:
     bool bind(IGpuExtensionRegistry& registry, std::string& error) const override {
         return registry.register_provider(ov::DiscreteTypeInfo{"InoutTestOp", "test"}, std::make_shared<InoutProvider>(), error);
+    }
+};
+
+// Declares both inputs INOUT: the same producer then feeds two INOUT indices.
+class BothInputsInoutProvider final : public IGpuKernelProvider {
+public:
+    std::string provider_id() const override {
+        return "BothInputsInout@test";
+    }
+    std::string content_hash() const override {
+        return "both-inputs-inout-test-1";
+    }
+    bool validate(const NodeView& view) const override {
+        return view.inputs.size() == 2 && view.inputs[0].type == ov::element::f32 && view.inputs[1].type == ov::element::f32;
+    }
+    std::vector<TensorDesc> infer_outputs(const NodeView& view) const override {
+        return {view.inputs.at(0)};
+    }
+    std::vector<uint32_t> inout_inputs(const NodeView&) const override {
+        return {0, 1};
+    }
+    std::vector<StageSpec> make_stages(const NodeView&) const override {
+        StageSpec stage;
+        stage.name = "update";
+        stage.language = KernelLanguage::OCL;
+        stage.source = kInoutKernelSource;
+        stage.args = {{ArgKind::INPUT, 0}, {ArgKind::INOUT, 1}, {ArgKind::OUTPUT, 0}, {ArgKind::SCALAR, 0}};
+        return {stage};
+    }
+    void dispatch(uint32_t, const RuntimeView& view, DispatchSpec& out) const override {
+        const size_t n = view.outputs.at(0).element_count();
+        out.lws = {16, 1, 1};
+        out.gws = {(n + 15) / 16 * 16, 1, 1};
+        out.scalars = {Scalar::make_u32(static_cast<uint32_t>(n))};
+    }
+};
+
+class BothInputsInoutExtension final : public GpuExtension {
+public:
+    bool bind(IGpuExtensionRegistry& registry, std::string& error) const override {
+        return registry.register_provider(ov::DiscreteTypeInfo{"InoutTestOp", "test"}, std::make_shared<BothInputsInoutProvider>(), error);
     }
 };
 
@@ -402,6 +444,41 @@ enum class AliasInput {
     READ_VALUE,          // the aliased input is the output of a ReadValue whose only consumer is the operation
     READ_VALUE_SIBLING,  // a ReadValue that also feeds a second consumer (output 1 of the model)
 };
+
+// The same producer feeding two inputs of the INOUT operation: the kernel binds one buffer, so the INOUT index it
+// declares cannot be distinguished from the other index bound to the same buffer.
+enum class DoubleBound {
+    PARAMETER,                       // the same Parameter feeds input 0 (regular) and input 1 (INOUT)
+    READ_VALUE,                      // the same ReadValue feeds input 0 (regular) and input 1 (INOUT), as in make_model()
+    READ_VALUE_BOTH_INOUT_INPUTS,    // the same ReadValue feeds input 0 and input 1, both declared INOUT
+};
+
+std::shared_ptr<ov::Model> make_double_bound_model(DoubleBound kind) {
+    const ov::Shape shape = {1, kN};
+    auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, shape);
+    x->output(0).set_names({"x"});
+    ov::ParameterVector params{x};
+    ov::SinkVector sinks;
+    std::shared_ptr<ov::Node> cache;
+    if (kind == DoubleBound::PARAMETER) {
+        cache = x;
+    }
+    // Input 0 and input 1 are the same output: one producer, two input indices.
+    auto op = std::make_shared<InoutTestOp>(cache, cache);
+    ov::ResultVector results{std::make_shared<ov::op::v0::Result>(op)};
+    if (kind != DoubleBound::PARAMETER) {
+        // Built like make_model(READ_VALUE): the op is the only consumer of the ReadValue and the state is written back
+        // through Assign(op, variable), so the check does not depend on the order in which the lowerings run.
+        auto variable = std::make_shared<ov::op::util::Variable>(ov::op::util::VariableInfo{shape, ov::element::f32, "cache"});
+        auto read_value = std::make_shared<ov::op::v6::ReadValue>(
+            ov::op::v0::Constant::create(ov::element::f32, shape, std::vector<float>(kN, 0.0f)),
+            variable);
+        op = std::make_shared<InoutTestOp>(read_value, read_value);
+        sinks.push_back(std::make_shared<ov::op::v6::Assign>(op, variable));
+        results = {std::make_shared<ov::op::v0::Result>(op)};
+    }
+    return std::make_shared<ov::Model>(results, sinks, params);
+}
 
 // Output 0 of the model is the aliased output; the ReadValue variants assign it back to the state.
 std::shared_ptr<ov::Model> make_alias_model(AliasInput kind) {
@@ -634,6 +711,51 @@ TEST_F(ExternalOpInout, read_value_with_a_shape_of_consumer_is_accepted) {
 // ... any other consumer of a ReadValue is rejected (R31-1: the read would degenerate into a temporary buffer).
 TEST_F(ExternalOpInout, read_value_with_a_second_value_consumer_is_rejected) {
     expect_inout_error(m_core, make_model(Cache::READ_VALUE_MULTI_USE), "must be the only consumer of a ReadValue");
+}
+
+// Layer 1: a producer of an INOUT input is bound to that one input only. The same Parameter feeds input 0 (regular) and
+// input 1 (INOUT): the kernel binds one buffer for both, so the declared INOUT index cannot be told from the other one.
+TEST_F(ExternalOpInout, parameter_shared_by_an_inout_and_a_regular_input_is_rejected) {
+    try {
+        m_core.compile_model(make_double_bound_model(DoubleBound::PARAMETER), test_device_name(), f32_config());
+        ADD_FAILURE() << "a Parameter feeding both an INOUT and a regular input is accepted";
+    } catch (const ov::Exception& e) {
+        const std::string message = e.what();
+        EXPECT_NE(message.find("input 1 is written in place"), std::string::npos) << message;
+        EXPECT_NE(message.find("input 0"), std::string::npos) << message;
+        EXPECT_NE(message.find("same buffer though it is not declared INOUT"), std::string::npos) << message;
+        EXPECT_NE(message.find("bound to that one input only"), std::string::npos) << message;
+    }
+}
+
+// Layer 1: same rule for a ReadValue producer. Both inputs are bound to the state when it is optimized away, and the
+// copy otherwise would still make the kernel write a buffer the declaration does not describe.
+TEST_F(ExternalOpInout, read_value_shared_by_an_inout_and_a_regular_input_is_rejected) {
+    try {
+        m_core.compile_model(make_double_bound_model(DoubleBound::READ_VALUE), test_device_name(), f32_config());
+        ADD_FAILURE() << "a ReadValue feeding both an INOUT and a regular input is accepted";
+    } catch (const ov::Exception& e) {
+        const std::string message = e.what();
+        EXPECT_NE(message.find("input 1 is written in place"), std::string::npos) << message;
+        EXPECT_NE(message.find("input 0"), std::string::npos) << message;
+        EXPECT_NE(message.find("bound to that one input only"), std::string::npos) << message;
+    }
+}
+
+// Layer 1: two inputs declared INOUT may not share a producer either: the plugin would record two INOUT indices for one
+// buffer.
+TEST_F(ExternalOpInout, read_value_shared_by_two_inout_inputs_is_rejected) {
+    ov::Core core;
+    core.add_extension(std::make_shared<BothInputsInoutExtension>());
+    try {
+        core.compile_model(make_double_bound_model(DoubleBound::READ_VALUE), test_device_name(), f32_config());
+        ADD_FAILURE() << "a ReadValue feeding two INOUT inputs is accepted";
+    } catch (const ov::Exception& e) {
+        const std::string message = e.what();
+        // check_inout_inputs() iterates the sorted {0, 1}: input 0 is the index reported as written in place.
+        EXPECT_NE(message.find("input 0 is written in place"), std::string::npos) << message;
+        EXPECT_NE(message.find("input 1 is bound to the same buffer"), std::string::npos) << message;
+    }
 }
 
 // Layer 1: an init subgraph of a ReadValue is not a data dependency of the operation, so its readers do not count as

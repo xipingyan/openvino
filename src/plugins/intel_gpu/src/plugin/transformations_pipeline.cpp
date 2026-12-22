@@ -991,10 +991,7 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
     OV_ITT_SCOPED_TASK(itt::domains::intel_gpu_plugin, "TransformationsPipeline::apply");
     using const_node_ptr = const std::shared_ptr<const ov::Node>;
 
-    if (config.get_enable_runtime_extension_passes() && !m_ext_ctx.error.empty()) {
-        OPENVINO_THROW("[GPU] ENABLE_RUNTIME_EXTENSION_PASSES is set, but runtime extension binding failed: ",
-                       m_ext_ctx.error);
-    }
+    validate_extension_registry(config, m_ext_ctx);
 
     const auto& defaultPrecisions = ov::pass::low_precision::precision_set::get_int8_support();
     const ov::element::TypeVector supported_woq_types =
@@ -1020,8 +1017,11 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
     if (infer_precision != ov::element::dynamic && !fp_precision_supported(infer_precision)) {
         infer_precision = fallback_precision;
     }
+    // One probe for the whole call: the process-wide CM JIT check runs once, and the pass-time caps below and the
+    // program-time caps (ops/external_op.cpp) see the same answer.
+    const bool cm_jit_probe = check_cm_jit_support(m_context->get_engine(), config);
     const bool cm_jit_supported = (device_info.arch == cldnn::gpu_arch::xe2 || device_info.arch == cldnn::gpu_arch::xe3) &&
-                                  check_cm_jit_support(m_context->get_engine(), config);
+                                  cm_jit_probe;
 
     // Runtime extensions: plugin-side passes. They run only for a compilation that asks for them
     // (ov::internal::enable_runtime_extension_passes), so loading an extension does not change other compilations.
@@ -1034,8 +1034,10 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
     if (ext_registry && ext_registry->has_passes()) {
         const bool use_cm = config.get_use_cm();
         ext_pass_ctx.inference_precision = infer_precision;
-        ext_pass_ctx.device =
-            make_ext_device_caps(device_info, use_cm, use_cm && check_cm_jit_support(m_context->get_engine(), config));
+        // The probe is hoisted above and shared with cm_jit_supported, so the caps a pass sees are the ones the program
+        // computes later. Only the probe is passed: the architecture gate belongs to make_ext_device_caps() callers, so
+        // cm_jit_supported would narrow the caps to xe2/xe3 while the program reports them for every architecture.
+        ext_pass_ctx.device = make_ext_device_caps(device_info, use_cm, use_cm && cm_jit_probe);
         // Extension passes may rely on fused names to copy_runtime_info.
         ov::pass::InitNodeInfo().run_on_model(func);
         if (ext_registry->run_passes(ext::GpuPassStage::PRE_GPU_TRANSFORMATIONS, func, ext_pass_ctx)) {

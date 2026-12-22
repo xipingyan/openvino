@@ -375,14 +375,15 @@ public:
                     const auto mem = instance.dep_memory_ptr(idx);
                     // Locking usm_device memory performs a blocking copy which, on an in-order queue, waits for the
                     // producers. Other allocations are mapped directly, so the producer must be waited for explicitly:
-                    // on an out-of-order queue only for the event of this input (no event means no pending work), on an
-                    // in-order queue there are no per-dependency events and the queue is drained (as primitive_inst
-                    // does for shape infer dependencies).
+                    // on an out-of-order queue only for the event of this input (no event means no pending work); on an
+                    // in-order queue there are no per-dependency events, so enqueue_marker({}) plus wait_for_events() is
+                    // the explicit wait point: the marker completes after everything already submitted to that queue,
+                    // which covers this input's producer (as primitive_inst does for shape infer deps).
                     const bool in_order = strm.get_queue_type() == QueueTypes::in_order;
                     const bool blocking_copy = mem && mem->get_allocation_type() == allocation_type::usm_device && in_order;
                     if (!blocking_copy) {
                         if (in_order) {
-                            strm.finish();
+                            strm.wait_for_events({strm.enqueue_marker({})});
                         } else if (const auto& producer_event = instance.dependencies().at(idx).first->get_impl_params()->out_event) {
                             strm.wait_for_events({producer_event});
                         }

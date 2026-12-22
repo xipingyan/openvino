@@ -82,15 +82,6 @@ ov::internal::WeightSharingCtxPtr extract_weight_sharing_context(ov::AnyMap& con
     return ctx;
 }
 
-// Fails fast when the final config (defaults + user properties) requests extension passes but the runtime extensions
-// could not be bound. Compilations that do not request extension passes are unaffected by a broken extension.
-void validate_extension_registry(const ExecutionConfig& config, const ExtensionContext& ext_ctx) {
-    if (config.get_enable_runtime_extension_passes() && !ext_ctx.error.empty()) {
-        OPENVINO_THROW("[GPU] Runtime extension passes are enabled (ENABLE_RUNTIME_EXTENSION_PASSES) but binding failed: ",
-                       ext_ctx.error);
-    }
-}
-
 // Operations served by a runtime extension kernel provider always need the new shape inference.
 void allow_new_shape_infer_for_extension_ops(ExecutionConfig& config, const ov::Model& model, const ExtensionContext& ext_ctx) {
     if (model_has_extension_op(model, ext_ctx)) {
@@ -1086,6 +1077,7 @@ uint32_t Plugin::get_max_batch_size(const ov::AnyMap& options) const {
     context->initialize();
 
     const auto ext_ctx = get_extension_context();
+    validate_extension_registry(config, ext_ctx);
     allow_new_shape_infer_for_extension_ops(config, *model, ext_ctx);
     config.finalize(context.get(), model.get());
 
@@ -1212,7 +1204,9 @@ uint32_t Plugin::get_optimal_batch_size(const ov::AnyMap& options) const {
 
     float L3_cache_size = static_cast<float>(device_info.max_global_cache_size);
     auto config = get_config_for_device(device_id);
-    auto cloned_model = clone_and_transform_model(model, config, context, get_extension_context());
+    const auto ext_ctx = get_extension_context();
+    validate_extension_registry(config, ext_ctx);
+    auto cloned_model = clone_and_transform_model(model, config, context, ext_ctx);
     ov::MemBandwidthPressure memPressure = ov::mem_bandwidth_pressure_tolerance(cloned_model, L3_cache_size);
     uint32_t batch = 1;
     if (memPressure.max_mem_tolerance != ov::MemBandwidthPressure::UNKNOWN) {

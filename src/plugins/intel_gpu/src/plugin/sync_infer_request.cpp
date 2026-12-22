@@ -1204,7 +1204,10 @@ std::vector<cldnn::event::ptr> SyncInferRequest::prepare_input(const std::string
     // Inputs written in place by an extension kernel (INOUT) must be checked before anything is allocated, reallocated or
     // copied below: rejecting after create_or_share_device_tensor() would already have allocated the buffer that the
     // in-place write is lost in, and the plugin does not copy inputs back. Only a tensor the plugin can bind to the
-    // kernel without copying is accepted. This is the single INOUT check of prepare_input().
+    // kernel without copying is accepted. This is the fail-fast check of prepare_input(). The host-copy branch below
+    // (line 1333) keeps its own check_inout_input_is_not_copied() call as the safety net: it is reached without the early
+    // check when a tensor the plugin does not expect to copy is copied after all. The type-conversion and generic-remote
+    // branches are covered by the early check alone.
     auto is_copied_to_device = [&]() {
         if (is_temporary_repacked_input || convert_needed || is_generic_remote) {
             return true;
@@ -1214,8 +1217,8 @@ std::vector<cldnn::event::ptr> SyncInferRequest::prepare_input(const std::string
         }
         const bool same_type = element_type == ::data_type_for_remote_tensor(element_type);
         if (usm_host_ptr) {
-            // A USM host tensor of this context is bound directly at line 1237; one from another context falls through
-            // to the host-copy path and must be rejected.
+            // A USM host tensor of this context is bound directly by the USM host bind branch below; one from another
+            // context falls through to the host-copy path and must be rejected.
             return !is_usm_host_tensor ||
                    (same_type && usm_host_ptr->get_impl()->get_original_memory()->get_allocation_type() != cldnn::allocation_type::usm_host);
         }
@@ -1318,7 +1321,6 @@ std::vector<cldnn::event::ptr> SyncInferRequest::prepare_input(const std::string
 
     cldnn::event::ptr ret_event = nullptr;
     if (convert_needed) {
-        check_inout_input_is_not_copied(m_inout_inputs, internal_name);
         if (is_remote_tensor_impl) {
             convert_and_copy(remote_tensor_impl_ptr->get_memory(), device_tensor->get_memory(), stream);
         } else {
@@ -1337,7 +1339,6 @@ std::vector<cldnn::event::ptr> SyncInferRequest::prepare_input(const std::string
                 ret_event = memory->copy_from(stream, src_ptr, need_lockable_mem || is_temporary_repacked_input);
             }
         } else if (is_generic_remote) {
-            check_inout_input_is_not_copied(m_inout_inputs, internal_name);
             user_tensor->copy_to(device_tensor);
         }
     }

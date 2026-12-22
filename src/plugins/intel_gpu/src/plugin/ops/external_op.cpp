@@ -78,7 +78,9 @@ bool is_shape_of(const ov::Node* node) {
 
 // A kernel writes an INOUT input in place. The write only reaches the caller (and is ordered against the other readers
 // of the data) if the input is the memory of a Parameter / ReadValue itself: a Convert or reorder in between would make
-// the kernel write a temporary copy. Every violation fails the compilation instead of silently losing the write.
+// the kernel write a temporary copy. The producer also has to feed exactly one input of the operation, and an INOUT
+// input: two inputs bound to the same buffer are one argument for the kernel, so the declared INOUT index and the index
+// that is actually written would diverge. Every violation fails the compilation instead of silently losing the write.
 void check_inout_inputs(const std::shared_ptr<ov::Node>& op, const std::vector<uint32_t>& inout_inputs) {
     if (inout_inputs.empty()) {
         return;
@@ -117,6 +119,29 @@ void check_inout_inputs(const std::shared_ptr<ov::Node>& op, const std::vector<u
                         " (",
                         producer->get_type_name(),
                         ")");
+        // One producer, one input index, and that index is the INOUT one: the bound argument of the kernel is a single
+        // buffer, so the declared (input, argument) association cannot be resolved otherwise. A second input bound to the
+        // same buffer - declared INOUT as well or not - would be written in place behind the back of its own declaration.
+        for (size_t i = 0; i < op->get_input_size(); i++) {
+            if (i == idx || op->input_value(i) != source) {
+                continue;
+            }
+            OPENVINO_ASSERT(false,
+                            "[GPU] ",
+                            name,
+                            ": input ",
+                            idx,
+                            " is written in place by the kernel, but input ",
+                            i,
+                            (std::find(inout_inputs.begin(), inout_inputs.end(), static_cast<uint32_t>(i)) != inout_inputs.end()
+                                 ? " is bound to the same buffer"
+                                 : " is bound to the same buffer though it is not declared INOUT"),
+                            " (produced by ",
+                            producer->get_friendly_name(),
+                            ", ",
+                            producer->get_type_name(),
+                            "): the producer of an INOUT input must be bound to that one input only");
+        }
         if (ov::is_type<ov::op::util::ReadValueBase>(producer)) {
             // ReadValue is a copy: it degenerates into a temporary buffer as soon as the data also reaches another
             // consumer, and the in-place write would then be lost. ShapeOf only reads the shape, so it is not a problem.
