@@ -10,6 +10,7 @@
 #include "binder/gpu_runtime_kernel_extension.hpp"
 #include "cm_provider_utils.hpp"
 #include "embedded_kernels.hpp"
+#include "ops/common/kv_cache_packing.hpp"
 
 namespace ov::op::extension::gpu {
 namespace {
@@ -18,8 +19,6 @@ using namespace ov::intel_gpu::ext;
 
 // Split-KV partition size of block_sparse_attention_decode.cm (its CMFLA_KV_PARTITION_SIZE).
 constexpr size_t kKvPartitionSize = 256;
-constexpr int64_t kByTokenMetaWidth = 4;
-constexpr int64_t kByChannelGroupSize = 16;
 
 enum InternalBuffer : uint32_t { EXP_SUMS = 0, MAX_LOGITS = 1, TMP_OUT = 2 };
 
@@ -214,18 +213,6 @@ StageSpec prefill_multisource_stage(const Geometry& g, const Config& c) {
     s.args.push_back({ArgKind::SCALAR, scalar++});  // num_k_blocks_cache
     s.args.push_back({ArgKind::SCALAR, scalar++});  // num_k_blocks_cur
     return s;
-}
-
-// Logical head size of a (possibly int8 packed) key_cache / value_cache.
-int64_t logical_head_size(int64_t physical, bool compressed, bool by_channel) {
-    if (by_channel) {
-        OPENVINO_ASSERT((physical * kByChannelGroupSize) % (kByChannelGroupSize + kByTokenMetaWidth) == 0,
-                        "BlockSparseAttention: key_cache's last dim (",
-                        physical,
-                        ") is not consistent with a BY_CHANNEL-packed logical head size");
-        return physical * kByChannelGroupSize / (kByChannelGroupSize + kByTokenMetaWidth);
-    }
-    return compressed ? physical - kByTokenMetaWidth : physical;
 }
 
 StageSpec cache_write_stage(const NodeView& view, const Config& c, bool is_key) {

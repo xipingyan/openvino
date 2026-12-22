@@ -5,20 +5,10 @@
 #include "openvino/extension/dev/ops/ve1/block_sparse_attention_cache_write.hpp"
 
 #include "ops/common/block_sparse_attention_shape_inference.hpp"
+#include "ops/common/kv_cache_packing.hpp"
 #include "ops/common/shape_infer_utils.hpp"
 
 namespace ov::op::extension::ve1 {
-
-namespace {
-
-// int8 KV-cache packing (see BlockSparseAttentionWithCacheWrite::get_packed_cache_last_dim()): BY_TOKEN appends a
-// fixed packed (f16 scale, f16 zero-point) pair per token, kByTokenMetaWidth `u8` bytes wide; BY_CHANNEL appends one
-// such pair per channel per kByChannelGroupSize-token group instead, so its total width scales with the logical head
-// size rather than staying fixed. Must match the constants of src/gpu/ve1/providers/block_sparse_attention_provider.cpp.
-constexpr int64_t kByTokenMetaWidth = 4;
-constexpr int64_t kByChannelGroupSize = 16;
-
-}  // namespace
 
 // ---------------------------------------------------------------------------------------------------
 // BlockSparseAttentionWithCacheWrite (dual source, INOUT KV cache write-back)
@@ -106,25 +96,24 @@ void BlockSparseAttentionWithCacheWrite::validate_and_infer_types() {
     if (compressed) {
         // key_cache/value_cache's own last dimension is wider than its logical E/Ev (room for the packed scale/zp
         // metadata); shape_infer() cross-validates their last dim against query's E, so it must see the LOGICAL
-        // width here. This is the inverse of get_packed_cache_last_dim().
+        // width here: logical_head_size() is the inverse of get_packed_cache_last_dim().
         for (size_t idx : {KEY_CACHE, VALUE_CACHE}) {
             auto& shape = input_shapes[idx];
             if (shape.rank().is_static() && shape.rank().get_length() == 4 && shape[3].is_static()) {
                 const int64_t physical = shape[3].get_length();
                 const bool by_channel = (idx == KEY_CACHE) && m_key_cache_by_channel;
                 if (by_channel) {
-                    NODE_VALIDATION_CHECK(
-                        this,
-                        (physical * kByChannelGroupSize) % (kByChannelGroupSize + kByTokenMetaWidth) == 0,
-                        "BlockSparseAttentionWithCacheWrite: key_cache's last dim (",
-                        physical,
-                        ") is not consistent with a BY_CHANNEL-packed logical head size (group size ",
-                        kByChannelGroupSize,
-                        ")");
-                    shape[3] = Dimension(physical * kByChannelGroupSize / (kByChannelGroupSize + kByTokenMetaWidth));
-                } else {
-                    shape[3] = Dimension(physical - kByTokenMetaWidth);
+                    NODE_VALIDATION_CHECK(this,
+                                          (physical * kByChannelGroupSize) %
+                                                  (kByChannelGroupSize + kByTokenMetaWidth) ==
+                                              0,
+                                          "BlockSparseAttentionWithCacheWrite: key_cache's last dim (",
+                                          physical,
+                                          ") is not consistent with a BY_CHANNEL-packed logical head size (group size ",
+                                          kByChannelGroupSize,
+                                          ")");
                 }
+                shape[3] = Dimension(logical_head_size(physical, compressed, by_channel));
             }
         }
     }
@@ -175,10 +164,7 @@ bool BlockSparseAttentionWithCacheWrite::has_evaluate() const {
 int64_t BlockSparseAttentionWithCacheWrite::get_packed_cache_last_dim(int64_t head_dim,
                                                                      bool compressed,
                                                                      bool by_channel) {
-    if (!compressed) {
-        return head_dim;
-    }
-    return by_channel ? head_dim + head_dim * kByTokenMetaWidth / kByChannelGroupSize : head_dim + kByTokenMetaWidth;
+    return packed_cache_last_dim(head_dim, compressed, by_channel);
 }
 
 }  // namespace ov::op::extension::ve1
