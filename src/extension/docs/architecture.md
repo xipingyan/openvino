@@ -78,15 +78,21 @@ flowchart LR
   values are not available there) and follows `execution_order()`.
 - Export stores `provider_id`, `content_hash` and the stage count; import fails
   (and Core recompiles) if the provider is missing or its hash changed.
-- Model cache compatibility: models that contain extension operations are
-  protected by the provider hash stored in the blob (see above).
-  `ENABLE_RUNTIME_EXTENSION_PASSES` is a caching property, so a model compiled with
-  and without the passes is cached separately, and until the opt-in is set no extension pass runs at all: loading an
-  extension does not change the cache key of any compilation that does not ask for the passes. When the passes are
-  requested, the pass fingerprint (the extensions' pass content hashes and the pass names, in execution order) is
-  stored as a private field of the exported compiled model and checked on import; a mismatch makes the import fail
-  with a dedicated error, Core removes the cache entry and recompiles. There is no read-only "extension fingerprint"
-  caching property: the fingerprint lives inside the blob, not in the model cache key.
+- Extension op types and provider ids are also reported in the execution-graph
+  info of the compiled model (`graph.cpp`), not only in the blob.
+- Model cache compatibility, two independent mechanisms:
+  - Models that contain extension operations are protected by the provider hash
+    stored in the blob (see above).
+  - `ENABLE_RUNTIME_EXTENSION_PASSES` is a caching property, so a model compiled with
+    and without the passes is cached separately, and until the opt-in is set no extension pass runs at all: loading an
+    extension does not change the cache key of any compilation that does not ask for the passes. When the passes are
+    requested, the plugin additionally serves `ov::intel_gpu::runtime_extension_pass_fingerprint`, a read-only caching
+    property computed in `Plugin::get_metric()` from `GpuExtensionRegistry::pass_fingerprint()`: FNV-1a-64 over the
+    extensions' pass content hashes, pass names, priorities and stages in execution order, empty when the passes are not
+    enabled or no loaded extension provides any. Different pass sets therefore produce different model cache keys
+    instead of sharing a blob. The fingerprint is never serialized: the exported compiled model has the same layout and
+    the same `runtime_requirements_version` with and without the passes, and the import does not compare it against
+    anything (a stale pass set is excluded by the cache key, not detected on import).
 
 ## Two OpenVINO releases from one source
 

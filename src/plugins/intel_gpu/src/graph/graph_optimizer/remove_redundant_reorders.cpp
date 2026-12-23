@@ -552,6 +552,12 @@ void remove_redundant_reorders::run(program& p) {
         const auto& usr = node_ptr->get_users().front();
         auto& dep = node_ptr->get_dependency(0);
 
+        // A dense-I/O node writes its outputs as dense arrays: padding merged by the reorder would make its kernel
+        // write past the dense buffer bounds.
+        if (dep.requires_dense_io()) {
+            continue;
+        }
+
         auto quantize_opt = usr->is_type<quantize>() &&
                             (dep.get_output_layout().format == format::b_fs_yx_fsv16 || dep.get_output_layout().format == format::bfyx ||
                              (dep.get_output_layout().format == format::fs_b_yx_fsv32 && !lo.has_all_enabled_onednn_impls_optimization_attribute()));

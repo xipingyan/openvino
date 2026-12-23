@@ -253,6 +253,80 @@ TEST(external_op_dense_io, crop_feeding_the_kernel_is_not_in_place) {
     }
 }
 
+// The output of the kernel is shared by two consumers, an OpenCL convolution and an activation: the output of the
+// kernel stays dense and each consumer keeps reading the layout it planned, through a reorder that carries the padding
+// it asked for, so the padding is never folded back onto the dense kernel output. The numerical result is compared
+// against the same network without the extension, so the copy kernel is checked against a reference, not against the
+// raw input of a convolution.
+TEST(external_op_dense_io, padding_is_not_folded_into_the_kernel_output) {
+    tests::random_generator rg(GET_SUITE_NAME);
+    auto& engine = get_test_engine();
+    const layout in_layout{{1, 4, 8, 8}, data_types::f32, format::bfyx};
+    auto input = engine.allocate_memory(in_layout);
+    set_values(input, rg.generate_random_1d<float>(in_layout.count(), -1, 1));
+    auto weights = engine.allocate_memory({{4, 4, 3, 3}, data_types::f32, format::bfyx});
+    set_values(weights, rg.generate_random_1d<float>(4 * 4 * 9, -1, 1));
+
+    // `with_extension`: both consumers read the extension kernel "producer"; the reference network keeps the identical
+    // topology but replaces the kernel with a pass-through activation that has no effect on the values.
+    const auto build = [&](bool with_extension, const ExecutionConfig& config) {
+        topology topology;
+        topology.add(input_layout("input", in_layout));
+        topology.add(data("weights", weights));
+        if (with_extension) {
+            topology.add(copy_op("producer", input_info("input")));
+        } else {
+            topology.add(activation("producer", input_info("input"), activation_func::none));
+        }
+        topology.add(convolution("conv", input_info("producer"), "weights", "", 1, {1, 1}, {1, 1}, {1, 1}, {1, 1}, false));
+        // A second consumer of the producer keeps the topology of both networks identical.
+        topology.add(activation("tap", input_info("producer"), activation_func::relu));
+        auto ext_ctx = with_extension ? make_ext_ctx() : ov::intel_gpu::ExtensionContext{};
+        return network(make_program(engine, topology, config, std::move(ext_ctx)));
+    };
+
+    ExecutionConfig ext_config = make_config(engine, false);
+    ext_config.set_property(ov::intel_gpu::force_implementations(
+        ov::intel_gpu::ImplForcingMap{{"producer", {format::bfyx, "", impl_types::ocl}},
+                                      {"conv", {format::bfyx, "", impl_types::ocl}}}));
+    network ext_network = build(true, ext_config);
+    ext_network.set_input_data("input", input);
+    auto ext_outputs = ext_network.execute();
+
+    ExecutionConfig ref_config = make_config(engine, false);
+    ref_config.set_property(ov::intel_gpu::force_implementations(
+        ov::intel_gpu::ImplForcingMap{{"producer", {format::bfyx, "", impl_types::ocl}},
+                                      {"conv", {format::bfyx, "", impl_types::ocl}}}));
+    network ref_network = build(false, ref_config);
+    ref_network.set_input_data("input", input);
+    auto ref_outputs = ref_network.execute();
+
+    const auto& ext = ext_network.get_program()->get_node("producer");
+    // Neither consumer may fold its padding into the dense kernel output.
+    EXPECT_FALSE(ext.get_output_layout(0).data_padding);
+
+    // The convolution reads through a reorder that carries the padding it asked for, or reads the dense output
+    // directly; in both cases the layout handed to the convolution is the one the pass planned.
+    const auto& conv_input = ext_network.get_program()->get_node("conv").get_dependency(0);
+    if (conv_input.is_type<reorder>()) {
+        EXPECT_EQ(conv_input.get_dependency(0).id(), "producer");
+    } else {
+        EXPECT_EQ(conv_input.id(), "producer");
+        EXPECT_FALSE(conv_input.get_output_layout(0).data_padding);
+    }
+
+    // Numerical parity against the reference network without the extension.
+    for (const auto& id : {"conv", "tap"}) {
+        const auto ext_values = read(ext_outputs.at(id).get_memory());
+        const auto ref_values = read(ref_outputs.at(id).get_memory());
+        ASSERT_EQ(ext_values.size(), ref_values.size()) << id;
+        for (size_t i = 0; i < ref_values.size(); ++i) {
+            // A tolerance absorbs the layout-dependent floating-point rounding of the OpenCL convolution.
+            ASSERT_NEAR(ext_values[i], ref_values[i], 1e-4f) << id << " index " << i;
+        }
+    }
+}
+
 // Per-extension isolation: when two extensions claim the same operation type / provider id, that key is conflicted (the
 // first loaded extension never wins silently) and reported in `error`, while an unrelated healthy extension stays usable.
 TEST(extension_registry, binding_failure_isolates_only_the_failing_extension) {

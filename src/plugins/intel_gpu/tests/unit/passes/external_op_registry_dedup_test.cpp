@@ -74,7 +74,7 @@ struct Counters {
 
 // Registers one provider (provider id `provider_id`, operation type `op_name`) and the passes `pass_names` (all at
 // PRE_GPU_TRANSFORMATIONS, with the priorities `priorities`, 0 where none is given).
-class MockExtension final : public GpuExtension {
+class MockExtension : public GpuExtension {
 public:
     MockExtension(std::string provider_id,
                   std::string op_name,
@@ -143,6 +143,39 @@ private:
     Counters& m_counters;
 };
 
+// Three distinct GpuExtension classes: the type info name of an extension is the name its diagnostics use, so a
+// conflict among them can only name all three claimants if the claimant list of the key is complete.
+#define OV_GPU_TEST_EXTENSION_TYPE_INFO(CLASS, NAME)                                         \
+public:                                                                                      \
+    static const ov::DiscreteTypeInfo& get_type_info_static() {                              \
+        static const ov::DiscreteTypeInfo type_info{NAME, "gpu_spi_1",                       \
+                                                    &MockExtension::get_type_info_static()}; \
+        return type_info;                                                                    \
+    }                                                                                        \
+    const ov::DiscreteTypeInfo& get_type_info() const override {                             \
+        return get_type_info_static();                                                       \
+    }
+
+class MockExtAlpha final : public MockExtension {
+    OV_GPU_TEST_EXTENSION_TYPE_INFO(MockExtAlpha, "MockExtAlpha")
+public:
+    using MockExtension::MockExtension;
+};
+
+class MockExtBeta final : public MockExtension {
+    OV_GPU_TEST_EXTENSION_TYPE_INFO(MockExtBeta, "MockExtBeta")
+public:
+    using MockExtension::MockExtension;
+};
+
+class MockExtGamma final : public MockExtension {
+    OV_GPU_TEST_EXTENSION_TYPE_INFO(MockExtGamma, "MockExtGamma")
+public:
+    using MockExtension::MockExtension;
+};
+
+#undef OV_GPU_TEST_EXTENSION_TYPE_INFO
+
 // A cache directory unique to the process that runs the test, removed on every exit path (RAII): two test runs must never
 // share a compiled blob.
 struct TempCacheDir {
@@ -198,8 +231,9 @@ TEST(extension_registry, foreign_extensions_are_ignored) {
     EXPECT_EQ(error, "untouched");
 }
 
-// The same provider id registered by two extensions: the id is conflicted, the first loaded extension does not win
-// silently. The conflict is reported by name, the other kernels and the passes of both extensions stay usable.
+// The same provider id registered by two extensions: the id is conflicted and so are the operation types bound to it,
+// the first loaded extension does not win silently. The conflict is reported by name, the other kernels and the passes
+// of both extensions stay usable.
 TEST(extension_registry, same_provider_id_conflicts_for_both_extensions) {
     Counters c1, c2, c3;
     auto a = std::make_shared<MockExtension>("Op@ve1", "OpA", std::vector<std::string>{"pass.A"}, c1);
@@ -213,7 +247,14 @@ TEST(extension_registry, same_provider_id_conflicts_for_both_extensions) {
     EXPECT_EQ(c2.binds, 1);
     EXPECT_EQ(registry->find_provider(std::string("Op@ve1")), nullptr);
     EXPECT_NE(registry->conflict_error(std::string("Op@ve1")).find("Op@ve1"), std::string::npos);
-    EXPECT_TRUE(registry->conflict_error(ov::DiscreteTypeInfo{"OpA", "test"}).empty());
+    // Both operation types are bound to the conflicted id: neither of them resolves, and either diagnostic names the
+    // conflicted id so that the reason is visible from the operation type as well.
+    const ov::DiscreteTypeInfo type_a{"OpA", "test"};
+    const ov::DiscreteTypeInfo type_b{"OpB", "test"};
+    EXPECT_EQ(registry->find_provider(type_a), nullptr) << "OpA resolves although its provider id is conflicted";
+    EXPECT_EQ(registry->find_provider(type_b), nullptr) << "OpB resolves although its provider id is conflicted";
+    EXPECT_NE(registry->conflict_error(type_a).find("Op@ve1"), std::string::npos) << registry->conflict_error(type_a);
+    EXPECT_NE(registry->conflict_error(type_b).find("Op@ve1"), std::string::npos) << registry->conflict_error(type_b);
     // The healthy extension is not affected.
     EXPECT_NE(registry->find_provider(std::string("OpC@ve1")), nullptr);
     EXPECT_NE(registry->find_provider(ov::DiscreteTypeInfo{"OpC", "test"}), nullptr);
@@ -241,6 +282,67 @@ TEST(extension_registry, same_op_type_conflicts_for_both_extensions) {
     EXPECT_NE(error.find("'Op'"), std::string::npos) << error;
     EXPECT_NE(registry->find_provider(ov::DiscreteTypeInfo{"OpC", "test"}), nullptr);
     EXPECT_TRUE(registry->conflict_error(ov::DiscreteTypeInfo{"OpC", "test"}).empty());
+}
+
+// Distinct operation types sharing one provider id: both entries are conflicted, so no key resolves while its partner
+// does not, and neither key is reported as a single-extension conflict.
+TEST(extension_registry, shared_provider_id_conflicts_both_distinct_op_types) {
+    Counters c1, c2, c3;
+    auto a = std::make_shared<MockExtension>("Shared@ve1", "OpT1", std::vector<std::string>{"pass.A"}, c1);
+    auto b = std::make_shared<MockExtension>("Shared@ve1", "OpT2", std::vector<std::string>{"pass.B"}, c2);
+    auto healthy = std::make_shared<MockExtension>("OpC@ve1", "OpC", std::vector<std::string>{"pass.C"}, c3);
+
+    std::string error;
+    const auto registry = GpuExtensionRegistry::create({a, b, healthy}, &error);
+    ASSERT_NE(registry, nullptr) << error;
+    const ov::DiscreteTypeInfo type1{"OpT1", "test"};
+    const ov::DiscreteTypeInfo type2{"OpT2", "test"};
+    EXPECT_EQ(registry->find_provider(type1), nullptr) << "OpT1 resolves although its provider id is conflicted";
+    EXPECT_EQ(registry->find_provider(type2), nullptr) << "OpT2 resolves although its provider id is conflicted";
+    EXPECT_EQ(registry->find_provider(std::string("Shared@ve1")), nullptr);
+    EXPECT_NE(registry->conflict_error(type1).find("'OpT1'"), std::string::npos) << registry->conflict_error(type1);
+    EXPECT_NE(registry->conflict_error(type2).find("'OpT2'"), std::string::npos) << registry->conflict_error(type2);
+    EXPECT_NE(registry->conflict_error(std::string("Shared@ve1")).find("Shared@ve1"), std::string::npos);
+    EXPECT_NE(error.find("Shared@ve1"), std::string::npos) << error;
+    // The healthy extension and the passes of the conflicted ones are unaffected.
+    EXPECT_NE(registry->find_provider(ov::DiscreteTypeInfo{"OpC", "test"}), nullptr);
+    // Every extension counts the passes it registered in its own counters: running the passes of `a` increments `c1`.
+    EXPECT_EQ(run_registered_passes(registry, c1), 1);
+    EXPECT_EQ(c1.executed_passes, std::vector<std::string>{"pass.A"});
+    EXPECT_EQ(c2.passes_registered, 1);
+    EXPECT_EQ(c3.passes_registered, 1);
+}
+
+// Three distinct extension classes claim the same operation type: the diagnostic names all three claimants, not only
+// the first two, and the conflict is reported once.
+TEST(extension_registry, three_way_conflict_names_every_claimant) {
+    // Three distinct GpuExtension classes: the diagnostic names the classes, so the assertion proves that every
+    // claimant is collected, not only the one the first two entries of one parameterised class would expose.
+    Counters alpha_counters, beta_counters, gamma_counters;
+    auto alpha = std::make_shared<MockExtAlpha>("Op@alpha", "Op", std::vector<std::string>{}, alpha_counters);
+    auto beta = std::make_shared<MockExtBeta>("Op@beta", "Op", std::vector<std::string>{}, beta_counters);
+    auto gamma = std::make_shared<MockExtGamma>("Op@gamma", "Op", std::vector<std::string>{}, gamma_counters);
+    Counters healthy_counters;
+    auto healthy = std::make_shared<MockExtension>("OpHealthy@ve1", "OpHealthy", std::vector<std::string>{}, healthy_counters);
+    std::string error;
+    const auto registry = GpuExtensionRegistry::create({alpha, beta, gamma, healthy}, &error);
+    ASSERT_NE(registry, nullptr) << error;
+    // The same operation type is claimed by the three extensions: none of them resolves any more.
+    EXPECT_EQ(registry->find_provider(std::string("Op@alpha")), nullptr);
+    EXPECT_EQ(registry->find_provider(std::string("Op@beta")), nullptr);
+    EXPECT_EQ(registry->find_provider(std::string("Op@gamma")), nullptr);
+    const ov::DiscreteTypeInfo conflicted_type{"Op", "test"};
+    EXPECT_EQ(registry->find_provider(conflicted_type), nullptr);
+    const auto message = registry->conflict_error(conflicted_type);
+    EXPECT_NE(message.find("'Op'"), std::string::npos) << message;
+    // Every claimant is named in the diagnostic, in load order, and the conflict is reported exactly once. The operation
+    // types of the three provider ids are only unavailable because of the disputed type, so they are not pushed into
+    // `error`: it holds the single root cause, which is why the per-key diagnostic matches it.
+    const std::string expected = "operation type 'Op' is registered by runtime extensions MockExtAlpha, MockExtBeta and MockExtGamma";
+    EXPECT_EQ(message, expected) << message;
+    EXPECT_EQ(error, expected) << error;
+    // The healthy extension is unaffected.
+    EXPECT_NE(registry->find_provider(ov::DiscreteTypeInfo{"OpHealthy", "test"}), nullptr);
 }
 
 // The same pass name registered by two extensions: the second extension is rejected together with its kernels.

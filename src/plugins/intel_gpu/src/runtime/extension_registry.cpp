@@ -135,6 +135,37 @@ private:
     std::set<std::string> pass_names;
 };
 
+/// @brief Joins the names of the extensions that claimed one key into the `a`, `b` and `c` form of a diagnostic.
+std::string join_claimants(const std::vector<size_t>& claimants, const std::vector<std::string>& extension_names) {
+    std::string joined;
+    for (size_t i = 0; i < claimants.size(); i++) {
+        if (i != 0) {
+            joined += i + 1 == claimants.size() ? " and " : ", ";
+        }
+        joined += extension_names[claimants[i]];
+    }
+    return joined;
+}
+
+/// @brief Appends the extension index `claimant` unless it is already listed: the same extension may claim one key
+/// through several kernels, which is not a conflict, and the first-seen order is kept. Claimants are deduplicated by
+/// the committed extension index, not by its name: two distinct extensions that report the same type info name are two
+/// claimants of the key, and dropping one of them would hide a real conflict.
+void add_claimant(std::vector<size_t>& claimants, size_t claimant) {
+    if (std::find(claimants.begin(), claimants.end(), claimant) == claimants.end()) {
+        claimants.push_back(claimant);
+    }
+}
+
+/// @brief One kernel of a committed extension, kept until every extension has been scanned so that the conflicts are
+/// resolved independently of the load order.
+struct KernelClaim {
+    ov::DiscreteTypeInfo op_type;
+    std::string provider_id;
+    std::shared_ptr<const ext::IGpuKernelProvider> provider;
+    size_t ext_index = 0;  // index into the committed extension names
+};
+
 /// @brief Binds one extension into `staging`. Returns an empty string on success, otherwise why it cannot be committed.
 std::string bind_extension(const ext::GpuExtension& extension, Staging& staging) {
     // Binding is foreign code: an exception thrown by it is reported as an error and never escapes create().
@@ -166,10 +197,11 @@ GpuExtensionRegistry::Ptr GpuExtensionRegistry::create(const std::vector<ov::Ext
     std::shared_ptr<GpuExtensionRegistry> registry(new GpuExtensionRegistry());
     std::unordered_set<const ov::Extension*> seen_extensions;
     std::vector<std::string> errors;
-    // Name of the extension that first registered a key: later claims of the same key are conflicts, also after the key
-    // was removed from the registry tables.
-    std::map<ov::DiscreteTypeInfo, std::string> type_owners;
-    std::map<std::string, std::string> id_owners;
+    // Kernels of the extensions that were committed, in load order, with the index of the extension that registered
+    // them. Conflicts are resolved over this whole set once every extension has been scanned, so the outcome never
+    // depends on the load order.
+    std::vector<KernelClaim> claims;
+    std::vector<std::string> extension_names;
     for (const auto& ext : extensions) {
         auto ext_obj = ext;
         if (auto so_ext = std::dynamic_pointer_cast<ov::detail::SOExtension>(ext_obj)) {
@@ -205,37 +237,86 @@ GpuExtensionRegistry::Ptr GpuExtensionRegistry::create(const std::vector<ov::Ext
             continue;
         }
 
-        // Commit. An operation type or provider id that another extension owns is conflicted: it is removed from the
-        // tables so that the first loaded extension never wins silently, the other kernels of both extensions stay usable.
+        // The staged kernels of a committed extension take part in the conflict resolution below, together with the
+        // kernels of every other committed extension.
+        const size_t ext_index = extension_names.size();
+        extension_names.push_back(ext_name);
         for (auto& kernel : staging.kernels) {
-            const auto type_owner = type_owners.find(kernel.op_type);
-            const auto id_owner = id_owners.find(kernel.provider_id);
-            if (type_owner != type_owners.end()) {
-                auto message = std::string("operation type '") + kernel.op_type.name + "' is registered by both runtime extension " + type_owner->second +
-                               " and runtime extension " + ext_name;
-                registry->m_by_type.erase(kernel.op_type);
-                errors.push_back(message);
-                registry->m_conflicted_types.emplace(kernel.op_type, std::move(message));
-            }
-            if (id_owner != id_owners.end()) {
-                auto message = "provider id '" + kernel.provider_id + "' is registered by both runtime extension " + id_owner->second +
-                               " and runtime extension " + ext_name;
-                registry->m_by_id.erase(kernel.provider_id);
-                errors.push_back(message);
-                registry->m_conflicted_ids.emplace(kernel.provider_id, std::move(message));
-            }
-            if (type_owner != type_owners.end() || id_owner != id_owners.end()) {
-                continue;
-            }
-            type_owners.emplace(kernel.op_type, ext_name);
-            id_owners.emplace(kernel.provider_id, ext_name);
-            registry->m_by_id.emplace(kernel.provider_id, kernel.provider);
-            registry->m_by_type.emplace(kernel.op_type, std::move(kernel.provider));
+            claims.push_back({kernel.op_type, kernel.provider_id, std::move(kernel.provider), ext_index});
         }
         for (auto& pass : staging.passes) {
             registry->m_passes.push_back({gpu_ext->content_hash(), pass.name, pass.stage, pass.priority, std::move(pass.register_fn)});
         }
         registry->m_owners.push_back(ext);
+    }
+
+    // Resolve the conflicts over every committed kernel. An operation type or a provider id claimed by several
+    // extensions is conflicted, and so is the partner key of every kernel that touches a conflicted key: a kernel is
+    // only committed when both of its keys are claimed by one extension, so no key ever resolves to a kernel whose
+    // partner key does not. Consequently no extension wins silently, while the other kernels of those extensions stay
+    // usable. The claimant lists are collected in one pass over all kernels, so a third claimant is named and the
+    // outcome is independent of the load order.
+    std::map<ov::DiscreteTypeInfo, std::vector<size_t>> type_claimants;
+    std::map<std::string, std::vector<size_t>> id_claimants;
+    for (const auto& claim : claims) {
+        add_claimant(type_claimants[claim.op_type], claim.ext_index);
+        add_claimant(id_claimants[claim.provider_id], claim.ext_index);
+    }
+    const auto is_disputed = [](const auto& entry) {
+        return entry.second.size() > 1;
+    };
+    // Pass A: the keys claimed by more than one extension, each reported once together with its root cause.
+    std::set<ov::DiscreteTypeInfo> disputed_types;
+    std::set<std::string> disputed_ids;
+    for (const auto& entry : type_claimants) {
+        if (is_disputed(entry)) {
+            disputed_types.insert(entry.first);
+        }
+    }
+    for (const auto& entry : id_claimants) {
+        if (is_disputed(entry)) {
+            disputed_ids.insert(entry.first);
+        }
+    }
+    for (const auto& entry : type_claimants) {
+        if (disputed_types.count(entry.first) == 0) {
+            continue;
+        }
+        const std::string message = std::string("operation type '") + entry.first.name +
+                                    "' is registered by runtime extensions " + join_claimants(entry.second, extension_names);
+        registry->m_conflicted_types[entry.first] = message;
+        errors.push_back(message);
+    }
+    for (const auto& entry : id_claimants) {
+        if (disputed_ids.count(entry.first) == 0) {
+            continue;
+        }
+        const std::string message = "provider id '" + entry.first + "' is registered by runtime extensions " +
+                                    join_claimants(entry.second, extension_names);
+        registry->m_conflicted_ids[entry.first] = message;
+        errors.push_back(message);
+    }
+    // Pass B: the partner keys. A key that is not disputed itself but only belongs to a disputed one is unavailable as
+    // a consequence of the pass A conflict rather than on its own: its diagnostic names the disputed key it follows
+    // from and stays out of `errors`, so that every root cause is reported exactly once.
+    for (const auto& claim : claims) {
+        if (disputed_types.count(claim.op_type) == 0 && disputed_ids.count(claim.provider_id) != 0) {
+            registry->m_conflicted_types[claim.op_type] =
+                std::string("operation type '") + claim.op_type.name + "' is unavailable: its " +
+                registry->m_conflicted_ids.at(claim.provider_id);
+        }
+        if (disputed_ids.count(claim.provider_id) == 0 && disputed_types.count(claim.op_type) != 0) {
+            registry->m_conflicted_ids[claim.provider_id] =
+                "provider id '" + claim.provider_id + "' is unavailable: its " + registry->m_conflicted_types.at(claim.op_type);
+        }
+    }
+    // Pass C: only the kernels whose two keys are available are committed.
+    for (const auto& claim : claims) {
+        if (registry->m_conflicted_types.count(claim.op_type) != 0 || registry->m_conflicted_ids.count(claim.provider_id) != 0) {
+            continue;
+        }
+        registry->m_by_type.emplace(claim.op_type, claim.provider);
+        registry->m_by_id.emplace(claim.provider_id, claim.provider);
     }
 
     if (error != nullptr && !errors.empty()) {
