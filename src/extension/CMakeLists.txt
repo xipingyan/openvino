@@ -43,7 +43,20 @@ endif()
 # build time and regenerates the build system when a file is added or removed.
 #
 file(GLOB_RECURSE OV_EXT_SOURCES CONFIGURE_DEPENDS ${OV_EXT_ROOT}/src/*.cpp)
-file(GLOB_RECURSE OV_EXT_KERNELS CONFIGURE_DEPENDS ${OV_EXT_ROOT}/src/gpu/*/kernels/ocl/*.cl)
+file(GLOB_RECURSE OV_EXT_KERNELS CONFIGURE_DEPENDS ${OV_EXT_ROOT}/src/gpu/*/kernels/ocl/*.cl ${OV_EXT_ROOT}/src/gpu/*/kernels/cm/*.cm)
+# Private kernel headers (e.g. src/gpu/ve1/kernels/cm/include) are inlined into the kernels that include them. They are
+# part of src/, so they contribute to kernels::sources_hash as well.
+file(GLOB_RECURSE OV_EXT_KERNEL_HEADERS CONFIGURE_DEPENDS ${OV_EXT_ROOT}/src/gpu/*/kernels/*/include/*.hpp)
+set(embed_include_args)
+set(embed_include_dirs)
+foreach(header IN LISTS OV_EXT_KERNEL_HEADERS)
+    get_filename_component(header_dir ${header} DIRECTORY)
+    list(APPEND embed_include_dirs ${header_dir})
+endforeach()
+list(REMOVE_DUPLICATES embed_include_dirs)
+foreach(dir IN LISTS embed_include_dirs)
+    list(APPEND embed_include_args --include-dir ${dir})
+endforeach()
 # Every file of the library (sources, headers, kernels) contributes to kernels::sources_hash.
 file(GLOB_RECURSE OV_EXT_HASH_INPUTS CONFIGURE_DEPENDS ${OV_EXT_ROOT}/src/* ${OV_EXT_ROOT}/include/*)
 
@@ -62,6 +75,7 @@ add_custom_command(
     COMMAND ${Python3_EXECUTABLE} ${OV_EXT_ROOT}/cmake/embed_kernels.py
             --out ${OV_EXT_EMBEDDED_HEADER}
             --namespace ov::op::extension::gpu::kernels
+            ${embed_include_args}
             --hash-dir ${OV_EXT_ROOT}/src
             --hash-dir ${OV_EXT_ROOT}/include
             ${OV_EXT_KERNELS}
@@ -230,8 +244,19 @@ if(OV_EXT_STANDALONE)
     enable_testing()
 endif()
 set(OV_EXT_PUBLIC_API_BASE "auto" CACHE STRING "Git revision the R11 public API check compares with ('auto': merge-base with master)")
+# The legacy_retire_in dates of ops.yaml are compared with the version of the build: in the installed package
+# (<ov package>/tests/tests) the OpenVINO tree is not next to the script, so the version is passed explicitly. The script
+# falls back to the same version header when it runs from the source tree (a plain `python3 tools/...` invocation).
+if(DEFINED OpenVINO_VERSION AND NOT OpenVINO_VERSION STREQUAL "")
+    set(OV_EXT_OP_COMPLETENESS_VERSION_ARG --ov-version "${OpenVINO_VERSION}")
+else()
+    set(OV_EXT_OP_COMPLETENESS_VERSION_ARG)
+endif()
 add_test(NAME ov_ext_op_completeness
-         COMMAND ${Python3_EXECUTABLE} ${OV_EXT_ROOT}/tools/check_op_completeness.py)
+         COMMAND ${Python3_EXECUTABLE} ${OV_EXT_ROOT}/tools/check_op_completeness.py ${OV_EXT_OP_COMPLETENESS_VERSION_ARG})
+# RT-7: the legacy retirement rule of the checker, unit tested (the cases a rewrite of check_op_completeness.py breaks).
+add_test(NAME ov_ext_op_completeness_unit
+         COMMAND ${Python3_EXECUTABLE} ${OV_EXT_ROOT}/tools/test_check_op_completeness.py)
 add_test(NAME ov_ext_purity_ext_includes
          COMMAND ${Python3_EXECUTABLE} ${OV_EXT_ROOT}/tools/check_purity.py --ext-includes)
 # R9: src/extension/src/ (the binder included) has no version conditional; the synthetic branches of the test mock are
@@ -257,11 +282,14 @@ add_test(NAME ov_ext_spi_snapshot
          COMMAND ${Python3_EXECUTABLE} ${OV_EXT_ROOT}/tools/check_spi_snapshot.py)
 add_test(NAME ov_ext_embed_kernels_hash
          COMMAND ${Python3_EXECUTABLE} ${OV_EXT_ROOT}/tools/test_embed_kernels.py)
-set_tests_properties(ov_ext_op_completeness ov_ext_purity_ext_includes ov_ext_purity_no_version_ifs ov_ext_purity_dev_api
+add_test(NAME ov_ext_cm_header_drift
+         COMMAND ${Python3_EXECUTABLE} ${OV_EXT_ROOT}/tools/check_cm_header_drift.py)
+set_tests_properties(ov_ext_op_completeness ov_ext_op_completeness_unit
+                     ov_ext_purity_ext_includes ov_ext_purity_no_version_ifs ov_ext_purity_dev_api
                      ov_ext_purity_ov_tree ov_ext_purity_interface_libs ov_ext_purity_public_api ov_ext_embed_kernels_hash
-                     ov_ext_version_script ov_ext_exports ov_ext_spi_snapshot
+                     ov_ext_cm_header_drift ov_ext_version_script ov_ext_exports ov_ext_spi_snapshot
                      PROPERTIES LABELS OV_EXT)
-set_tests_properties(ov_ext_version_script ov_ext_exports ov_ext_spi_snapshot PROPERTIES SKIP_RETURN_CODE 77)
+set_tests_properties(ov_ext_version_script ov_ext_exports ov_ext_spi_snapshot ov_ext_cm_header_drift PROPERTIES SKIP_RETURN_CODE 77)
 set_tests_properties(ov_ext_purity_public_api PROPERTIES SKIP_RETURN_CODE 77)
 
 if(ENABLE_TESTS OR OV_EXT_STANDALONE)
@@ -275,7 +303,8 @@ foreach(ov_ext_test_entry
         "ov_ext_functional_tests:ov_runtime_extension_tests"
         "ov_ext_unit_tests:ov_runtime_extension_unit_tests"
         "ov_ext_devapi_tests:ov_runtime_extension_devapi_tests"
-        "ov_ext_prev_spi_tests:ov_runtime_extension_prev_spi_tests")
+        "ov_ext_prev_spi_tests:ov_runtime_extension_prev_spi_tests"
+        "ov_ext_flashvsr_tests:ov_runtime_extension_flashvsr_tests")
     string(REPLACE ":" ";" ov_ext_test_entry ${ov_ext_test_entry})
     list(GET ov_ext_test_entry 0 ov_ext_test_name)
     list(GET ov_ext_test_entry 1 ov_ext_test_target)

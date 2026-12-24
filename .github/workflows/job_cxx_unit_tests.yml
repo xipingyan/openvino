@@ -301,7 +301,7 @@ jobs:
       # git (purity, public API diff, version-script link) stay in the build. A build without
       # ENABLE_OV_RUNTIME_EXTENSION has no such directory and the step is skipped.
       # One ctest run is the whole extension matrix: every test binary installed next to the gates
-      # (functional, unit, prev SPI, and UT-DEVAPI when a developer API operation header is built) and every
+      # (functional, unit, prev SPI, FlashVSR, and UT-DEVAPI when a developer API operation header is built) and every
       # Python gate is registered there with the OV_EXT label, so the JUnit report of the run is the report of all of
       # them: no test binary is run outside ctest.
       - name: Runtime extension tests

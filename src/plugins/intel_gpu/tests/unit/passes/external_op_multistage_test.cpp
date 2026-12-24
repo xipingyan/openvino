@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-// Hooks of the GPU kernel provider SPI that a multi-stage provider depends on and that the
+// Hooks of the GPU kernel provider SPI that a multi-stage provider (a FlashVSR-class kernel) depends on and that the
 // default provider behaviour never reaches: host_read_inputs(), dispatch_depends_on_values(), execution_order() and
 // internal_buffers() with ArgKind::INTERNAL. The tests use in-process OpenCL providers whose stages have different
 // dispatch parameters, so that a stage with stale or never computed dispatch data produces a wrong result.
