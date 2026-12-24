@@ -93,16 +93,15 @@ TEST(SpiBinding, SpiVersionIsDefined) {
 // Framework skeleton of the library (src/extension/src/gpu/binder): no version conditional, no provider, no pass.
 //
 
-TEST(SpiBinding, LibrarySkeletonBindsNothing) {
+TEST(SpiBinding, LibraryBindsVe1ProvidersAndNoPasses) {
     const ov::op::extension::gpu::GpuRuntimeKernelExtension ext;
     MockRegistry registry;
     std::string error;
     EXPECT_TRUE(ext.bind(registry, error)) << error;
-    // PR #30 ships the framework only: the library carries no operation, so there is nothing to bind.
-    EXPECT_TRUE(registry.providers.empty());
+    // PR #31 ships the four ve1 FlashVSR operations (BlockSparseAttention, DualSourceBlockSparseAttention,
+    // BlockSparseAttentionWithCacheWrite, DraftBlockMask) and no plugin-side passes.
+    EXPECT_EQ(registry.providers.size(), 4u);
     EXPECT_TRUE(registry.names.empty());
-    // The hash covers every source of the library (embed_kernels.py --hash-dir) and therefore exists even with no kernel:
-    // with 0 .cl files it is still a valid, non-empty sha256 of those sources.
     ASSERT_NE(ext.content_hash(), nullptr);
     EXPECT_STREQ(ext.content_hash(), ov::op::extension::gpu::kernels::sources_hash);
     EXPECT_EQ(std::string(ext.content_hash()).size(), 64u);

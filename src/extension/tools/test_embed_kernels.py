@@ -75,6 +75,44 @@ class SourcesHashTest(unittest.TestCase):
         (src / "dir/old_name.hpp").rename(src / "dir/new_name.hpp")
         self.assertNotEqual(before, self.sources_hash(src))
 
+    def embed(self, kernel, *include_dirs):
+        out = self.tmp / "out" / "embedded_kernels.hpp"
+        cmd = [sys.executable, str(EMBED_KERNELS), "--out", str(out), "--namespace", "test"]
+        for directory in include_dirs:
+            cmd += ["--include-dir", str(directory)]
+        cmd.append(str(kernel))
+        return subprocess.run(cmd, capture_output=True, text=True), out
+
+    def test_private_kernel_header_is_inlined_once(self):
+        include = self.tmp / "include"
+        self.write_tree(include, [("common.hpp", "#define COMMON 1\n"), ("layout.hpp", '#include "common.hpp"\n#define LAYOUT 1\n')])
+        kernel = self.tmp / "k.cm"
+        kernel.write_text('#include "layout.hpp"\n#include "common.hpp"\n__kernel void KERNEL_NAME() {}\n', encoding="utf-8")
+        result, out = self.embed(kernel, include)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        text = out.read_text(encoding="utf-8")
+        self.assertIn(",".join(str(b) for b in b"#define COMMON 1\n"), text)
+        self.assertNotIn(",".join(str(b) for b in b'#include "'), text)
+
+    def test_cyclic_includes_inline_each_file_once(self):
+        include = self.tmp / "include"
+        self.write_tree(include, [("a.hpp", '#include "b.hpp"\n#define A 1\n'), ("b.hpp", '#include "a.hpp"\n#define B 1\n')])
+        kernel = self.tmp / "k.cm"
+        kernel.write_text('#include "a.hpp"\n__kernel void KERNEL_NAME() {}\n', encoding="utf-8")
+        result, out = self.embed(kernel, include)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        text = out.read_text(encoding="utf-8")
+        for define in (b"#define A 1\n", b"#define B 1\n"):
+            self.assertEqual(text.count(",".join(str(b) for b in define)), 1)
+        self.assertNotIn(",".join(str(b) for b in b'#include "'), text)
+
+    def test_unresolved_quoted_include_is_an_error(self):
+        kernel = self.tmp / "k.cm"
+        kernel.write_text('#include "missing.hpp"\n__kernel void KERNEL_NAME() {}\n', encoding="utf-8")
+        result, _ = self.embed(kernel)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("missing.hpp", result.stderr)
+
     def test_extension_tree_hash_is_location_independent_and_complete(self):
         copy = self.tmp / "copy"
         # Only the sources and headers of the library are hashed (never the tests, whose mocks carry their own hashes).

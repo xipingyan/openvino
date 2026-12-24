@@ -224,8 +224,10 @@ out.scalars = {Scalar::make_u32(n)};
 Kernel rules:
 - The kernel function must be named `KERNEL_NAME` (the plugin defines it as a
   unique entry point; the embed script fails the build otherwise, R8).
-- Self-contained: no `#include "..."`; a quoted include fails the build (the
-  embed script does not inline headers).
+- Self-contained after embedding: a quoted `#include "..."` is inlined from the
+  including file's directory or `src/gpu/<ve>/kernels/<lang>/include/` (private
+  headers, `rtext_*.hpp`); an unresolved quoted include fails the build (R8).
+  Do not include plugin-private headers.
 - Tensors are dense, planar (bfyx-like); no padding, no layout reorders to
   handle.
 - Constants (dtype, attributes, tile sizes) are JIT `defines`; format floats
@@ -236,7 +238,7 @@ Kernel rules:
   kernel also writes in place (KV cache); the GPU plugin enforces a direct `Parameter` / `ReadValue` producer, no
   conversion or padding, and ordered sibling readers, and at inference rejects a bound tensor it has to copy (use a
   remote tensor or a USM host tensor of the same context). Declare it as `ArgKind::INOUT` — the released SPI always has
-  it, so no version conditional is needed (R9). See `tests/mocks/sample/sample_extension.cpp` (`SampleInoutProvider`) for a complete example.
+  it, so no version conditional is needed (R9). See `BlockSparseAttentionWithCacheWriteProvider` for a complete example.
 - Different dtype needs `half` pragma (`cl_khr_fp16`) and `validate()` must check
   `device.supports_fp16`.
 - Only OpenCL C kernels are built and tested in this tree: `KernelLanguage` of the SPI has `OCL` only, there is no CM
