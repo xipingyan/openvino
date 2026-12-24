@@ -4,7 +4,11 @@
 
 #pragma once
 
+#include <limits>
+#include <optional>
 #include <sstream>
+#include <functional>
+#include <memory>
 #include <stdexcept>
 #include <type_traits>
 #include <vector>
@@ -16,6 +20,10 @@
 namespace ov::intel_gpu {
 struct ExecutionConfig;
 }  // namespace ov::intel_gpu
+
+namespace ov {
+class Model;
+}
 
 namespace cldnn {
 
@@ -136,7 +144,15 @@ public:
     size_t get_offset() const {
         return _offset;
     }
-    void seek_current_ptr(std::streamsize size) {
+    void check_size(size_t count, size_t element_size = 1) const {
+        if (_read_limit) {
+            OPENVINO_ASSERT(element_size > 0 && _offset <= *_read_limit && count <= (*_read_limit - _offset) / element_size &&
+                                count <= static_cast<size_t>(std::numeric_limits<std::streamsize>::max()) / element_size,
+                            "[GPU] Serialized size exceeds the HSM model section");
+        }
+    }
+
+    virtual void seek_current_ptr(std::streamsize size) {
         // Get current stream position
         std::streampos current_pos = _stream.tellg();
         // Advance stream position
@@ -164,14 +180,31 @@ public:
         return _is_encrypted;
     }
 
+    // Share the importing Core's IR reader with nested program deserialization.
+    void set_model_reader(std::function<std::shared_ptr<ov::Model>(const std::string&)> reader) {
+        _model_reader = std::move(reader);
+    }
+
+    std::shared_ptr<ov::Model> read_model(const std::string& xml) const {
+        OPENVINO_ASSERT(_model_reader, "[GPU] Shape inference model reader is not set");
+        return _model_reader(xml);
+    }
+
+protected:
+    void set_read_limit(size_t limit) {
+        _read_limit = limit;
+    }
+
 private:
     std::istream& _stream;
+    std::optional<size_t> _read_limit;
     void* _impl_params;
     const size_t* _tensor_base_ptr;
     bool _is_encrypted;
     size_t _offset;
     const ov::intel_gpu::ExtensionContext _ext_ctx;
     const std::shared_ptr<const ov::intel_gpu::ExecutionConfig> _program_config;
+    std::function<std::shared_ptr<ov::Model>(const std::string&)> _model_reader;
 };
 
 class EncryptedBinaryOutputBuffer : public BinaryOutputBuffer {

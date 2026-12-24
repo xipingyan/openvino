@@ -50,9 +50,6 @@ private:
                                 const std::shared_ptr<RemoteContextImpl>& context,
                                 const ExtensionContext& ext_ctx);
     static void register_primitives();
-    static bool is_weightless_cache_attributes_set(const std::shared_ptr<const ov::Model>& model);
-    static void set_weightless_cache_attributes(const std::shared_ptr<const ov::Model>& model);
-    static void create_weightless_cache_attributes(const std::shared_ptr<const ov::Model>& model, ExecutionConfig& config);
     static std::string get_device_id_from_config(const ov::AnyMap& config);
     std::string get_device_id(const ov::AnyMap& config) const;
     std::shared_ptr<RemoteContextImpl> get_default_context(const std::string& device_id, bool initialize = true) const;
