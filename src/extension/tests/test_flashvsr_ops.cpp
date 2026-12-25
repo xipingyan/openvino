@@ -997,6 +997,36 @@ TEST(DraftBlockMaskOp, InvalidLayoutAndLayoutRankMismatchAreRejected) {
         "must be rank 4");
 }
 
+// The raw int8 cache is one batch slice: its dim 1 is that slice's own Lk_cache (a JIT define of the pooling stages), so a
+// batched cache would have every batch but the first silently ignored. It is rejected; a dynamic dim 0 stays allowed.
+TEST(DraftBlockMaskOp, BatchedInt8KRingIsRejected) {
+    for (const char* layout : {DraftBlockMask::kLayoutU8ByToken, DraftBlockMask::kLayoutU8ByChannel}) {
+        SCOPED_TRACE(layout);
+        expect_validation_error(
+            [&] {
+                DraftBlockMask(P(element::f16, {4, 4, 8}),
+                               P(element::u8, {2, 16, 2, 12}),
+                               P(element::f16, {2, 4, 8}),
+                               P(element::boolean, {2, 2}),
+                               I32(2),
+                               I32(1),
+                               2,
+                               2,
+                               layout);
+            },
+            "dim 0 must be 1");
+        EXPECT_NO_THROW(DraftBlockMask(P(element::f16, {4, 4, 8}),
+                                       P(element::u8, {Dimension::dynamic(), 16, 2, 12}),
+                                       P(element::f16, {2, 4, 8}),
+                                       P(element::boolean, {2, 2}),
+                                       I32(2),
+                                       I32(1),
+                                       2,
+                                       2,
+                                       layout));
+    }
+}
+
 // Form table: one fixed arity; layout/slots/heads attributes are validated at construction.
 TEST(DraftBlockMaskOp, FormTableConstructorsAreConsistent) {
     auto q = P(element::f16, PartialShape::dynamic(3));

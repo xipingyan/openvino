@@ -481,6 +481,7 @@ struct DbmCase {
     bool runtime_topk = false;
     bool dyn_tokens = false;
     bool runtime_valid_slots = false;
+    ov::element::Type valid_slots_type = ov::element::i64;  // element width of valid_slots (i64 or i32)
     std::optional<int64_t> valid_slots;  // empty: every ring slot holds history (num_slots)
     bool compressed = false;             // k_ring is the raw u8 cache (u8_by_token / u8_by_channel)
     bool by_channel = false;
@@ -495,6 +496,7 @@ protected:
     void run(const DbmCase& c) {
         const size_t D = c.num_heads * c.head_dim;
         const size_t Nq = c.seqlen * c.hw;
+        // windows_per_slot == 0 is the empty ring (Nk_ring == 0): only the cur source is pooled.
         const size_t nk_cache = c.num_slots * c.windows_per_slot;
         const size_t nk_cur = c.k_cur_groups * c.hw;
         const size_t Nk = nk_cache + nk_cur;
@@ -561,11 +563,11 @@ protected:
             topk_in = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, {static_cast<int64_t>(c.topk)});
         }
         if (c.runtime_valid_slots) {
-            auto valid_p = param(ov::element::i64, {1}, "valid_slots");
+            auto valid_p = param(c.valid_slots_type, {1}, "valid_slots");
             params.push_back(valid_p);
             valid_in = valid_p;
         } else {
-            valid_in = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, {valid_slots});
+            valid_in = ov::op::v0::Constant::create(c.valid_slots_type, ov::Shape{}, {valid_slots});
         }
         const char* layout = !c.compressed ? DraftBlockMask::kLayoutUncompressed
                              : c.by_channel ? DraftBlockMask::kLayoutU8ByChannel
@@ -598,7 +600,7 @@ protected:
                            make_tensor(ov::element::i64, {1}, std::vector<int64_t>{static_cast<int64_t>(c.topk)}));
         }
         if (c.runtime_valid_slots) {
-            req.set_tensor("valid_slots", make_tensor(ov::element::i64, {1}, std::vector<int64_t>{valid_slots}));
+            req.set_tensor("valid_slots", valid_tensor(c.valid_slots_type, valid_slots));
         }
         // Reference over concat(cache, cur)
         std::vector<ov::float16> k_all = k_data;
@@ -610,7 +612,7 @@ protected:
         for (const int64_t v : steps) {
             SCOPED_TRACE("valid_slots=" + std::to_string(v));
             if (c.runtime_valid_slots) {
-                req.set_tensor("valid_slots", make_tensor(ov::element::i64, {1}, std::vector<int64_t>{v}));
+                req.set_tensor("valid_slots", valid_tensor(c.valid_slots_type, v));
             }
             if (c.expect_infer_error) {
                 // The provider asserts valid_slots in [0, num_slots] at run time.
@@ -619,11 +621,10 @@ protected:
             }
             req.infer();
 
-            // The mask is computed once: batch 1 regardless of any consumer batch.
             const auto out_shape = req.get_output_tensor(0).get_shape();
             ASSERT_EQ(out_shape, (ov::Shape{1, c.num_heads, Nq, Nk}));
 
-            // valid_slots is clamped to [0, num_slots] on the device.
+            // valid_slots is clamped to [0, num_slots] on the device: that is the expected value.
             const size_t clamped = static_cast<size_t>(std::min<int64_t>(std::max<int64_t>(v, 0), c.num_slots));
             const size_t valid_ring = clamped * c.windows_per_slot;
             std::vector<char> ref(c.num_heads * Nq * Nk);
@@ -644,6 +645,12 @@ protected:
                                                                         valid_ring);
             expect_equal_mask(req.get_output_tensor(0), ref);
         }
+    }
+
+    // A rank-1 tensor of `type` (i64 unless the case asks for i32) holding `v`.
+    static ov::Tensor valid_tensor(ov::element::Type type, int64_t v) {
+        return type == ov::element::i32 ? make_tensor(ov::element::i32, {1}, std::vector<int32_t>{static_cast<int32_t>(v)})
+                                        : make_tensor(ov::element::i64, {1}, std::vector<int64_t>{v});
     }
 };
 
@@ -1212,6 +1219,31 @@ TEST_F(DraftBlockMaskGpu, MultiSourceInt8ByChannelValidSlots) {
     c.valid_slots = 2;
     c.topk = 2;
     c.dyn_tokens = true;
+    run(c);
+}
+
+// valid_slots of i32 has its own element width (VALID_SLOTS_I64=0): the value is still read, clamped and applied.
+TEST_F(DraftBlockMaskGpu, I32ValidSlots) {
+    DbmCase c;
+    c.dyn_tokens = true;
+    c.runtime_valid_slots = true;
+    c.valid_slots_type = ov::element::i32;
+    c.poison_invalid = true;
+    c.valid_sequence = {1, 0, 3};
+    run(c);
+}
+
+// An empty ring (Nk_ring == 0): there is no ring window to pool, so the ring pooling stage would run with a zero-sized
+// work group, and the mask must not depend on what such a launch does. The cases below cover the two runs a streaming
+// caller makes at cache chunk 0: an all-masked warm-up (no valid slot yet) and the first real mask.
+TEST_F(DraftBlockMaskGpu, EmptyRing) {
+    DbmCase c;
+    c.windows_per_slot = 0;
+    c.runtime_valid_slots = true;
+    c.valid_slots = 0;
+    run(c);
+    c.valid_slots = 2;  // hw == 2: every cur window valid
+    run(c);
     run(c);
 }
 

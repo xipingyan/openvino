@@ -75,6 +75,7 @@ moved on since the pinned SHA — printed as `git log <sha>..HEAD -- <path>` —
 exit code stays 0; only `--strict` turns it into a failure. The tool is skipped (return code 77, listed in the test's
 `SKIP_RETURN_CODE`) without an OpenVINO git checkout or without the pinned SHA. Follow-up: share the common CM headers
 through the developer package instead of copying them.
+
 ## Released extensions
 
 | OV release | Extension branch | Notes |

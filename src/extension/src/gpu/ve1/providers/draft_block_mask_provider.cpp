@@ -4,6 +4,8 @@
 
 #include "draft_block_mask_provider.hpp"
 
+#include <algorithm>
+#include <numeric>
 #include <cmath>
 
 #include "cm_provider_utils.hpp"
@@ -19,6 +21,11 @@ using namespace ov::intel_gpu::ext;
 constexpr size_t kTopkLocalSize = 32;
 
 enum InternalBuffer : uint32_t { POOLED_Q = 0, POOLED_K = 1, RAW_SCORES = 2, PROBS = 3 };
+
+// Smallest element count of an internal buffer (see internal_buffers()).
+inline size_t kBufferFloor(size_t n) {
+    return std::max<size_t>(n, 1);
+}
 enum class PoolSource { QUERY, KEY_CACHE, KEY_CUR };
 
 // Stage indices: [pool_q, pool_k, pool_k_cur, score_softmax, topk_mask].
@@ -54,12 +61,7 @@ Config get_config(const NodeView& view) {
 }
 
 // Define-required shape elements must be static: a stage built for a node with a dynamic dimension is reused for every
-// later shape, so a static_dim() read here turns a -1 into a build-time failure instead of a silent 0.
-size_t static_dimension(const NodeView& view, const TensorDesc& t, size_t i) {
-    OPENVINO_ASSERT(i < t.dims.size(), view.provider_id, ": dimension ", i, " does not exist");
-    return static_cast<size_t>(t.static_dim(i));
-}
-
+// later shape, so the static_dim() reads below turn a -1 into a build-time failure instead of a silent 0.
 // Mirrors resolve_geometry() of the fork's CM implementation: values are 0 while dynamic.
 struct Geometry {
     size_t num_heads = 0;
@@ -91,8 +93,8 @@ Geometry get_geometry(const NodeView& view, const Config& c) {
     g.num_heads = static_cast<size_t>(c.num_heads);
     g.Nq = dim_or_zero(q, 0);
     // validate() requires a static block_s / D: both are JIT defines and internal-buffer sizes, never dispatch scalars.
-    g.block_s = static_dimension(view, q, 1);
-    const size_t D = static_dimension(view, q, 2);
+    g.block_s = static_cast<size_t>(q.static_dim(1));
+    const size_t D = static_cast<size_t>(q.static_dim(2));
     OPENVINO_ASSERT(D % g.num_heads == 0, view.provider_id, ": D must be divisible by num_heads");
     g.head_dim = D / g.num_heads;
     // Raw int8 cache [1, Lk_cache, Hkv, E(+meta)]: windows are derived as Lk_cache / block_s.
@@ -231,6 +233,11 @@ bool DraftBlockMaskProvider::validate(const NodeView& view) const {
                      : (k.type != ov::element::f16 || k.dims.size() != 3)) {
         return false;
     }
+    // The raw cache is one batch slice: its dim 0 selects the slice the pooling stage reads, and the mask is computed once
+    // for batch 1, so a statically batched cache would silently read batch 0 of every later batch.
+    if (c.compressed && is_static_dim(k, 0) && k.dims[0] != 1) {
+        return false;
+    }
     if (!is_static_dim(k, 2) || q.type != ov::element::f16) {
         return false;
     }
@@ -275,6 +282,8 @@ std::vector<uint32_t> DraftBlockMaskProvider::host_read_inputs(const NodeView& /
 std::vector<StageSpec> DraftBlockMaskProvider::make_stages(const NodeView& view) const {
     const auto c = get_config(view);
     const auto g = get_geometry(view, c);
+    // An empty ring does not remove a stage here: that would renumber the stages of a compiled model, whose kernel
+    // bindings are positional. It is a run-time skip instead (execution_order()).
     return {pool_stage(view, c, g, PoolSource::QUERY),
             pool_stage(view, c, g, PoolSource::KEY_CACHE),
             pool_stage(view, c, g, PoolSource::KEY_CUR),
@@ -282,13 +291,33 @@ std::vector<StageSpec> DraftBlockMaskProvider::make_stages(const NodeView& view)
             topk_stage(g)};
 }
 
+std::vector<uint32_t> DraftBlockMaskProvider::execution_order(const RuntimeView& view, size_t n_stages) const {
+    // An empty ring (Nk_ring known to be 0) has no window for the ring pooling stage to write, and the first window of
+    // its output slot belongs to the cur source: without this, that launch (a zero-sized work group) runs first and
+    // appends its rows at out_row_offset 0, colliding with pool_k_cur's first row.
+    std::vector<uint32_t> order;
+    order.reserve(n_stages);
+    const auto c = get_config(view);
+    const auto& k = view.inputs.at(kKRing);
+    const bool empty_ring = c.compressed ? is_static_dim(k, 1) && k.dims[1] == 0 : is_static_dim(k, 0) && k.dims[0] == 0;
+    for (size_t i = 0; i < n_stages; i++) {
+        if (!(empty_ring && i == POOL_K)) {
+            order.push_back(static_cast<uint32_t>(i));
+        }
+    }
+    return order;
+}
+
 std::vector<BufferSpec> DraftBlockMaskProvider::internal_buffers(const RuntimeView& view) const {
     const auto c = get_config(view);
     const auto g = get_geometry(view, c);
-    return {BufferSpec{g.Nq * g.num_heads * g.head_dim, ov::element::f16},
-            BufferSpec{g.Nk * g.num_heads * g.head_dim, ov::element::f16},
-            BufferSpec{g.num_heads * g.Nq * g.Nk, ov::element::f32},
-            BufferSpec{g.num_heads * g.Nq * g.Nk, ov::element::f32}};
+    // Never empty: the internal buffers are bound to the kernel arguments of every stage of the product, and a
+    // zero-element buffer cannot be bound (CL_INVALID_ARG_VALUE), even when no stage reads it (an empty ring leaves
+    // nothing for the K pooling stages to write).
+    return {BufferSpec{kBufferFloor(g.Nq * g.num_heads * g.head_dim), ov::element::f16},
+            BufferSpec{kBufferFloor(g.Nk * g.num_heads * g.head_dim), ov::element::f16},
+            BufferSpec{kBufferFloor(g.num_heads * g.Nq * g.Nk), ov::element::f32},
+            BufferSpec{kBufferFloor(g.num_heads * g.Nq * g.Nk), ov::element::f32}};
 }
 
 void DraftBlockMaskProvider::dispatch(uint32_t stage_idx, const RuntimeView& view, DispatchSpec& out) const {

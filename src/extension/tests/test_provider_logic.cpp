@@ -1012,6 +1012,68 @@ TEST(DraftBlockMaskProviderLogic, RejectsAnUnknownKRingLayout) {
     }
 }
 
+// The raw int8 cache is a single batch slice: the stages read its dim 1 as the cache's own Lk_cache, and the mask is
+// computed once for batch 1, so a batched cache is rejected instead of silently reading batch 0.
+TEST(DraftBlockMaskProviderLogic, RejectsABatchedInt8Ring) {
+    DraftBlockMaskProvider provider;
+    for (const char* layout : {"u8_by_token", "u8_by_channel"}) {
+        auto v = make_dbm_view(2, layout);
+        v.inputs[1].dims[0] = 2;
+        EXPECT_FALSE(provider.validate(v)) << layout;
+    }
+}
+
+// An empty ring (Nk_ring == 0) has no window for the ring pooling stage to write: it is skipped at run time instead of
+// being dispatched with a zero-sized work group, and the stage list keeps every stage (its indices are the bindings of
+// an already compiled model).
+TEST(DraftBlockMaskProviderLogic, EmptyRingSkipsTheRingPoolingStage) {
+    DraftBlockMaskProvider provider;
+    for (const char* layout : {"uncompressed", "u8_by_token", "u8_by_channel"}) {
+        auto v = make_dbm_view(2, layout);
+        if (std::string(layout) == "uncompressed") {
+            v.inputs[1].dims[0] = 0;
+        } else {
+            v.inputs[1].dims[1] = 0;
+        }
+        ASSERT_TRUE(provider.validate(v)) << layout;
+        const auto stages = provider.make_stages(v);
+        ASSERT_EQ(stages.size(), 5u) << layout;
+        EXPECT_EQ(stages[1].name, std::string("pool_k")) << layout;  // stage index 1
+        RuntimeView no_host_values;
+        static_cast<NodeView&>(no_host_values) = v;
+        EXPECT_EQ(provider.execution_order(no_host_values, stages.size()), (std::vector<uint32_t>{0, 2, 3, 4})) << layout;
+    }
+    // Every internal buffer stays non-empty: they are bound to the kernel arguments of the stages that do run, and a
+    // zero-element buffer cannot be bound.
+    {
+        DraftBlockMaskProvider provider;
+        auto v = make_dbm_view(2);
+        v.inputs[0].dims[0] = 0;  // Nq = 0: nothing to mask
+        v.inputs[1].dims[0] = 0;  // an empty ring leaves nothing for the K pooling stages to write
+        RuntimeView rv;
+        static_cast<NodeView&>(rv) = v;
+        for (const auto& b : provider.internal_buffers(rv)) {
+            EXPECT_GT(b.elements, 0u);
+        }
+    }
+    // A dynamic ring length is not an empty ring: the uncompressed ring's own extent is its dim 0.
+    {
+        DraftBlockMaskProvider provider;
+        for (const char* layout : {"uncompressed", "u8_by_token"}) {
+            auto v = make_dbm_view(2, layout);
+            v.inputs[1].dims[std::string(layout) == "uncompressed" ? 0 : 1] = -1;
+            RuntimeView rv;
+            static_cast<NodeView&>(rv) = v;
+            EXPECT_EQ(provider.execution_order(rv, 5), (std::vector<uint32_t>{0, 1, 2, 3, 4})) << layout;
+        }
+    }
+// A non-empty ring keeps all five stages.
+    DraftBlockMaskProvider provider_all;
+    const auto all = provider_all.make_stages(make_dbm_view());
+    ASSERT_EQ(all.size(), 5u);
+    EXPECT_EQ(all[1].name, std::string("pool_k"));
+}
+
 TEST(DraftBlockMaskProviderLogic, InferOutputsHasASingleBatchSlice) {
     DraftBlockMaskProvider provider;
     for (const char* layout : {"uncompressed", "u8_by_token", "u8_by_channel"}) {
@@ -1074,7 +1136,9 @@ TEST(DraftBlockMaskProviderLogic, DynamicRingBakesNoCacheLength) {
     DraftBlockMaskProvider provider;
     for (const char* layout : {"uncompressed", "u8_by_token", "u8_by_channel"}) {
         auto view = make_dbm_view(2, layout);
-        view.inputs[1].dims[0] = -1;  // dynamic ring
+        // Dynamic ring: its window count (dim 0), or the raw cache's Lk_cache (dim 1) that derives it.
+        // A dynamic ring length is not an empty ring: every stage stays, in the list's own order.
+        view.inputs[1].dims[std::string(layout) == "uncompressed" ? 0 : 1] = -1;
         const auto stages = provider.make_stages(view);
         ASSERT_EQ(stages.size(), 5u) << layout;
         for (const auto& s : stages) {
@@ -1093,7 +1157,9 @@ TEST(DraftBlockMaskProviderLogic, DynamicRingBakesNoCacheLength) {
         // No host value is needed for valid_slots: the stage order is fixed.
         RuntimeView no_host_values;
         static_cast<NodeView&>(no_host_values) = view;
-        EXPECT_EQ(provider.execution_order(no_host_values, 5), (std::vector<uint32_t>{0, 1, 2, 3, 4})) << layout;
+        EXPECT_EQ(provider.execution_order(no_host_values, stages.size()),
+                  (std::vector<uint32_t>{0, 1, 2, 3, 4}))
+            << layout;
     }
 }
 

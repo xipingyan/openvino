@@ -33,8 +33,9 @@ batch `1` and broadcast it across their own batch, so there is no `batch_size` a
 | 4 | `topk` | rank 0 / 1 `i32` / `i64`: key blocks kept per (head, temporal group) |
 | 5 | `valid_slots` | rank 0 / 1 `i32` / `i64`: leading ring slots holding real history, in `[0, num_slots]` |
 
-`k_ring_windows` is always the full, statically shaped ring buffer; `valid_slots` says how many of its `num_slots` ring
-slots hold history, and every ring window beyond `valid_slots * Nk_ring / num_slots` is forced to a masked score. The
+`k_ring_windows` is always the full ring buffer; its window count may be dynamic on the graph (the ring length travels to
+the kernels as a dispatch scalar, never as a JIT define), and `valid_slots` says how many of its `num_slots` ring
+slots hold history; every ring window at or beyond `valid_slots * Nk_ring / num_slots` is forced to a masked score. The
 `seqlen` input and attribute of the legacy op no longer exist.
 
 ### `k_ring_layout`

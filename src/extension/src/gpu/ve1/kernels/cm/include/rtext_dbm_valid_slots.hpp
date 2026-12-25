@@ -15,8 +15,7 @@
 // this header. Only valid_slots is a device pointer (an ATTR svmptr_t kernel argument); the ring length is a scalar kernel
 // parameter, so it is passed and used by value.
 //
-// Both helpers are one CM inline function group: CM resolves a call against the overloads declared in the same
-// source, so all of them are defined here for every kernel that includes this header (an unused one is folded away).
+// Both helpers are defined here for every kernel that includes this header (an unused one is folded away).
 #ifndef HAS_VALID_SLOTS
 #define HAS_VALID_SLOTS 0
 #endif
@@ -29,7 +28,8 @@ inline int dbm_valid_slots(int* ptr) {
     int hi = cm_ptr_load<int, 1>(ptr, (uint)sizeof(int))[0];
     if (hi < 0)
         v = 0;
-    else if (hi > 0)
+    else if (hi > 0 || (hi == 0 && v < 0))
+        // Also an i64 in [2^31, 2^32): its low word alone is a small negative i32.
         v = NUM_SLOTS;
 #endif
     if (v < 0)

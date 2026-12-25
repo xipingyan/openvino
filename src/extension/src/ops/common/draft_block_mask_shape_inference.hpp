@@ -13,6 +13,8 @@ namespace ov::op::extension::ve1 {
 //   rank 4 (u8 layouts): the raw, unwindowed int8 cache [1, Lk_cache, Hkv, E(+meta)] -- Nk_ring = Lk_cache / block_s
 //     (block_s = q_windows' own dim 1), which requires Lk_cache % block_s == 0: a cache with a partial trailing
 //     window cannot be addressed by whole windows, so it is rejected instead of silently truncated.
+//     The make_stages() defines (WINDOW_TOKENS) read dim 1 as the cache's own Lk_cache: the leading cache axis is
+//     always a single batch slice, so dim 0 must be 1.
 // Dynamic while a needed extent is dynamic.
 template <class T>
 typename T::value_type derive_nk_ring(const ov::Node* op, const std::vector<T>& input_shapes) {
@@ -28,6 +30,12 @@ typename T::value_type derive_nk_ring(const ov::Node* op, const std::vector<T>& 
     if (!k_ring_shape[1].is_static() || !q_shape.rank().is_static() || !q_shape[1].is_static()) {
         return DimType();
     }
+    NODE_SHAPE_INFER_CHECK(op,
+                           input_shapes,
+                           k_ring_shape[0].compatible(1),
+                           "k_ring_windows must be a single batch slice: dim 0 must be 1, got ",
+                           k_ring_shape[0],
+                           ".");
     const auto block_s = q_shape[1].get_length();
     const auto lk_cache = k_ring_shape[1].get_length();
     NODE_SHAPE_INFER_CHECK(op, input_shapes, block_s > 0, "q_windows block_s must be positive.");
