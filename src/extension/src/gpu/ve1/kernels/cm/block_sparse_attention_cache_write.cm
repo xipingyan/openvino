@@ -53,14 +53,16 @@
 // entries (tokens for BY_TOKEN, channels for BY_CHANNEL) with one vectorized block read instead of
 // one scalar read at a time (see cm_sdpa_common.hpp's sdpa_accumulate_kv_source_slm, the reader this
 // feeds). There is no separate cache_scale/cache_zp parameter; `cache` still carries everything --
-// only the byte layout within it changed. Total buffer size is unchanged (LK_CACHE*NUM_KV_HEADS*
-// (HEAD_SIZE+4) bytes either way, independent of mode -- region B is always 4 bytes/token amortized:
-// BY_CHANNEL's region B is 4*HEAD_SIZE bytes per GROUP_SIZE-token group = 4 bytes/token average,
-// same total as BY_TOKEN's 4 bytes/token exactly), so this is purely an addressing change, not a
-// shape/ABI change. This differs from PagedAttention's own packing (scale/zp appended after a whole
-// head's per-BLOCK data) because this op's cache data region stays token-major with heads
-// interleaved, not head-major within a block -- only the metadata region adopts a head-major
-// arrangement.
+// only the byte layout within it changed. Within one batch, region A is LK_CACHE*NUM_KV_HEADS*
+// HEAD_SIZE bytes either way, but region B is not the same size in the two modes: BY_TOKEN adds a
+// fixed 4 bytes/token per head, so one batch spans LK_CACHE*NUM_KV_HEADS*(HEAD_SIZE+4) bytes, while
+// BY_CHANNEL adds 4*HEAD_SIZE bytes per GROUP_SIZE-token group per head, i.e. 4*HEAD_SIZE/16 =
+// HEAD_SIZE/4 bytes/token, so one batch spans LK_CACHE*NUM_KV_HEADS*(HEAD_SIZE+HEAD_SIZE/4) bytes.
+// Only the per-batch destination stride differs between the modes (see batch_base in each branch);
+// the intra-batch addressing is unchanged. This differs from PagedAttention's own packing (scale/zp
+// appended after a whole head's per-BLOCK data) because this op's cache data region stays token-major
+// with heads interleaved, not head-major within a block -- only the metadata region adopts a
+// head-major arrangement.
 //
 // CACHE_COMPRESSION==1 (BY_TOKEN) quantization statistics are computed PER (kv_head, token) --
 // reducing across the HEAD_SIZE channel dimension; CACHE_COMPRESSION==2 (BY_CHANNEL) instead
@@ -113,12 +115,12 @@ constexpr uint CACHE_WRITE_DIM = (uint)NUM_KV_HEADS * (uint)HEAD_SIZE;
 
 // Plain fp16 scatter-copy -- GWS match to the previous RING_WRITE_DIM-based kernel this replaces
 // (signature now also takes `lk_cache` for the slot bounds-check below). GWS: [CACHE_WRITE_DIM/16,
-// tokens_per_group, n_new], LWS: [1,1,1] -- each work item copies one 16-element channel chunk of one
-// token of one group.
+// tokens_per_group, B*n_new], LWS: [1,1,1] -- each work item copies one 16-element channel chunk of one
+// token of one group of one batch.
 extern "C" _GENX_MAIN_ void KERNEL_NAME(
-    const half* updates [[type("svmptr_t")]],        // [n_new, tokens_per_group, CACHE_WRITE_DIM]
+    const half* updates [[type("svmptr_t")]],        // [B, n_new, tokens_per_group, CACHE_WRITE_DIM]
     const int32_t* write_indices [[type("svmptr_t")]], // [n_new]
-    half* cache [[type("svmptr_t")]],                 // [num_slots, tokens_per_group, CACHE_WRITE_DIM], in-place
+    half* cache [[type("svmptr_t")]],                 // [B, num_slots, tokens_per_group, CACHE_WRITE_DIM], in-place
     uint32_t tokens_per_group,
     uint32_t n_new,
     // The cache's total physical slot count (num_slots), needed to bounds-check `slot` below -- a
@@ -127,9 +129,14 @@ extern "C" _GENX_MAIN_ void KERNEL_NAME(
     uint32_t lk_cache) {
     uint c = cm_group_id(0) * 16;
     uint t = cm_group_id(1);
-    uint g = cm_group_id(2);
+    // Fastest-varying dimension: one work item per (token of a group, new group), over every batch of
+    // this launch. `updates` is contiguous [B, n_new*tokens_per_group, CACHE_WRITE_DIM], so the source
+    // token of work item gb is exactly gb*tokens_per_group + t, and `write_indices` ([n_new]) is shared
+    // by all batches -- only the destination needs an explicit batch offset.
+    uint gb = cm_group_id(2);
+    uint b = gb / n_new;
 
-    int slot = write_indices[g];
+    int slot = write_indices[gb % n_new];
     // Out-of-range `slot` (corrupted write_indices tensor, stale host-side ring-buffer computation)
     // must not scatter-write past `cache`'s allocated buffer -- drop the work item instead of
     // wrapping/overflowing the destination offset below. Written as a division, not
@@ -144,8 +151,8 @@ extern "C" _GENX_MAIN_ void KERNEL_NAME(
         return;
     }
 
-    uint src_off = ((uint)g * tokens_per_group + t) * CACHE_WRITE_DIM + c;
-    uint dst_off = ((uint)slot * tokens_per_group + t) * CACHE_WRITE_DIM + c;
+    uint src_off = (gb * tokens_per_group + t) * CACHE_WRITE_DIM + c;
+    uint dst_off = (((uint)b * lk_cache) + (uint)slot * tokens_per_group + t) * CACHE_WRITE_DIM + c;
 
     vector<half, 16> v;
     v.format<int>() = cm_ptr_load<int, 8>((int*)updates, src_off * (uint)sizeof(half));
@@ -158,10 +165,10 @@ extern "C" _GENX_MAIN_ void KERNEL_NAME(
 // pitch; `cache` is int8-packed and split into region A (quantized data) + region B (scale/zp) --
 // see this file's header comment. No separate cache_scale/cache_zp parameter.
 //
-// GWS/LWS: [NUM_KV_HEADS, tokens_per_group, n_new], LWS=[1,1,1] -- one work item quantizes one
-// HEAD_SIZE-wide (kv_head, token) row.
+// GWS/LWS: [NUM_KV_HEADS, tokens_per_group, B*n_new], LWS=[1,1,1] -- one work item quantizes one
+// HEAD_SIZE-wide (kv_head, token, batch) row.
 extern "C" _GENX_MAIN_ void KERNEL_NAME(
-    const half* updates [[type("svmptr_t")]],          // [n_new, tokens_per_group, CACHE_WRITE_DIM]
+    const half* updates [[type("svmptr_t")]],          // [B, n_new, tokens_per_group, CACHE_WRITE_DIM]
     const int32_t* write_indices [[type("svmptr_t")]],  // [n_new]
     // Region A: [lk_cache, NUM_KV_HEADS, HEAD_SIZE] uchar, token-major/heads-interleaved, in-place.
     // Region B: [NUM_KV_HEADS, lk_cache] packed half-pairs (scale, zp), immediately after region A.
@@ -177,8 +184,10 @@ extern "C" _GENX_MAIN_ void KERNEL_NAME(
     uint32_t lk_cache) {
     uint hkv = cm_group_id(0);
     uint t = cm_group_id(1);
-    uint g = cm_group_id(2);
-    int slot = write_indices[g];
+    // Batched launch: the fastest-varying dimension covers every batch (see the fp16 kernel above).
+    uint gb = cm_group_id(2);
+    uint b = gb / n_new;
+    int slot = write_indices[gb % n_new];
     // Out-of-range `slot` (corrupted write_indices tensor, stale host-side ring-buffer computation)
     // must not scatter-write past `cache`'s allocated buffer -- drop the work item instead of
     // wrapping/overflowing the destination offsets below. Division, not multiplication, to avoid a
@@ -187,6 +196,10 @@ extern "C" _GENX_MAIN_ void KERNEL_NAME(
     if (slot < 0 || (uint)slot >= lk_cache / tokens_per_group) {
         return;
     }
+    // One batch holds region A + region B: lk_cache * NUM_KV_HEADS * (HEAD_SIZE + 4) bytes (the reader's
+    // batch stride), which is also one region-A pitch plus one region-B pitch of the uchar* buffer.
+    const uint batch_base = b * lk_cache * (uint)NUM_KV_HEADS * ((uint)HEAD_SIZE + 4);
+    uchar* const out = cache + batch_base;
 
     constexpr int HEAD_SIZE_C = HEAD_SIZE;
     // Region A size (all lk_cache tokens x NUM_KV_HEADS heads x HEAD_SIZE quantized bytes) doubles
@@ -196,7 +209,7 @@ extern "C" _GENX_MAIN_ void KERNEL_NAME(
     uint region_b_head_stride = lk_cache * 4;
 
     vector<half, HEAD_SIZE_C> row;
-    uint src_off = ((uint)g * tokens_per_group + t) * CACHE_WRITE_DIM + hkv * (uint)HEAD_SIZE_C;
+    uint src_off = (gb * tokens_per_group + t) * CACHE_WRITE_DIM + hkv * (uint)HEAD_SIZE_C;
     row.format<int>() = cm_ptr_load<int, HEAD_SIZE_C / 2>((int*)updates, src_off * (uint)sizeof(half));
 
     half max_val = cm_reduced_max<half>(row);
@@ -225,12 +238,12 @@ extern "C" _GENX_MAIN_ void KERNEL_NAME(
     // Region A: same addressing as the plain fp16 path (token-major, heads-interleaved, logical
     // HEAD_SIZE pitch) -- see CACHE_WRITE_DIM's doc comment above its declaration.
     uint dst_tok = (uint)slot * tokens_per_group + t;
-    uint dataA_off = dst_tok * CACHE_WRITE_DIM + hkv * (uint)HEAD_SIZE_C;
+    uint dataA_off = batch_base + dst_tok * CACHE_WRITE_DIM + hkv * (uint)HEAD_SIZE_C;
     cm_ptr_store<int, HEAD_SIZE_C / 4>((int*)cache, dataA_off * (uint)sizeof(uchar), q_u8.format<int>());
 
     // Region B: head-major, token-contiguous -- read back by cm_sdpa_common.hpp's
     // sdpa_accumulate_kv_source_slm at the identical offset via a vectorized block read.
-    uint metaB_off = region_b_base + hkv * region_b_head_stride + dst_tok * 4;
+    uint metaB_off = batch_base + region_b_base + hkv * region_b_head_stride + dst_tok * 4;
     half* scale_ptr = (half*)(cache + metaB_off);
     scale_ptr[0] = (half)(1.0f / scale_val);
     scale_ptr[1] = zp_val;
@@ -244,8 +257,8 @@ extern "C" _GENX_MAIN_ void KERNEL_NAME(
 // CACHE_WRITE_DIM pitch; `cache` is int8-packed and split into region A (quantized data) + region B
 // (scale/zp, head-major/GROUP-major/CHANNEL-contiguous) -- see this file's header comment.
 //
-// GWS/LWS: [NUM_KV_HEADS, tokens_per_group/GROUP_SIZE, n_new], LWS=[1,1,1] -- one work item
-// quantizes one whole GROUP_SIZE-token group of one (kv_head, slot). Relies on tokens_per_group
+// GWS/LWS: [NUM_KV_HEADS, tokens_per_group/GROUP_SIZE, B*n_new], LWS=[1,1,1] -- one work item
+// quantizes one whole GROUP_SIZE-token group of one (kv_head, slot, batch). Relies on tokens_per_group
 // always being a multiple of GROUP_SIZE (asserted host-side in
 // dispatch_cache_write() in block_sparse_attention_provider.cpp -- FlashVSR's own block_s==128
 // chunking guarantees this), so the destination's own GROUP_SIZE-token range never straddles a
@@ -263,8 +276,10 @@ extern "C" _GENX_MAIN_ void KERNEL_NAME(
     uint32_t lk_cache) {
     uint hkv = cm_group_id(0);
     uint group_in_call = cm_group_id(1);
-    uint g = cm_group_id(2);
-    int slot = write_indices[g];
+    // Batched launch: the fastest-varying dimension covers every batch (see the fp16 kernel above).
+    uint gb = cm_group_id(2);
+    uint b = gb / n_new;
+    int slot = write_indices[gb % n_new];
     // Out-of-range `slot` (corrupted write_indices tensor, stale host-side ring-buffer computation)
     // must not scatter-write past `cache`'s allocated buffer -- drop the work item instead of
     // wrapping/overflowing the destination offsets below. Division, not multiplication, to avoid a
@@ -273,6 +288,11 @@ extern "C" _GENX_MAIN_ void KERNEL_NAME(
     if (slot < 0 || (uint)slot >= lk_cache / tokens_per_group) {
         return;
     }
+    // One batch holds region A + region B. BY_CHANNEL's region B is 4*HEAD_SIZE bytes per GROUP_SIZE-token group
+    // (one packed half-pair per channel per group) rather than a fixed 4 bytes/token, so the per-batch stride is
+    // lk_cache * NUM_KV_HEADS * (HEAD_SIZE + HEAD_SIZE/4) -- HEAD_SIZE/4 being region B's own per-token average.
+    // Must match the reader's K batch stride in block_sparse_attention_prefill_multisource.cm byte for byte.
+    const uint batch_base = b * lk_cache * (uint)NUM_KV_HEADS * ((uint)HEAD_SIZE + (uint)HEAD_SIZE / 4);
 
     constexpr int HEAD_SIZE_C = HEAD_SIZE;
     // Region A size doubles as region B's base offset, same as CACHE_COMPRESSION==1 -- see this
@@ -281,7 +301,7 @@ extern "C" _GENX_MAIN_ void KERNEL_NAME(
     uint region_b_base = lk_cache * (uint)NUM_KV_HEADS * (uint)HEAD_SIZE_C;
     uint region_b_head_stride = (lk_cache / (uint)GROUP_SIZE) * (uint)HEAD_SIZE_C * 4;
 
-    uint src_tok_base = (uint)g * tokens_per_group + group_in_call * (uint)GROUP_SIZE;
+    uint src_tok_base = gb * tokens_per_group + group_in_call * (uint)GROUP_SIZE;
     uint dst_tok_base = (uint)slot * tokens_per_group + group_in_call * (uint)GROUP_SIZE;
     uint dst_group = dst_tok_base / (uint)GROUP_SIZE;
     uint metaB_group_off = region_b_base + hkv * region_b_head_stride + dst_group * (uint)HEAD_SIZE_C * 4;
@@ -324,11 +344,12 @@ extern "C" _GENX_MAIN_ void KERNEL_NAME(
 #pragma unroll
         for (int t = 0; t < GROUP_SIZE; t++) {
             uint dataA_off = (dst_tok_base + (uint)t) * CACHE_WRITE_DIM + hkv * (uint)HEAD_SIZE_C + (uint)c;
-            cache[dataA_off] = q_u8[t];
+            cache[batch_base + dataA_off] = q_u8[t];
         }
 
         uint metaB_off = metaB_group_off + (uint)c * 4;
-        half* scale_ptr = (half*)(cache + metaB_off);
+        half* scale_ptr = (half*)(cache + batch_base + metaB_off);
+
         scale_ptr[0] = (half)(1.0f / scale_val);
         scale_ptr[1] = zp_val;
     }

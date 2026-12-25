@@ -24,11 +24,14 @@
 // KV_CACHE_COMPRESSION's `key_cache`/`value_cache` buffer is split into two contiguous regions
 // (see this file's KV_CACHE_COMPRESSION doc comment below): region A (quantized data, same
 // addressing as the plain fp16 path) and region B (scale/zp, head-major/token-contiguous). Only
-// the PER-BATCH stride (`k_batch_off_cache`/`v_batch_off_cache`, via get_batch_byte_stride) still
-// uses the full `head_size+4` width -- that is the true total per-batch buffer size (region A +
-// region B together). The intra-batch region-A seq-pitch/head-offset calls
-// (`k_seq_pitch_cache`/`k_off_cache` etc.) use the LOGICAL `head_size` alone, byte-identical to the
-// uncompressed path -- see `cache_head_size`/`cache_head_size_for_batch_stride` below.
+// the PER-BATCH strides (`k_batch_off_cache`/`v_batch_off_cache`, via get_batch_byte_stride) use
+// the widened width -- that is the true total per-batch buffer size (region A + region B
+// together) -- and that width differs between K and V: V is always BY_TOKEN (a fixed 4 bytes per
+// token, `head_size+4`), while K is `head_size+4` for BY_TOKEN but `head_size+head_size/4` for
+// BY_CHANNEL (4 bytes per channel per 16-token group instead of 4 bytes per token). The intra-batch
+// region-A seq-pitch/head-offset calls (`k_seq_pitch_cache`/`k_off_cache` etc.) use the LOGICAL
+// `head_size` alone, byte-identical to the uncompressed path -- see `cache_head_size`/
+// `k_head_size_for_batch_stride`/`v_head_size_for_batch_stride` below.
 //
 // Deliberately narrower than block_sparse_attention_prefill.cm: no causal mask, no dense additive
 // attn_mask, SPARSE_BLOCK_SIZE is always required (>1) -- FlashVSR's own self-attention (the only
@@ -58,11 +61,13 @@
 // 16-token group, with one vectorized block read -- see cm_sdpa_common.hpp's load_slm_KV,
 // kv_step==16 exactly matches the group size so each load_slm_KV(kv_pos) call handles exactly one
 // group). There is no separate key_cache_scale/key_cache_zp kernel parameter; `key_cache`/
-// `value_cache` carry everything -- only the byte layout within them changed. Total buffer size is
-// unchanged (kv_len_cache*num_kv_heads*(head_size+4) bytes either way, independent of K's mode --
-// region A is always head_size*kv_len_cache elements, region B is always 4 bytes/token amortized:
-// BY_CHANNEL's region B is 4*head_size bytes per 16-token group = 4 bytes/token average, same total
-// as BY_TOKEN's 4 bytes/token exactly). This differs from PagedAttention's own packing (which
+// `value_cache` carry everything -- only the byte layout within them changed. Within one batch,
+// region A is kv_len_cache*num_kv_heads*head_size bytes either way, but region B is not the same size
+// in the two K modes: BY_TOKEN adds a fixed 4 bytes/token per head (one batch spans
+// kv_len_cache*num_kv_heads*(head_size+4) bytes), while BY_CHANNEL adds 4*head_size bytes per
+// 16-token group per head, i.e. head_size/4 bytes per token on average (one batch spans
+// kv_len_cache*num_kv_heads*(head_size+head_size/4) bytes). V is unaffected: it stays BY_TOKEN in
+// both modes. This differs from PagedAttention's own packing (which
 // appends scale/zp after a whole head's per-BLOCK data, since PA's cache is head-major within a
 // block) because this op's cache DATA region stays token-major with heads interleaved -- only the
 // METADATA region adopts a head-major arrangement -- see the core op's validate_and_infer_types()
@@ -149,14 +154,25 @@ _GENX_MAIN_ void KERNEL_NAME(
     constexpr int kv_cache_elem_size = sizeof(uchar);
     // Region A (quantized data) keeps the LOGICAL `head_size` pitch -- byte-identical addressing to
     // the plain fp16 path, see this file's KV_CACHE_COMPRESSION doc comment. Only the PER-BATCH
-    // stride needs the ADJUSTED `head_size+4` width: that is the true total size of one batch's
-    // region-A+region-B chunk (see cache_head_size_for_batch_stride below).
+    // strides need the ADJUSTED width: that is the true total size of one batch's region-A+region-B
+    // chunk (see *_head_size_for_batch_stride below).
     constexpr int cache_head_size = head_size;
-    constexpr int cache_head_size_for_batch_stride = head_size + 4;
+    // V is always BY_TOKEN: a fixed 4 bytes per token, so one batch spans O*Hkv*(head_size+4) bytes.
+    constexpr int v_head_size_for_batch_stride = head_size + 4;
+#if KV_CACHE_COMPRESSION == 2
+    // K's region B is one packed half-pair per channel per 16-token group, i.e. head_size*4 bytes per
+    // group = head_size/4 bytes per token on average, so one batch spans O*Hkv*(head_size+head_size/4)
+    // bytes -- NOT head_size+4. Must match the write kernel's batch_base
+    // (block_sparse_attention_cache_write.cm, CACHE_COMPRESSION==2 branch) byte for byte.
+    constexpr int k_head_size_for_batch_stride = head_size + head_size / 4;
+#else
+    constexpr int k_head_size_for_batch_stride = head_size + 4;
+#endif
 #else
     constexpr int kv_cache_elem_size = sizeof(half);
     constexpr int cache_head_size = head_size;
-    constexpr int cache_head_size_for_batch_stride = head_size;
+    constexpr int k_head_size_for_batch_stride = head_size;
+    constexpr int v_head_size_for_batch_stride = head_size;
 #endif
 
     uint q_seq_pitch = get_seq_pitch_bytes<Q_TRANSPOSE_ORDER>(q_len, num_heads, head_size);
@@ -167,8 +183,8 @@ _GENX_MAIN_ void KERNEL_NAME(
     uint o_seq_pitch = get_seq_pitch_bytes<OUTPUT_TRANSPOSE_ORDER>(q_len, num_heads, head_size);
 
     uint q_batch_off = (uint)b * get_batch_byte_stride(q_len, num_heads, head_size);
-    uint k_batch_off_cache = (uint)b * get_batch_byte_stride(kv_len_cache, num_kv_heads, cache_head_size_for_batch_stride, kv_cache_elem_size);
-    uint v_batch_off_cache = (uint)b * get_batch_byte_stride(kv_len_cache, num_kv_heads, cache_head_size_for_batch_stride, kv_cache_elem_size);
+    uint k_batch_off_cache = (uint)b * get_batch_byte_stride(kv_len_cache, num_kv_heads, k_head_size_for_batch_stride, kv_cache_elem_size);
+    uint v_batch_off_cache = (uint)b * get_batch_byte_stride(kv_len_cache, num_kv_heads, v_head_size_for_batch_stride, kv_cache_elem_size);
     uint k_batch_off_cur = (uint)b * get_batch_byte_stride(kv_len_cur, num_kv_heads, head_size);
     uint v_batch_off_cur = (uint)b * get_batch_byte_stride(kv_len_cur, num_kv_heads, head_size);
     uint o_batch_off = (uint)b * get_batch_byte_stride(q_len, num_heads, head_size);

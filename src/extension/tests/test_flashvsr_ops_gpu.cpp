@@ -647,7 +647,109 @@ protected:
     }
 };
 
+// Batch > 1 oracle: two independent B = 1 runs concatenated along the batch dim. Every per-batch slice of the batched
+// run must reproduce the corresponding single-batch run, byte for byte for the caches (the oracle the batch write is
+// required to satisfy) and within f16 accumulation tolerance for the attention output.
+//
+// The same run is also the oracle of the reader's per-batch cache strides: the write and the attention read happen in
+// one inference, from the same [B, Lk_cache, Hkv, ...] cache. BY_CHANNEL is the mode whose stride is not head_size+4
+// (its region B is one (scale, zero-point) pair per channel per 16-token group, i.e. head_size/4 bytes per token on
+// average), so CacheWriteInt8ByChannel fails if either side of that stride is wrong.
+class BsaBatchGpu : public BlockSparseAttentionGpu {
+protected:
+    struct Result {
+        std::vector<uint8_t> out, k, v;
+    };
+    static std::vector<uint8_t> bytes(const ov::Tensor& t) {
+        const auto* p = static_cast<const uint8_t*>(t.data());
+        return {p, p + t.get_byte_size()};
+    }
+    Result infer(const BsaCase& c, const BsaData& d) {
+        auto compiled = compile(make_bsa_model(c));
+        auto req = compiled.create_infer_request();
+        const size_t k_last = BlockSparseAttentionWithCacheWrite::get_packed_cache_last_dim(c.E, c.compressed, c.by_channel);
+        const size_t v_last = BlockSparseAttentionWithCacheWrite::get_packed_cache_last_dim(c.E, c.compressed, false);
+        const ov::Shape ks{c.B, c.Lk_cache, c.Hkv, k_last}, vs{c.B, c.Lk_cache, c.Hkv, v_last};
+        const ov::Shape cur{c.B, c.Lk_cur, c.Hkv, c.E};
+        const size_t nkb = ceil_div(c.Lk_cache, c.block) + ceil_div(c.Lk_cur, c.block);
+        const auto k_dev = device_tensor(compiled, c.compressed ? make_tensor(ov::element::u8, ks, d.k_packed)
+                                                                : make_tensor(ov::element::f16, ks, d.k));
+        const auto v_dev = device_tensor(compiled, c.compressed ? make_tensor(ov::element::u8, vs, d.v_packed)
+                                                                : make_tensor(ov::element::f16, vs, d.v));
+        req.set_tensor("k_cache", k_dev);
+        req.set_tensor("v_cache", v_dev);
+        req.set_tensor("q", make_tensor(ov::element::f16, {c.B, c.Lq, c.Hq, c.E}, d.q));
+        req.set_tensor("k_cur", make_tensor(ov::element::f16, cur, d.k_cur));
+        req.set_tensor("v_cur", make_tensor(ov::element::f16, cur, d.v_cur));
+        req.set_tensor("mask", make_tensor(ov::element::u8, {c.B, c.Hq, ceil_div(c.Lq, c.block), nkb}, d.mask));
+        req.set_tensor("write_indices",
+                       make_tensor(ov::element::i32, {c.write_indices.size()}, c.write_indices));
+        req.infer();
+        return {bytes(req.get_output_tensor(0)), bytes(to_host(k_dev)), bytes(to_host(v_dev))};
+    }
+    void check(bool compressed, bool by_channel) {
+        BsaCase one;
+        one.Lk_cache = 384;
+        one.Lk_cur = 256;
+        one.write_indices = {2, 0};
+        one.compressed = compressed;
+        one.by_channel = by_channel;
+        BsaCase other = one;
+        other.seed = 21;
+        BsaCase two = one;
+        two.B = 2;
+        const BsaData d0 = make_bsa_data(one), d1 = make_bsa_data(other);
+        const auto cat = [](auto a, const auto& b) {
+            a.insert(a.end(), b.begin(), b.end());
+            return a;
+        };
+        BsaData d;
+        d.q = cat(d0.q, d1.q);
+        d.k = cat(d0.k, d1.k);
+        d.v = cat(d0.v, d1.v);
+        d.k_cur = cat(d0.k_cur, d1.k_cur);
+        d.v_cur = cat(d0.v_cur, d1.v_cur);
+        d.k_packed = cat(d0.k_packed, d1.k_packed);
+        d.v_packed = cat(d0.v_packed, d1.v_packed);
+        d.mask = cat(d0.mask, d1.mask);
+        const Result r0 = infer(one, d0), r1 = infer(one, d1), r = infer(two, d);
+        EXPECT_TRUE(r.k == cat(r0.k, r1.k)) << "key cache";
+        EXPECT_TRUE(r.v == cat(r0.v, r1.v)) << "value cache";
+        // The attention output of batch b can differ from its single-batch run in the last bits: the two runs are two
+        // Lk_cur-length chunks of one Lk_cache+Lk_cur sequence, so the online-softmax accumulator only re-associates.
+        EXPECT_EQ(r.out.size(), r0.out.size() + r1.out.size()) << "attention output";
+        if (r.out.size() == r0.out.size() + r1.out.size()) {
+            const auto same = [](const std::vector<uint8_t>& a, const std::vector<uint8_t>& b) {
+                return std::memcmp(a.data(), b.data(), a.size()) == 0;
+            };
+            const std::vector<uint8_t> expected = cat(r0.out, r1.out);
+            EXPECT_TRUE(same(r.out, expected)) << "attention output (bitwise)";
+            if (!same(r.out, expected)) {
+                const auto* o = reinterpret_cast<const ov::float16*>(r.out.data());
+                const auto* e = reinterpret_cast<const ov::float16*>(expected.data());
+                double max_diff = 0.0;
+                for (size_t i = 0; i < r.out.size() / sizeof(ov::float16); i++) {
+                    max_diff = std::max(max_diff, std::abs(static_cast<double>(o[i]) - static_cast<double>(e[i])));
+                }
+                EXPECT_LE(max_diff, 2e-2) << "attention output (max abs element difference)";
+            }
+        }
+    }
+};
+
 }  // namespace
+
+TEST_F(BsaBatchGpu, CacheWriteFp16) {
+    check(false, false);
+}
+
+TEST_F(BsaBatchGpu, CacheWriteInt8ByToken) {
+    check(true, false);
+}
+
+TEST_F(BsaBatchGpu, CacheWriteInt8ByChannel) {
+    check(true, true);
+}
 
 TEST_F(BlockSparseAttentionGpu, SingleSourcePrefillDense) {
     BsaCase c;

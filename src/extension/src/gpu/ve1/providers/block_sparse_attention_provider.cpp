@@ -269,6 +269,16 @@ void dispatch_cache_write(const RuntimeView& view, const Config& c, bool is_key,
     const bool compressed = cache.type == ov::element::u8;
     const bool by_channel = compressed && is_key && c.key_cache_by_channel;
     const size_t num_kv_heads = dim_or_zero(cache, 2);
+    // The kernel iterates the batch through the fastest-varying dimension, so one launch writes every batch of the
+    // contiguous [B, n_new*tokens_per_group, ...] updates tensor with the write_indices shared by all of them.
+    const size_t batch = dim_or_zero(cache, 0);
+    OPENVINO_ASSERT(batch > 0 && dim_or_zero(view.inputs.at(updates_idx), 0) == batch,
+                    view.provider_id,
+                    ": cache write: updates batch (",
+                    dim_or_zero(view.inputs.at(updates_idx), 0),
+                    ") must match the cache batch (",
+                    batch,
+                    ")");
     if (by_channel) {
         OPENVINO_ASSERT(tokens_per_group % kByChannelGroupSize == 0,
                         view.provider_id,
@@ -276,11 +286,11 @@ void dispatch_cache_write(const RuntimeView& view, const Config& c, bool is_key,
                         tokens_per_group,
                         ") to be a multiple of ",
                         kByChannelGroupSize);
-        out.gws = {num_kv_heads, tokens_per_group / kByChannelGroupSize, n_new};
+        out.gws = {num_kv_heads, tokens_per_group / kByChannelGroupSize, n_new * batch};
     } else if (compressed) {
-        out.gws = {num_kv_heads, tokens_per_group, n_new};
+        out.gws = {num_kv_heads, tokens_per_group, n_new * batch};
     } else {
-        out.gws = {num_kv_heads * dim_or_zero(cache, 3) / 16, tokens_per_group, n_new};
+        out.gws = {num_kv_heads * dim_or_zero(cache, 3) / 16, tokens_per_group, n_new * batch};
     }
     out.lws = {1, 1, 1};
     out.scalars = {Scalar::make_i32(static_cast<int32_t>(tokens_per_group)),

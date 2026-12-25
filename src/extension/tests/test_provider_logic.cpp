@@ -902,6 +902,23 @@ TEST(BlockSparseAttentionWithCacheWriteProviderLogic, DeclaresTheCacheWritesInou
     }
 }
 
+// The cache write of a batched node iterates the batch through the fastest-varying work item, so one launch covers every
+// batch: updates is [B, n_new*tokens_per_group, Hkv, E], and write_indices ([n_new]) is shared by all batches.
+TEST(BlockSparseAttentionWithCacheWriteProviderLogic, CacheWriteDispatchCoversEveryBatch) {
+    BlockSparseAttentionWithCacheWriteProvider provider;
+    auto view = make_bsa_view(8);
+    for (const size_t i : {0u, 1u, 2u, 3u, 4u}) {
+        view.inputs[i].dims[0] = 2;
+    }
+    const auto rv = make_bsa_runtime(view, 6, 1.0f);
+    const size_t n_new = static_cast<size_t>(view.inputs[7].dims[0]);
+    for (const uint32_t stage : {1u, 2u}) {
+        DispatchSpec d;
+        provider.dispatch(stage, rv, d);
+        EXPECT_EQ(d.gws[2], 2 * n_new) << "stage " << stage;
+    }
+}
+
 TEST(BlockSparseAttentionProviderLogic, ReadOnlyFormsNeverWriteTheirInputs) {
     std::vector<StageSpec> stages = BlockSparseAttentionProvider().make_stages(make_bsa_view(5));
     const auto dual = DualSourceBlockSparseAttentionProvider().make_stages(make_bsa_view(7));
