@@ -328,6 +328,15 @@ TEST(external_op_dense_io, padding_is_not_folded_into_the_kernel_output) {
     }
 }
 
+// A provider that reads a dimension where it must be known (a JIT define of make_stages()) gets an exception instead of a
+// placeholder, so that a dynamic dimension cannot silently become 0 or -1 in a define.
+TEST(external_op_stages, static_dim_rejects_a_dynamic_dimension) {
+    const TensorDesc d{ov::element::f32, {1, -1}};
+    EXPECT_EQ(d.static_dim(0), 1);
+    EXPECT_THROW(d.static_dim(1), ov::Exception);
+    EXPECT_THROW(d.static_dim(2), ov::Exception);
+}
+
 // Per-extension isolation: when two extensions claim the same operation type / provider id, that key is conflicted (the
 // first loaded extension never wins silently) and reported in `error`, while an unrelated healthy extension stays usable.
 TEST(extension_registry, binding_failure_isolates_only_the_failing_extension) {
