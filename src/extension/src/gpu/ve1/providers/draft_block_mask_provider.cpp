@@ -53,6 +53,13 @@ Config get_config(const NodeView& view) {
     return c;
 }
 
+// Define-required shape elements must be static: a stage built for a node with a dynamic dimension is reused for every
+// later shape, so a static_dim() read here turns a -1 into a build-time failure instead of a silent 0.
+size_t static_dimension(const NodeView& view, const TensorDesc& t, size_t i) {
+    OPENVINO_ASSERT(i < t.dims.size(), view.provider_id, ": dimension ", i, " does not exist");
+    return static_cast<size_t>(t.static_dim(i));
+}
+
 // Mirrors resolve_geometry() of the fork's CM implementation: values are 0 while dynamic.
 struct Geometry {
     size_t num_heads = 0;
@@ -83,8 +90,9 @@ Geometry get_geometry(const NodeView& view, const Config& c) {
     Geometry g;
     g.num_heads = static_cast<size_t>(c.num_heads);
     g.Nq = dim_or_zero(q, 0);
-    g.block_s = dim_or_zero(q, 1);
-    const size_t D = dim_or_zero(q, 2);
+    // validate() requires a static block_s / D: both are JIT defines and internal-buffer sizes, never dispatch scalars.
+    g.block_s = static_dimension(view, q, 1);
+    const size_t D = static_dimension(view, q, 2);
     OPENVINO_ASSERT(D % g.num_heads == 0, view.provider_id, ": D must be divisible by num_heads");
     g.head_dim = D / g.num_heads;
     // Raw int8 cache [1, Lk_cache, Hkv, E(+meta)]: windows are derived as Lk_cache / block_s.
@@ -105,21 +113,6 @@ Geometry get_geometry(const NodeView& view, const Config& c) {
     return g;
 }
 
-// Ring windows holding real history. `valid_slots` is a runtime value: a negative one would wrap around as an unsigned
-// window count and one beyond num_slots would claim ring windows that do not exist, so both are rejected here, the
-// single place every stage (dispatch(), execution_order()) reads it through.
-int32_t valid_k_windows_cache(const RuntimeView& view, const Config& c, const Geometry& g) {
-    const auto valid_slots = host_int(require_host_input(view, kValidSlots));
-    OPENVINO_ASSERT(valid_slots >= 0 && valid_slots <= c.num_slots,
-                    view.provider_id,
-                    ": valid_slots (",
-                    valid_slots,
-                    ") must be in [0, num_slots=",
-                    c.num_slots,
-                    "]");
-    return static_cast<int32_t>(valid_slots) * static_cast<int32_t>(g.windows_per_slot);
-}
-
 StageSpec make_stage(std::string name, const char* source) {
     StageSpec s;
     s.name = std::move(name);
@@ -129,7 +122,14 @@ StageSpec make_stage(std::string name, const char* source) {
     return s;
 }
 
-StageSpec pool_stage(const Config& c, const Geometry& g, PoolSource src) {
+// Defines of the stages that read valid_slots from device memory: the slot count is a static attribute, the element width
+// selects how the tensor is read. The ring length travels as a dispatch scalar, never as a define.
+std::vector<std::pair<std::string, std::string>> valid_slots_defines(const NodeView& view, const Config& c) {
+    return {{"NUM_SLOTS", std::to_string(c.num_slots)},
+            {"VALID_SLOTS_I64", view.inputs.at(kValidSlots).type == ov::element::i64 ? "1" : "0"}};
+}
+
+StageSpec pool_stage(const NodeView& view, const Config& c, const Geometry& g, PoolSource src) {
     static const char* names[] = {"pool_q", "pool_k", "pool_k_cur"};
     auto s = make_stage(names[static_cast<int>(src)], kernels::draft_block_mask_pool_cm);
     s.defines = {{"NUM_HEADS", std::to_string(g.num_heads)},
@@ -146,15 +146,25 @@ StageSpec pool_stage(const Config& c, const Geometry& g, PoolSource src) {
     if (src == PoolSource::KEY_CUR || compressed_src) {
         s.args.push_back({ArgKind::SCALAR, 0});  // out_row_offset (KEY_CUR) or lk_cache_raw (compressed cache)
     }
+    if (src == PoolSource::KEY_CACHE) {
+        // The cache stage writes a defined row for the ring windows that hold no history yet, so that their pooled
+        // vectors never depend on the content of a buffer the caller has not written.
+        s.defines.emplace_back("HAS_VALID_SLOTS", "1");
+        const auto valid_defines = valid_slots_defines(view, c);
+        s.defines.insert(s.defines.end(), valid_defines.begin(), valid_defines.end());
+        s.args.push_back({ArgKind::INPUT, kValidSlots});
+        s.args.push_back({ArgKind::SCALAR, 1});  // num_k_windows_cache (slot 1: pool_k has no other scalar)
+    }
     return s;
 }
 
-StageSpec score_softmax_stage(const Geometry& g) {
+StageSpec score_softmax_stage(const NodeView& view, const Config& c, const Geometry& g) {
     auto s = make_stage("score_softmax", kernels::draft_block_mask_score_softmax_cm);
     s.defines = {{"NUM_HEADS", std::to_string(g.num_heads)},
                  {"HEAD_DIM", std::to_string(g.head_dim)},
-                 {"HAS_CACHE_VALID_MASK", "1"},
-                 {"NUM_K_WINDOWS_CACHE", std::to_string(g.Nk_cache)}};
+                 {"HAS_CACHE_VALID_MASK", "1"}};
+    const auto valid_defines = valid_slots_defines(view, c);
+    s.defines.insert(s.defines.end(), valid_defines.begin(), valid_defines.end());
     s.args = {{ArgKind::INTERNAL, POOLED_Q},
               {ArgKind::INTERNAL, POOLED_K},
               {ArgKind::INPUT, kLocalMask},
@@ -165,7 +175,8 @@ StageSpec score_softmax_stage(const Geometry& g) {
               {ArgKind::SCALAR, 2},   // spatial_windows (HWq)
               {ArgKind::SCALAR, 3},   // spatial_windows_k (HWk)
               {ArgKind::SCALAR, 4},   // scale
-              {ArgKind::SCALAR, 5}};  // valid_k_windows_cache
+              {ArgKind::INPUT, kValidSlots},
+              {ArgKind::SCALAR, 5}};  // num_k_windows_cache
     return s;
 }
 
@@ -257,19 +268,17 @@ std::vector<TensorDesc> DraftBlockMaskProvider::infer_outputs(const NodeView& vi
 }
 
 std::vector<uint32_t> DraftBlockMaskProvider::host_read_inputs(const NodeView& /*view*/) const {
-    // valid_slots selects the stage order (execution_order() skips pool_k when there is no valid history), so it
-    // must be read on the host. topk is only a scalar consumed by the kernel; it is listed here because it shares
-    // the same single host read of the inputs.
-    return {kTopk, kValidSlots};
+    // topk is a kernel scalar. valid_slots is consumed on the device (no host synchronization).
+    return {kTopk};
 }
 
 std::vector<StageSpec> DraftBlockMaskProvider::make_stages(const NodeView& view) const {
     const auto c = get_config(view);
     const auto g = get_geometry(view, c);
-    return {pool_stage(c, g, PoolSource::QUERY),
-            pool_stage(c, g, PoolSource::KEY_CACHE),
-            pool_stage(c, g, PoolSource::KEY_CUR),
-            score_softmax_stage(g),
+    return {pool_stage(view, c, g, PoolSource::QUERY),
+            pool_stage(view, c, g, PoolSource::KEY_CACHE),
+            pool_stage(view, c, g, PoolSource::KEY_CUR),
+            score_softmax_stage(view, c, g),
             topk_stage(g)};
 }
 
@@ -280,19 +289,6 @@ std::vector<BufferSpec> DraftBlockMaskProvider::internal_buffers(const RuntimeVi
             BufferSpec{g.Nk * g.num_heads * g.head_dim, ov::element::f16},
             BufferSpec{g.num_heads * g.Nq * g.Nk, ov::element::f32},
             BufferSpec{g.num_heads * g.Nq * g.Nk, ov::element::f32}};
-}
-
-std::vector<uint32_t> DraftBlockMaskProvider::execution_order(const RuntimeView& view, size_t n_stages) const {
-    const auto c = get_config(view);
-    std::vector<uint32_t> order;
-    // With no valid history every pooled cache window is masked by score_softmax: skip pooling the cache.
-    const bool skip_pool_k = valid_k_windows_cache(view, c, get_geometry(view, c)) == 0;
-    for (uint32_t i = 0; i < n_stages; i++) {
-        if (!(skip_pool_k && i == POOL_K)) {
-            order.push_back(i);
-        }
-    }
-    return order;
 }
 
 void DraftBlockMaskProvider::dispatch(uint32_t stage_idx, const RuntimeView& view, DispatchSpec& out) const {
@@ -306,10 +302,19 @@ void DraftBlockMaskProvider::dispatch(uint32_t stage_idx, const RuntimeView& vie
         out.gws = {g.Nq, g.num_heads, 1};
         return;
     case POOL_K:
+        // The ring length is read by the kernel at run time: the ring dimension may be dynamic on the graph, and the
+        // stages of a dynamic node are built once and reused for every later shape.
+        OPENVINO_ASSERT(g.Nk_cache % static_cast<size_t>(c.num_slots) == 0,
+                        view.provider_id,
+                        ": ring windows (",
+                        g.Nk_cache,
+                        ") must be a multiple of num_slots");
         out.gws = {g.Nk_cache, g.num_heads, 1};
-        if (c.compressed) {
-            out.scalars.push_back(Scalar::make_i32(static_cast<int32_t>(g.Nk_cache * g.block_s)));  // lk_cache_raw
-        }
+        // Slot 0 stays the out_row_offset / lk_cache_raw slot of the other sources of this kernel; the ring length is
+        // the extra slot 1.
+        out.scalars.push_back(c.compressed ? Scalar::make_i32(static_cast<int32_t>(g.Nk_cache * g.block_s))  // lk_cache_raw
+                                           : Scalar::make_i32(0));
+        out.scalars.push_back(Scalar::make_i32(static_cast<int32_t>(g.Nk_cache)));  // slot 1: num_k_windows_cache
         return;
     case POOL_K_CUR:
         out.gws = {g.Nk_cur, g.num_heads, 1};
@@ -322,7 +327,7 @@ void DraftBlockMaskProvider::dispatch(uint32_t stage_idx, const RuntimeView& vie
                        Scalar::make_i32(static_cast<int32_t>(g.hw_q)),
                        Scalar::make_i32(static_cast<int32_t>(g.hw_k)),
                        Scalar::make_f32(1.0f / std::sqrt(static_cast<float>(g.head_dim))),
-                       Scalar::make_i32(valid_k_windows_cache(view, c, g))};
+                       Scalar::make_i32(static_cast<int32_t>(g.Nk_cache))};  // slot 5: num_k_windows_cache
         return;
     case TOPK_MASK: {
         const int64_t topk = host_int(require_host_input(view, kTopk));

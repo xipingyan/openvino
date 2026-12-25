@@ -11,7 +11,7 @@
 // host (see pool_stage() in draft_block_mask_provider.cpp).
 //
 // JIT constants: NUM_HEADS, HEAD_DIM, WINDOW_TOKENS, K_CACHE_COMPRESSION (default 0),
-// HAS_OUT_ROW_OFFSET (default 0)
+// HAS_OUT_ROW_OFFSET (default 0), HAS_VALID_SLOTS with NUM_SLOTS / VALID_SLOTS_I64 (K-cache source only)
 // GWS: [N, NUM_HEADS, 1], LWS: [1,1,1].
 //
 // HAS_OUT_ROW_OFFSET: when set, an extra runtime `out_row_offset` arg shifts every write's row
@@ -55,8 +55,21 @@
 // always a multiple of GROUP_SIZE -- FlashVSR's own block_s==128 chunking guarantees this) instead
 // of once per token.
 //
+// HAS_VALID_SLOTS (K-cache source only, either compression): the ring may hold windows that hold no
+// history yet, and `valid_slots` says how many leading slots do (clamped to [0, NUM_SLOTS] on the
+// device, see rtext_dbm_valid_slots.hpp). An invalid window is never selected, but its `pooled` slice
+// must be written anyway: score_softmax masks those columns and a later chunk can turn them valid, so
+// a zero row keeps the scratch defined without a host read. The ring length (`num_k_windows_cache`) is
+// a RUNTIME scalar for the same reason as `lk_cache_raw`: the ring dimension can be dynamic on the graph.
+//
+// Only device tensors are ATTR pointers. `out_row_offset`, `lk_cache_raw` and `num_k_windows_cache` are
+// scalar kernel parameters: the plugin binds a SCALAR argument by value (4 bytes), so a pointer
+// declaration would be an argument-size mismatch.
+//
 #include <cm/cm.h>
 #include <cm/cmtl.h>
+
+#include "rtext_dbm_valid_slots.hpp"
 
 #ifndef ATTR
 #define ATTR [[type("svmptr_t")]]
@@ -99,10 +112,24 @@ extern "C" _GENX_MAIN_ void KERNEL_NAME(
     // is read fresh every dispatch, same as block_sparse_attention_cache_write.cm's lk_cache.
     , uint lk_cache_raw
 #endif
+#if HAS_VALID_SLOTS
+    , int* valid_slots ATTR
+    , int num_k_windows_cache
+#endif
     ) {
     constexpr uint D_full = NUM_HEADS * HEAD_DIM;
     uint w = cm_group_id(0);
     uint h = cm_group_id(1);
+
+#if HAS_VALID_SLOTS
+    if ((int)w >= dbm_valid_k_windows(valid_slots, num_k_windows_cache)) {
+        // Invalid ring window: never selected, but keep the scratch defined.
+        vector<half, HEAD_DIM> zero = 0;
+        uint zero_off_elems = (w * (uint)NUM_HEADS + h) * (uint)HEAD_DIM;
+        cm_ptr_store<int, HEAD_DIM / 2>((int*)pooled, zero_off_elems * (uint)sizeof(half), zero.format<int>());
+        return;
+    }
+#endif
 
     vector<float, HEAD_DIM> acc = 0;
 #if K_CACHE_COMPRESSION == 1

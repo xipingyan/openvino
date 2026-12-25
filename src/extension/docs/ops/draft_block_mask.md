@@ -55,9 +55,9 @@ Rejected combinations (`NodeValidationFailure` in the operation, unsupported in 
 - `Nk_ring % num_slots != 0`, or `Nk_ring` / `Nk_cur` not a multiple of `HW`;
 - a `topk` or `valid_slots` input that is not a rank 0/1 `i32`/`i64` scalar.
 
-`valid_slots` is a runtime value, so its range is a run-time check: `DraftBlockMask::evaluate()` and the GPU provider
-(`execution_order()` / `dispatch()`) throw when `valid_slots < 0` or `valid_slots > num_slots` instead of silently
-underflowing or addressing ring windows that do not exist.
+`valid_slots` is a runtime value. `DraftBlockMask::evaluate()` throws when `valid_slots < 0` or `valid_slots > num_slots`;
+the GPU provider clamps it to `[0, num_slots]` on the device instead (a negative value masks the whole ring, a larger one
+keeps all of it), so no host synchronization is needed per execution.
 
 ## Legacy IRs (`extension`)
 
@@ -83,9 +83,12 @@ Serialization always writes `ve1`: the legacy version is read-only.
 
 ## GPU (CM provider `DraftBlockMask@ve1`)
 
-Stages `pool_q`, `pool_k`, `pool_k_cur`, `score_softmax`, `topk_mask`. `topk` / `valid_slots` are read on the host before
-each execution; `pool_k` is skipped while `valid_slots == 0`. The `topk_mask` stage writes the single batch slice.
-Requires CM JIT support, systolic arrays and f16 windows.
+Stages `pool_q`, `pool_k`, `pool_k_cur`, `score_softmax`, `topk_mask`, all of them every execution. `topk` is read on the
+host before each execution; `valid_slots` stays in device memory and is read by `pool_k` and `score_softmax` (no host
+synchronization). The ring length is a dispatch scalar, so the stages of a node with a dynamic ring are built once and
+reused for every later shape: `pool_k` writes a zero row for a ring window that holds no history yet, and `score_softmax`
+masks those columns. The `topk_mask` stage writes the single batch slice. Requires CM JIT support, systolic arrays and f16
+windows.
 
 ## CPU
 

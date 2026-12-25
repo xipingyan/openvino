@@ -391,6 +391,8 @@ using ov::op::extension::gpu::BlockSparseAttentionWithCacheWriteProvider;
 using ov::op::extension::gpu::DraftBlockMaskProvider;
 using ov::op::extension::gpu::DualSourceBlockSparseAttentionProvider;
 
+using ov::intel_gpu::ext::ArgKind;
+
 constexpr int64_t E = 64;
 
 // BlockSparseAttention family node view. `n_inputs` selects the op class by its fixed arity:
@@ -1026,22 +1028,21 @@ TEST(DraftBlockMaskProviderLogic, FiveFixedStages) {
     }
 }
 
-// topk (4) and valid_slots (5) are the only host reads: valid_slots selects the stage order, topk is a kernel scalar.
-TEST(DraftBlockMaskProviderLogic, HostReadsTopkAndValidSlots) {
+// topk (4) is the only host read: valid_slots lives in device memory and is clamped on the device.
+TEST(DraftBlockMaskProviderLogic, HostReadsOnlyTopk) {
     DraftBlockMaskProvider provider;
     for (const char* layout : {"uncompressed", "u8_by_token", "u8_by_channel"}) {
-        EXPECT_EQ(provider.host_read_inputs(make_dbm_view(2, layout)), (std::vector<uint32_t>{4, 5})) << layout;
+        EXPECT_EQ(provider.host_read_inputs(make_dbm_view(2, layout)), (std::vector<uint32_t>{4})) << layout;
     }
 }
 
-// pool_k (stage 1) is skipped exactly when the ring holds no valid history (valid_slots == 0).
-TEST(DraftBlockMaskProviderLogic, ExecutionOrderSkipsPoolKWithoutHistory) {
+// Every stage runs every time: with no valid history the cache pooling stage still runs (it writes zeros for the masked
+// ring windows) and score_softmax masks them, so the stage order cannot depend on a runtime value.
+TEST(DraftBlockMaskProviderLogic, ExecutionOrderIsShapeAndValueIndependent) {
     DraftBlockMaskProvider provider;
     for (const char* layout : {"uncompressed", "u8_by_token", "u8_by_channel"}) {
         const auto view = make_dbm_view(2, layout);
-        EXPECT_EQ(provider.execution_order(make_dbm_runtime(view, 0), 5), (std::vector<uint32_t>{0, 2, 3, 4}))
-            << layout;
-        for (const int64_t valid_slots : {1, 2}) {
+        for (const int64_t valid_slots : {0, 1, 2}) {
             EXPECT_EQ(provider.execution_order(make_dbm_runtime(view, valid_slots), 5),
                       (std::vector<uint32_t>{0, 1, 2, 3, 4}))
                 << layout << " valid_slots " << valid_slots;
@@ -1049,48 +1050,51 @@ TEST(DraftBlockMaskProviderLogic, ExecutionOrderSkipsPoolKWithoutHistory) {
     }
 }
 
-// valid_slots is a runtime value: outside [0, num_slots] it would wrap around as an unsigned window count (negative) or
-// claim ring windows that do not exist (> num_slots), so both execution_order() and the score stage reject it.
-TEST(DraftBlockMaskProviderLogic, ValidSlotsOutOfRangeThrows) {
+// The stage product of a node with a dynamic ring must not depend on the extent that changes: the number of ring windows
+// that hold history travels as a runtime scalar, and the ring length itself as a dispatch scalar. The two stages that
+// mask ring windows read valid_slots (input 5) on the device.
+TEST(DraftBlockMaskProviderLogic, DynamicRingBakesNoCacheLength) {
     DraftBlockMaskProvider provider;
-    constexpr uint32_t score_softmax = 3;
-    for (const int64_t num_slots : {1, 2, 4}) {
-        const auto view = make_dbm_view(num_slots);
-        for (const int64_t invalid : {int64_t{-1}, num_slots + 1}) {
-            const auto rv = make_dbm_runtime(view, invalid);
-            DispatchSpec d;
-            EXPECT_THROW(provider.execution_order(rv, 5), ov::Exception)
-                << "num_slots " << num_slots << " valid_slots " << invalid;
-            EXPECT_THROW(provider.dispatch(score_softmax, rv, d), ov::Exception)
-                << "num_slots " << num_slots << " valid_slots " << invalid;
+    for (const char* layout : {"uncompressed", "u8_by_token", "u8_by_channel"}) {
+        auto view = make_dbm_view(2, layout);
+        view.inputs[1].dims[0] = -1;  // dynamic ring
+        const auto stages = provider.make_stages(view);
+        ASSERT_EQ(stages.size(), 5u) << layout;
+        for (const auto& s : stages) {
+            for (const auto& d : s.defines) {
+                EXPECT_NE(d.first, "NUM_K_WINDOWS_CACHE") << layout << " " << s.name;
+            }
         }
-        for (int64_t valid_slots = 0; valid_slots <= num_slots; ++valid_slots) {
-            const auto rv = make_dbm_runtime(view, valid_slots);
-            DispatchSpec d;
-            EXPECT_NO_THROW(provider.execution_order(rv, 5))
-                << "num_slots " << num_slots << " valid_slots " << valid_slots;
-            EXPECT_NO_THROW(provider.dispatch(score_softmax, rv, d))
-                << "num_slots " << num_slots << " valid_slots " << valid_slots;
+        const std::vector<size_t> valid_slots_stages{1, 3};  // pool_k, score_softmax
+        for (const size_t idx : valid_slots_stages) {
+            const auto& args = stages[idx].args;
+            EXPECT_TRUE(std::any_of(args.begin(), args.end(), [](const auto& a) {
+                return a.kind == ArgKind::INPUT && a.index == 5u;
+            })) << layout << " " << stages[idx].name;
         }
+        EXPECT_EQ(provider.host_read_inputs(view), (std::vector<uint32_t>{4})) << layout;
+        // No host value is needed for valid_slots: the stage order is fixed.
+        RuntimeView no_host_values;
+        static_cast<NodeView&>(no_host_values) = view;
+        EXPECT_EQ(provider.execution_order(no_host_values, 5), (std::vector<uint32_t>{0, 1, 2, 3, 4})) << layout;
     }
-    // Without the host value the stage order cannot be decided.
-    RuntimeView no_host_values;
-    static_cast<NodeView&>(no_host_values) = make_dbm_view();
-    EXPECT_THROW(provider.execution_order(no_host_values, 5), ov::Exception);
 }
 
-// The score stage receives valid_slots as a window count: valid_slots * (Nk_ring / num_slots).
-TEST(DraftBlockMaskProviderLogic, ScoreStageGetsTheValidRingWindowCount) {
+// The ring length reaches the kernels as a dispatch scalar: pool_k and score_softmax carry the window count of the ring
+// (Nk_ring) that is read at run time and must not be baked into the JIT defines.
+TEST(DraftBlockMaskProviderLogic, DynamicRingPassesTheCacheExtentAtRunTime) {
     DraftBlockMaskProvider provider;
-    const auto view = make_dbm_view(2);  // Nk_ring = 4 windows over 2 slots: 2 windows per slot
-    for (const int64_t valid_slots : {0, 1, 2}) {
-        DispatchSpec d;
-        provider.dispatch(3, make_dbm_runtime(view, valid_slots), d);
-        ASSERT_EQ(d.scalars.size(), 6u);
-        EXPECT_EQ(d.scalars[0].v.i32, 4);  // num_q_windows
-        EXPECT_EQ(d.scalars[1].v.i32, 6);  // num_k_windows (ring + cur)
-        EXPECT_EQ(d.scalars[5].v.i32, static_cast<int32_t>(valid_slots * 2)) << "valid_slots " << valid_slots;
-    }
+    const auto view = make_dbm_view(2);  // Nk_ring = 4 windows over 2 slots
+    DispatchSpec pool;
+    provider.dispatch(1, make_dbm_runtime(view, 1), pool);
+    ASSERT_FALSE(pool.scalars.empty());
+    EXPECT_EQ(pool.scalars.back().v.i32, 4);  // num_k_windows_cache (uncompressed: no lk_cache_raw)
+    DispatchSpec score;
+    provider.dispatch(3, make_dbm_runtime(view, 1), score);
+    ASSERT_EQ(score.scalars.size(), 6u);
+    EXPECT_EQ(score.scalars[0].v.i32, 4);  // num_q_windows
+    EXPECT_EQ(score.scalars[1].v.i32, 6);  // num_k_windows (ring + cur)
+    EXPECT_EQ(score.scalars[5].v.i32, 4);  // num_k_windows_cache
 }
 
 TEST(DraftBlockMaskProviderLogic, DispatchesEveryStage) {

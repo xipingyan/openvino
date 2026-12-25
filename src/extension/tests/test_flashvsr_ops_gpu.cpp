@@ -485,6 +485,8 @@ struct DbmCase {
     bool compressed = false;             // k_ring is the raw u8 cache (u8_by_token / u8_by_channel)
     bool by_channel = false;
     bool expect_infer_error = false;  // infer() must throw (invalid runtime valid_slots)
+    std::vector<int64_t> valid_sequence;  // non-empty: one infer per value on the same request
+    bool poison_invalid = false;          // ring windows invalid in some step would win top-k if not masked
     uint32_t seed = 11;
 };
 
@@ -503,6 +505,21 @@ protected:
         auto q_data = random_f16(Nq * c.block_s * D, c.seed);
         auto k_data = random_f16(nk_cache * c.block_s * D, c.seed + 1);  // [Lk_cache, H, hd] == [Nk, block_s, D]
         auto k_cur_data = random_f16(nk_cur * c.block_s * D, c.seed + 2);
+        const std::vector<int64_t> steps = c.valid_sequence.empty() ? std::vector<int64_t>{valid_slots}
+                                                                    : c.valid_sequence;
+        if (c.poison_invalid) {
+            // Every ring window that is invalid in at least one step would beat all valid ones: its pooled vector points
+            // in the direction of its own query window with a gain that grows with the window index.
+            const size_t first = static_cast<size_t>(std::max<int64_t>(
+                                     0, *std::min_element(steps.begin(), steps.end()))) * c.windows_per_slot;
+            for (size_t m = first; m < nk_cache; m++) {
+                const float gain = 2.0f + 0.25f * static_cast<float>(m);
+                for (size_t i = 0; i < c.block_s * D; i++) {
+                    k_data[m * c.block_s * D + i] =
+                        ov::float16(gain * static_cast<float>(q_data[(m % Nq) * c.block_s * D + i]));
+                }
+            }
+        }
         std::vector<uint8_t> k_packed;
         if (c.compressed) {
             k_packed = c.by_channel ? quantize_cache_packed_by_channel(k_data, Lk_cache, c.num_heads, c.head_dim)
@@ -521,7 +538,7 @@ protected:
             BlockSparseAttentionWithCacheWrite::get_packed_cache_last_dim(c.head_dim, c.compressed, c.by_channel);
         if (c.compressed) {
             k = param(ov::element::u8,
-                      {1, static_cast<int64_t>(Lk_cache), static_cast<int64_t>(c.num_heads), k_last},
+                      {1, dim(dyn, Lk_cache), static_cast<int64_t>(c.num_heads), k_last},
                       "k");
         } else {
             k = param(ov::element::f16,
@@ -583,40 +600,50 @@ protected:
         if (c.runtime_valid_slots) {
             req.set_tensor("valid_slots", make_tensor(ov::element::i64, {1}, std::vector<int64_t>{valid_slots}));
         }
-        if (c.expect_infer_error) {
-            // The provider asserts valid_slots in [0, num_slots] at run time.
-            EXPECT_THROW(req.infer(), ov::Exception) << "valid_slots=" << valid_slots;
-            return;
-        }
-        req.infer();
-
-        // The mask is computed once: batch 1 regardless of any consumer batch.
-        const auto out_shape = req.get_output_tensor(0).get_shape();
-        ASSERT_EQ(out_shape, (ov::Shape{1, c.num_heads, Nq, Nk}));
-
         // Reference over concat(cache, cur)
         std::vector<ov::float16> k_all = k_data;
         k_all.insert(k_all.end(), k_cur_data.begin(), k_cur_data.end());
         std::vector<char> mask_ref(local_mask.begin(), local_mask.end());
-        std::vector<char> ref(c.num_heads * Nq * Nk);
         const size_t ring = nk_cache;
-        const size_t valid_ring = static_cast<size_t>(valid_slots) * c.windows_per_slot;
-        ov::op::extension::reference::draft_block_mask<ov::float16>(q_data.data(),
-                                                                    k_all.data(),
-                                                                    mask_ref.data(),
-                                                                    ref.data(),
-                                                                    Nq,
-                                                                    Nk,
-                                                                    c.block_s,
-                                                                    D,
-                                                                    c.num_heads,
-                                                                    c.hw,
-                                                                    c.seqlen,
-                                                                    c.topk,
-                                                                    1,
-                                                                    ring,
-                                                                    valid_ring);
-        expect_equal_mask(req.get_output_tensor(0), ref);
+
+        // Several steps run on ONE request: the stages are built once and reused for every later shape / value.
+        for (const int64_t v : steps) {
+            SCOPED_TRACE("valid_slots=" + std::to_string(v));
+            if (c.runtime_valid_slots) {
+                req.set_tensor("valid_slots", make_tensor(ov::element::i64, {1}, std::vector<int64_t>{v}));
+            }
+            if (c.expect_infer_error) {
+                // The provider asserts valid_slots in [0, num_slots] at run time.
+                EXPECT_THROW(req.infer(), ov::Exception);
+                return;
+            }
+            req.infer();
+
+            // The mask is computed once: batch 1 regardless of any consumer batch.
+            const auto out_shape = req.get_output_tensor(0).get_shape();
+            ASSERT_EQ(out_shape, (ov::Shape{1, c.num_heads, Nq, Nk}));
+
+            // valid_slots is clamped to [0, num_slots] on the device.
+            const size_t clamped = static_cast<size_t>(std::min<int64_t>(std::max<int64_t>(v, 0), c.num_slots));
+            const size_t valid_ring = clamped * c.windows_per_slot;
+            std::vector<char> ref(c.num_heads * Nq * Nk);
+            ov::op::extension::reference::draft_block_mask<ov::float16>(q_data.data(),
+                                                                        k_all.data(),
+                                                                        mask_ref.data(),
+                                                                        ref.data(),
+                                                                        Nq,
+                                                                        Nk,
+                                                                        c.block_s,
+                                                                        D,
+                                                                        c.num_heads,
+                                                                        c.hw,
+                                                                        c.seqlen,
+                                                                        c.topk,
+                                                                        1,
+                                                                        ring,
+                                                                        valid_ring);
+            expect_equal_mask(req.get_output_tensor(0), ref);
+        }
     }
 };
 
@@ -1038,22 +1065,35 @@ TEST_F(DraftBlockMaskGpu, MultiSourceInt8ValidSlotsZero) {
     run(c);
 }
 
-// valid_slots is a runtime value: the provider rejects one outside [0, num_slots] at infer time, a value inside the
-// range (the bounds included) succeeds.
-TEST_F(DraftBlockMaskGpu, ValidSlotsOutOfRangeThrowsAtInfer) {
-    DbmCase base;
-    base.runtime_valid_slots = true;
-    for (const int64_t v : {int64_t{-1}, static_cast<int64_t>(base.num_slots) + 1}) {
-        DbmCase c = base;
-        c.valid_slots = v;
-        c.expect_infer_error = true;
-        run(c);
-    }
-    for (const int64_t v : {int64_t{0}, int64_t{1}, static_cast<int64_t>(base.num_slots)}) {
-        DbmCase c = base;
-        c.valid_slots = v;
-        EXPECT_NO_THROW(run(c)) << "valid_slots=" << v;
-    }
+// The ring length is dynamic, so the stages are built once and reused for every later shape: a value that changes between
+// two infers must still mask the ring windows it leaves invalid.
+TEST_F(DraftBlockMaskGpu, DynamicRingPartiallyValid) {
+    DbmCase c;
+    c.dyn_tokens = true;
+    c.runtime_valid_slots = true;
+    c.poison_invalid = true;
+    c.valid_sequence = {1, 0, 2, 3, 1};
+    run(c);
+}
+
+TEST_F(DraftBlockMaskGpu, DynamicInt8RingPartiallyValid) {
+    DbmCase c;
+    c.dyn_tokens = true;
+    c.compressed = true;
+    c.runtime_valid_slots = true;
+    c.poison_invalid = true;
+    c.valid_sequence = {0, 1, 3, 2};
+    run(c);
+}
+
+// valid_slots outside [0, num_slots] is clamped on the device: below 0 masks the whole ring, above num_slots keeps it.
+TEST_F(DraftBlockMaskGpu, ValidSlotsOutOfRangeIsClamped) {
+    DbmCase c;
+    c.dyn_tokens = true;
+    c.runtime_valid_slots = true;
+    c.poison_invalid = true;
+    c.valid_sequence = {-1, 4, 0, 3};
+    run(c);
 }
 
 TEST_F(DraftBlockMaskGpu, MultiSourceInt8ByChannelValidSlots) {
