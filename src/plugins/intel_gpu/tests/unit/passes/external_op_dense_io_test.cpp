@@ -22,6 +22,7 @@
 #include "intel_gpu/runtime/extension_registry.hpp"
 #include "intel_gpu/runtime/internal_properties.hpp"
 #include "openvino/runtime/extension/gpu_extension_api.hpp"
+#include "openvino/core/except.hpp"
 #include "random_generator.hpp"
 #include "reorder_inst.h"
 #include "test_utils.h"

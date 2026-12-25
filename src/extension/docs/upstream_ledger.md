@@ -55,6 +55,7 @@ non-empty `retire_target` and the `OpExtension<>` line in `src/extension_entry.c
 | O12 | Dev API `ov::read_attributes(const ov::Node&)`: the one canonical attribute type set (`bool`, `int64_t`, `double`, `std::string`, `std::vector` of `int64_t` / `double` / `std::string`); the GPU `external_op` (attribute blob, model cache) uses it, `IGpuKernelProvider::capture_attrs` is removed | `src/inference/dev_api/openvino/runtime/extension/op_attributes.hpp`, `src/inference/src/dev/op_attributes.cpp`, `src/inference/sources.cmake`, `core_impl.cpp`, `intel_gpu/src/plugin/ops/external_op.cpp`, `intel_gpu/src/graph/external_op.cpp` |
 | O13 | `OV_GPU_EXTENSION_SPI_VERSION`: version of the GPU extension SPI, incremented with every SPI change. SPI 1 is the first released layout (one `GpuExtension::bind()` that receives an `IGpuExtensionRegistry` — kernel providers and passes together — `ArgKind::INOUT`, PRE only); the production binder has no version conditional, only the synthetic test snapshot of the extension does | `src/inference/dev_api/openvino/runtime/extension/gpu_extension_api.hpp` |
 | O14 | `ArgKind::INOUT`: an input a kernel also writes in place. The plugin stores the INOUT input indices in `external_op` (hash, compare, serialization) and enforces the three layers recorded in `AGENTS.md` | `gpu_extension_api.hpp`, `intel_gpu/primitives/external_op.hpp`, `intel_gpu/src/plugin/ops/external_op.cpp`, `intel_gpu/src/graph/impls/ocl_v2/external_op.cpp`, `intel_gpu/src/plugin/sync_infer_request.cpp`, `intel_gpu/tests/unit/passes/external_op_inout_test.cpp` |
+| O16 | GPU SPI dynamic-shape contract: the stages of `make_stages()` are built once for a node with a dynamic dimension and reused for every later shape, so they must not depend on a dynamic dimension (an extent that varies is a runtime scalar of `dispatch()`); `TensorDesc::static_dim()` throws for a dynamic or out-of-range dimension instead of yielding a placeholder. The SPI version is unchanged: `make_stages()` semantics are narrowed, no layout changes | `src/inference/dev_api/openvino/runtime/extension/gpu_extension_api.hpp` | `external_op_stages.static_dim_rejects_a_dynamic_dimension` |
 
 ## Forked CM headers
 
@@ -74,7 +75,6 @@ moved on since the pinned SHA — printed as `git log <sha>..HEAD -- <path>` —
 exit code stays 0; only `--strict` turns it into a failure. The tool is skipped (return code 77, listed in the test's
 `SKIP_RETURN_CODE`) without an OpenVINO git checkout or without the pinned SHA. Follow-up: share the common CM headers
 through the developer package instead of copying them.
-
 ## Released extensions
 
 | OV release | Extension branch | Notes |
