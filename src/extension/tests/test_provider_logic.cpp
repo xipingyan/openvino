@@ -123,14 +123,38 @@ TEST(SampleScaleAddProviderLogic, InferOutputsEqualsInput) {
     const auto outputs = provider.infer_outputs(view);
     ASSERT_EQ(outputs.size(), 1u);
     EXPECT_EQ(outputs[0].type, ov::element::f16);
-    EXPECT_EQ(outputs[0].dims, (std::vector<int64_t>{-1, 3, -1, 8}));
+    EXPECT_EQ(outputs[0].rank(), 4u);
+    EXPECT_EQ(outputs[0].static_dim(1), 3);
+    EXPECT_EQ(outputs[0].static_dim(3), 8);
+    EXPECT_TRUE(outputs[0].is_dynamic(0));
+    EXPECT_TRUE(outputs[0].is_dynamic(2));
+    EXPECT_FALSE(outputs[0].is_dynamic(1));
     EXPECT_FALSE(outputs[0].is_static());
+}
+
+// A dynamic dimension is never read as a value: static_dim() and element_count() throw instead of yielding -1 or 0,
+// and is_dynamic() is the query that tells the two cases apart.
+TEST(SampleScaleAddProviderLogic, DynamicDimensionIsNeverRead) {
+    const TensorDesc desc{ov::element::f32, {1, -1, 4}};
+    EXPECT_EQ(desc.rank(), 3u);
+    EXPECT_FALSE(desc.is_dynamic(0));
+    EXPECT_TRUE(desc.is_dynamic(1));
+    EXPECT_THROW(desc.static_dim(1), ov::Exception);
+    EXPECT_THROW(desc.static_dim(3), ov::Exception);
+    EXPECT_THROW(desc.element_count(), ov::Exception);
+
+    const TensorDesc scalar{ov::element::f32, {}};
+    EXPECT_EQ(scalar.rank(), 0u);
+    EXPECT_TRUE(scalar.is_static());
+    EXPECT_EQ(scalar.element_count(), 1u);
+
+    const TensorDesc static_desc{ov::element::f32, {1, 3, 8, 8}};
+    EXPECT_EQ(static_desc.element_count(), 192u);
 }
 
 TEST(SampleScaleAddProviderLogic, StagesAndDispatch) {
     SampleScaleAddProvider provider;
     const auto view = make_view(ov::element::f32, {1, 3, 8, 8});
-    EXPECT_EQ(provider.provider_id(), std::string("SampleScaleAdd@ve1"));
     const auto stages = provider.make_stages(view);
     ASSERT_EQ(stages.size(), 1u);
     const auto& s = stages[0];
@@ -156,7 +180,7 @@ TEST(SampleScaleAddProviderLogic, StagesAndDispatch) {
     ASSERT_EQ(d.scalars.size(), 1u);
     EXPECT_EQ(d.scalars[0].v.u32, 192u);
 
-    rv.inputs[0].dims = {1, 1, 1, 65};
+    rv.inputs[0] = TensorDesc{ov::element::f32, {1, 1, 1, 65}};
     provider.dispatch(0, rv, d);
     EXPECT_EQ(d.gws[0], 128u);
     EXPECT_EQ(d.scalars[0].v.u32, 65u);
@@ -438,13 +462,36 @@ NodeView make_bsa_view(size_t n_inputs,
     return v;
 }
 
+// The shape as it was declared, placeholders included: a dynamic dimension is -1, as TensorDesc takes it (static_dim()
+// would throw, which is exactly what it must do in production code).
+inline std::vector<int64_t> dims_of(const ov::intel_gpu::ext::TensorDesc& d) {
+    std::vector<int64_t> dims;
+    for (size_t i = 0; i < d.rank(); i++) {
+        dims.push_back(d.is_dynamic(i) ? -1 : d.static_dim(i));
+    }
+    return dims;
+}
+
+// TensorDesc has no public shape: a test that changes one dimension rebuilds the descriptor around a copy of it (a
+// static dimension is replaced, a dynamic one becomes `value`). A RuntimeView derives from NodeView, so the same helper
+// serves both.
+inline void set_dim(ov::intel_gpu::ext::TensorDesc& d, size_t idx, int64_t value) {
+    auto dims = dims_of(d);
+    dims.at(idx) = value;
+    d = ov::intel_gpu::ext::TensorDesc{d.type, std::move(dims)};
+}
+
+inline void set_dim(NodeView& view, size_t input, size_t idx, int64_t value) {
+    set_dim(view.inputs.at(input), idx, value);
+}
+
 // Sets the batch dimension of query / key / value (and of the cur sources) and of the output; block_mask is untouched.
 NodeView with_batch(NodeView v, int64_t batch) {
     const size_t mask_idx = v.inputs.size() == 5 ? 3 : 5;
     for (size_t i = 0; i < mask_idx; ++i) {
-        v.inputs[i].dims[0] = batch;
+        set_dim(v.inputs[i], 0, batch);
     }
-    v.outputs[0].dims[0] = batch;
+    set_dim(v.outputs[0], 0, batch);
     return v;
 }
 
@@ -460,9 +507,9 @@ RuntimeView make_bsa_runtime(const NodeView& view, uint32_t scale_idx, float sca
 
 // Advances the run-time view of a dynamic-Lq node to the extent `lq`: key / value follow it.
 RuntimeView with_runtime_lq(RuntimeView rv, int64_t lq) {
-    rv.inputs[0].dims[1] = lq;
-    rv.inputs[1].dims[1] = lq;
-    rv.inputs[2].dims[1] = lq;
+    set_dim(rv.inputs[0], 1, lq);
+    set_dim(rv.inputs[1], 1, lq);
+    set_dim(rv.inputs[2], 1, lq);
     return rv;
 }
 
@@ -526,8 +573,11 @@ RuntimeView make_dbm_runtime(const NodeView& view, int64_t valid_slots, int64_t 
 
 TEST(BlockSparseAttentionProviderLogic, AcceptsExactlyItsFiveInputs) {
     BlockSparseAttentionProvider provider;
-    EXPECT_EQ(provider.provider_id(), std::string("BlockSparseAttention@ve1"));
-    EXPECT_TRUE(provider.validate(make_bsa_view(5)));
+    // R3: the registry keys a provider by operation type alone, so the provider no longer names itself: the id it
+    // reports in an error is the one the plugin puts into the view.
+    const auto view = make_bsa_view(5);
+    EXPECT_EQ(view.provider_id, std::string("BlockSparseAttention@ve1"));
+    EXPECT_TRUE(provider.validate(view));
     // The other op classes' arities are not forms of this op.
     EXPECT_FALSE(provider.validate(make_bsa_view(7)));
     EXPECT_FALSE(provider.validate(make_bsa_view(8)));
@@ -535,7 +585,6 @@ TEST(BlockSparseAttentionProviderLogic, AcceptsExactlyItsFiveInputs) {
 
 TEST(DualSourceBlockSparseAttentionProviderLogic, AcceptsExactlySevenInputs) {
     DualSourceBlockSparseAttentionProvider provider;
-    EXPECT_EQ(provider.provider_id(), std::string("DualSourceBlockSparseAttention@ve1"));
     EXPECT_TRUE(provider.validate(make_bsa_view(7)));
     EXPECT_FALSE(provider.validate(make_bsa_view(5)));
     EXPECT_FALSE(provider.validate(make_bsa_view(8)));
@@ -549,12 +598,36 @@ TEST(DualSourceBlockSparseAttentionProviderLogic, RejectsAnInt8KeyCache) {
 
 TEST(BlockSparseAttentionWithCacheWriteProviderLogic, AcceptsExactlyEightInputs) {
     BlockSparseAttentionWithCacheWriteProvider provider;
-    EXPECT_EQ(provider.provider_id(), std::string("BlockSparseAttentionWithCacheWrite@ve1"));
     EXPECT_TRUE(provider.validate(make_bsa_view(8)));
     EXPECT_TRUE(provider.validate(make_bsa_view(8, ov::element::u8))) << "int8 cache write-back";
     // The read-only arities are not forms of the write-back op.
     EXPECT_FALSE(provider.validate(make_bsa_view(5)));
     EXPECT_FALSE(provider.validate(make_bsa_view(7)));
+}
+
+// cache_write_stage() bakes Hkv (dim 2) and E (dim 3) of key_cache / value_cache into JIT defines: a node whose cache
+// leaves either dynamic is unsupported, not a throw in make_stages() (the same rule the stage itself asserts).
+TEST(BlockSparseAttentionWithCacheWriteProviderLogic, RejectsADynamicCacheShape) {
+    BlockSparseAttentionWithCacheWriteProvider write;
+    for (const bool compressed : {false, true}) {
+        const auto cache_type = compressed ? ov::element::u8 : ov::element::f16;
+        for (const size_t input : {1u, 2u}) {  // key_cache, value_cache
+            for (const size_t dim : {2u, 3u}) {  // Hkv, E
+                auto v = make_bsa_view(8, cache_type);
+                set_dim(v, input, dim, -1);
+                EXPECT_FALSE(write.validate(v)) << "input " << input << " dim " << dim << (compressed ? " u8" : " f16");
+            }
+        }
+    }
+    // The read-only forms never stage a cache write, so the same dynamic cache stays a form of them.
+    DualSourceBlockSparseAttentionProvider dual;
+    for (const size_t input : {1u, 2u}) {  // key_cache, value_cache
+        for (const size_t dim : {2u, 3u}) {  // Hkv, E
+            NodeView v = make_bsa_view(7);
+            set_dim(v, input, dim, -1);
+            EXPECT_TRUE(dual.validate(v)) << "dual source, input " << input << " dim " << dim;
+        }
+    }
 }
 
 // block_mask batch: Bm in {1, B} (1 broadcasts one mask across the batch, which is what DraftBlockMask produces). The
@@ -565,7 +638,7 @@ TEST(BlockSparseAttentionProviderLogic, BlockMaskBatchIsOneOrB) {
     BlockSparseAttentionWithCacheWriteProvider write;
     const std::vector<std::pair<const IGpuKernelProvider*, size_t>> providers{{&single, 5}, {&dual, 7}, {&write, 8}};
     for (const auto& [provider, n] : providers) {
-        const std::string id = provider->provider_id();
+        const std::string id = make_bsa_view(n).provider_id;
         // B = 1 and Bm = 1.
         EXPECT_TRUE(provider->validate(make_bsa_view(n))) << id;
         // B = 2 with Bm = 1 (broadcast) and Bm = B.
@@ -584,7 +657,7 @@ TEST(BlockSparseAttentionProviderLogic, BlockMaskBatchIsOneOrB) {
 TEST(BlockSparseAttentionProviderLogic, StageLayoutPerVariant) {
     // static Lq == 1: the split-KV decode path.
     auto decode_view = make_bsa_view(5);
-    decode_view.inputs[0].dims[1] = 1;
+    set_dim(decode_view.inputs[0], 1, 1);
     const auto decode = BlockSparseAttentionProvider().make_stages(decode_view);
     ASSERT_EQ(decode.size(), 2u);
     EXPECT_EQ(decode[0].name, "decode");
@@ -613,8 +686,8 @@ TEST(BlockSparseAttentionProviderLogic, StageLayoutPerVariant) {
 TEST(BlockSparseAttentionProviderLogic, DynamicLqKeepsEveryReachableStage) {
     for (const int64_t lk : {-1, 256}) {
         auto dynamic = make_bsa_view(5);
-        dynamic.inputs[0].dims[1] = -1;
-        dynamic.inputs[1].dims[1] = lk;
+        set_dim(dynamic.inputs[0], 1, -1);
+        set_dim(dynamic.inputs[1], 1, lk);
         const auto stages = BlockSparseAttentionProvider().make_stages(dynamic);
         ASSERT_EQ(stages.size(), 3u) << "dynamic Lq with Lk = " << lk;
         EXPECT_EQ(stages[kDecode].name, "decode");
@@ -641,12 +714,12 @@ TEST(BlockSparseAttentionProviderLogic, InternalBuffersFollowTheStageList) {
     EXPECT_TRUE(provider.internal_buffers(make_bsa_runtime(make_bsa_view(5), 4, 1.0f)).empty());
     // static Lq == 1: the decode stages exist, so their scratch does.
     auto decode_view = make_bsa_view(5);
-    decode_view.inputs[0].dims[1] = 1;
+    set_dim(decode_view.inputs[0], 1, 1);
     expect_decode_buffers(provider.internal_buffers(make_bsa_runtime(decode_view, 4, 1.0f)));
     // Dynamic Lq: the scratch follows the run-time extent, i.e. the stages execution_order() selects.
     {
         auto dynamic = make_bsa_view(5);
-        dynamic.inputs[0].dims[1] = -1;
+        set_dim(dynamic.inputs[0], 1, -1);
         const auto dynamic_prefill = make_bsa_runtime(dynamic, 4, 1.0f);
         EXPECT_TRUE(provider.internal_buffers(dynamic_prefill).empty()) << "run-time Lq > 1 runs the prefill stage";
         expect_decode_buffers(provider.internal_buffers(with_runtime_lq(dynamic_prefill, 1)));
@@ -654,10 +727,10 @@ TEST(BlockSparseAttentionProviderLogic, InternalBuffersFollowTheStageList) {
     // A single run-time token may also arrive with an Lk the node did not declare.
     {
         auto dynamic = make_bsa_view(5);
-        dynamic.inputs[0].dims[1] = -1;
-        dynamic.inputs[1].dims[1] = -1;
+        set_dim(dynamic.inputs[0], 1, -1);
+        set_dim(dynamic.inputs[1], 1, -1);
         auto rv = with_runtime_lq(make_bsa_runtime(dynamic, 4, 1.0f), 1);
-        rv.inputs[1].dims[1] = 300;  // two split-KV partitions
+        set_dim(rv.inputs[1], 1, 300);  // two split-KV partitions
         const auto buffers = provider.internal_buffers(rv);
         ASSERT_EQ(buffers.size(), 3u);
         EXPECT_EQ(buffers[0].elements, 2u * 2u);  // B * Hq * num_partitions
@@ -667,6 +740,56 @@ TEST(BlockSparseAttentionProviderLogic, InternalBuffersFollowTheStageList) {
 }
 
 // `scale` is a mandatory input of every variant: it is the only host read, at index 4 (single) / 6 (dual, write).
+// The output shape is the query shape with the value's head size: a dynamic Lq reaches infer_outputs() (validate()
+// accepts it and the plugin asks for the output shape before make_stages()), so every extent is propagated as it came
+// in instead of being read with static_dim(), which throws on a dynamic dimension.
+TEST(BlockSparseAttentionProviderLogic, InferOutputsPropagatesDynamicLq) {
+    // Single source: [B, Lq, Hq, E] -> [B, Lq, Hq, E] with a dynamic Lq.
+    {
+        auto v = make_bsa_view(5);
+        set_dim(v.inputs[0], 1, -1);
+        const auto outputs = BlockSparseAttentionProvider().infer_outputs(v);
+        ASSERT_EQ(outputs.size(), 1u);
+        EXPECT_EQ(outputs[0].type, ov::element::f16);
+        EXPECT_EQ(dims_of(outputs[0]), (std::vector<int64_t>{1, -1, 2, E}));
+    }
+    // Dual source and write-back: the same propagation, and only the head size follows the value.
+    {
+        auto dual_view = make_bsa_view(7);
+        set_dim(dual_view.inputs[0], 1, -1);
+        const auto dual = DualSourceBlockSparseAttentionProvider().infer_outputs(dual_view);
+        ASSERT_EQ(dual.size(), 1u);
+        EXPECT_EQ(dims_of(dual[0]), (std::vector<int64_t>{1, -1, 2, E}));
+
+        auto write_view = make_bsa_view(8);
+        set_dim(write_view.inputs[0], 1, -1);
+        const auto write = BlockSparseAttentionWithCacheWriteProvider().infer_outputs(write_view);
+        ASSERT_EQ(write.size(), 1u);
+        EXPECT_EQ(dims_of(write[0]), (std::vector<int64_t>{1, -1, 2, E}));
+    }
+    // A dynamic head size stays dynamic (the int8 value cache subtracts the packed metadata only when it is static).
+    {
+        auto v = make_bsa_view(5);
+        set_dim(v.inputs[2], 3, -1);
+        const auto outputs = BlockSparseAttentionProvider().infer_outputs(v);
+        ASSERT_EQ(outputs.size(), 1u);
+        EXPECT_EQ(dims_of(outputs[0]), (std::vector<int64_t>{1, 256, 2, -1}));
+
+        auto compressed = make_bsa_view(8, ov::element::u8);
+        set_dim(compressed.inputs[2], 3, -1);
+        set_dim(compressed.inputs[0], 1, -1);
+        const auto packed = BlockSparseAttentionWithCacheWriteProvider().infer_outputs(compressed);
+        ASSERT_EQ(packed.size(), 1u);
+        EXPECT_EQ(dims_of(packed[0]), (std::vector<int64_t>{1, -1, 2, -1}));
+    }
+    // static Lq and static head size: the shape the helper declares, unchanged.
+    {
+        const auto outputs = BlockSparseAttentionProvider().infer_outputs(make_bsa_view(5));
+        ASSERT_EQ(outputs.size(), 1u);
+        EXPECT_EQ(dims_of(outputs[0]), (std::vector<int64_t>{1, 256, 2, E}));
+    }
+}
+
 TEST(BlockSparseAttentionProviderLogic, HostReadsTheScaleInput) {
     EXPECT_EQ(BlockSparseAttentionProvider().host_read_inputs(make_bsa_view(5)), (std::vector<uint32_t>{4}));
     EXPECT_EQ(DualSourceBlockSparseAttentionProvider().host_read_inputs(make_bsa_view(7)), (std::vector<uint32_t>{6}));
@@ -716,7 +839,7 @@ TEST(BlockSparseAttentionProviderLogic, ExecutionOrderPerVariant) {
     EXPECT_EQ(prefill_stages[0].name, "prefill");
     EXPECT_EQ(single.execution_order(prefill_view, 1), (std::vector<uint32_t>{kDecode})) << "index 0 selects prefill";
     auto decode_node = make_bsa_view(5);
-    decode_node.inputs[0].dims[1] = 1;
+    set_dim(decode_node.inputs[0], 1, 1);
     const auto decode_stages = single.make_stages(decode_node);
     ASSERT_EQ(decode_stages.size(), 2u);
     EXPECT_EQ(decode_stages[0].name, "decode");
@@ -727,8 +850,8 @@ TEST(BlockSparseAttentionProviderLogic, ExecutionOrderPerVariant) {
     // Single source, dynamic Lq: all three stages exist (decode, decode_finalization, prefill) and the run-time extent
     // chooses between the decode pair and the prefill stage.
     auto dynamic_node = make_bsa_view(5);
-    dynamic_node.inputs[0].dims[1] = -1;
-    dynamic_node.inputs[1].dims[1] = -1;
+    set_dim(dynamic_node.inputs[0], 1, -1);
+    set_dim(dynamic_node.inputs[1], 1, -1);
     ASSERT_EQ(single.make_stages(dynamic_node).size(), 3u);
     const auto dynamic_prefill = make_bsa_runtime(dynamic_node, 4, 1.0f);
     EXPECT_EQ(single.execution_order(dynamic_prefill, 3), (std::vector<uint32_t>{kPrefill}));
@@ -736,7 +859,7 @@ TEST(BlockSparseAttentionProviderLogic, ExecutionOrderPerVariant) {
               (std::vector<uint32_t>{kDecode, kDecodeFinalization}));
     // Dynamic Lq only (Lk static): the same three stages, whatever Lk is.
     auto dynamic_lq_only = make_bsa_view(5);
-    dynamic_lq_only.inputs[0].dims[1] = -1;
+    set_dim(dynamic_lq_only.inputs[0], 1, -1);
     ASSERT_EQ(single.make_stages(dynamic_lq_only).size(), 3u);
     EXPECT_EQ(single.execution_order(make_bsa_runtime(dynamic_lq_only, 4, 1.0f), 3),
               (std::vector<uint32_t>{kPrefill}));
@@ -751,10 +874,10 @@ TEST(BlockSparseAttentionProviderLogic, ExecutionOrderPerVariant) {
 
     // The dual-source / write-back order never depends on the query extent.
     auto dual_decode = make_bsa_view(7);
-    dual_decode.inputs[0].dims[1] = 1;
+    set_dim(dual_decode.inputs[0], 1, 1);
     EXPECT_EQ(dual.execution_order(make_bsa_runtime(dual_decode, 6, 1.0f), 1), (std::vector<uint32_t>{0}));
     auto write_decode = make_bsa_view(8);
-    write_decode.inputs[0].dims[1] = 1;
+    set_dim(write_decode.inputs[0], 1, 1);
     EXPECT_EQ(write.execution_order(make_bsa_runtime(write_decode, 6, 1.0f), 3), (std::vector<uint32_t>{0, 1, 2}));
 }
 
@@ -804,7 +927,7 @@ TEST(BlockSparseAttentionProviderLogic, DispatchFollowsTheStageLayout) {
     // Static Lq == 1: two stages, index 0 decode then index 1 decode_finalization.
     {
         auto view = make_bsa_view(5);
-        view.inputs[0].dims[1] = 1;
+        set_dim(view.inputs[0], 1, 1);
         const auto rv = make_bsa_runtime(view, 4, 1.0f);
         ASSERT_EQ(provider.make_stages(rv).size(), 2u);
         expect_dispatch(provider, 0, rv, kDecodeScalars, bh, "static Lq == 1");
@@ -814,8 +937,8 @@ TEST(BlockSparseAttentionProviderLogic, DispatchFollowsTheStageLayout) {
     // Dynamic Lq, run-time Lq > 1: three stages, the order selects index 2 (prefill) and runs it on the run-time extent.
     {
         auto view = make_bsa_view(5);
-        view.inputs[0].dims[1] = -1;
-        view.inputs[1].dims[1] = -1;
+        set_dim(view.inputs[0], 1, -1);
+        set_dim(view.inputs[1], 1, -1);
         const auto rv = make_bsa_runtime(view, 4, 1.0f);
         ASSERT_EQ(provider.make_stages(rv).size(), 3u);
         ASSERT_EQ(provider.execution_order(rv, 3), (std::vector<uint32_t>{kPrefill}));
@@ -839,19 +962,19 @@ TEST(BlockSparseAttentionProviderLogic, DispatchFollowsTheStageLayout) {
     // size follows the run-time Lk through the number of split-KV partitions.
     {
         auto view = make_bsa_view(5);
-        view.inputs[0].dims[1] = -1;
-        view.inputs[1].dims[1] = -1;
+        set_dim(view.inputs[0], 1, -1);
+        set_dim(view.inputs[1], 1, -1);
         auto rv = with_runtime_lq(make_bsa_runtime(view, 4, 1.0f), 1);
         ASSERT_EQ(provider.execution_order(rv, 3), (std::vector<uint32_t>{kDecode, kDecodeFinalization}));
         // Lk == 0 still runs one partition (the finalization kernel writes the zero output).
         auto rv_empty = rv;
-        rv_empty.inputs[1].dims[1] = 0;
+        set_dim(rv_empty.inputs[1], 1, 0);
         expect_dispatch(provider, kDecode, rv_empty, kDecodeScalars, bh, "dynamic Lq, run-time Lq == 1");
         expect_dispatch(provider, kDecodeFinalization, rv, kDecodeFinalizationScalars, bh,
                         "dynamic Lq, run-time Lq == 1");
         // 300 KV tokens -> two partitions.
         auto rv_300 = rv;
-        rv_300.inputs[1].dims[1] = 300;
+        set_dim(rv_300.inputs[1], 1, 300);
         expect_dispatch(provider, kDecode, rv_300, kDecodeScalars, {1, 2, 2}, "dynamic Lq, run-time Lq == 1");
         expect_dispatch(provider, kDecodeFinalization, rv_300, kDecodeFinalizationScalars, {1, 2, 1},
                         "dynamic Lq, run-time Lq == 1");
@@ -863,7 +986,7 @@ TEST(BlockSparseAttentionProviderLogic, DispatchFollowsTheStageLayout) {
         EXPECT_EQ(d.scalars[0].v.i32, 2);
         // A 256-token run-time Lk of the same node is one partition.
         auto rv_256 = rv;
-        rv_256.inputs[1].dims[1] = 256;
+        set_dim(rv_256.inputs[1], 1, 256);
         provider.dispatch(kDecodeFinalization, rv_256, d);
         ASSERT_EQ(d.scalars.size(), 1u);
         EXPECT_EQ(d.scalars[0].v.i32, 1);
@@ -908,10 +1031,10 @@ TEST(BlockSparseAttentionWithCacheWriteProviderLogic, CacheWriteDispatchCoversEv
     BlockSparseAttentionWithCacheWriteProvider provider;
     auto view = make_bsa_view(8);
     for (const size_t i : {0u, 1u, 2u, 3u, 4u}) {
-        view.inputs[i].dims[0] = 2;
+        set_dim(view.inputs[i], 0, 2);
     }
     const auto rv = make_bsa_runtime(view, 6, 1.0f);
-    const size_t n_new = static_cast<size_t>(view.inputs[7].dims[0]);
+    const size_t n_new = static_cast<size_t>(view.inputs[7].static_dim(0));
     for (const uint32_t stage : {1u, 2u}) {
         DispatchSpec d;
         provider.dispatch(stage, rv, d);
@@ -932,7 +1055,6 @@ TEST(BlockSparseAttentionProviderLogic, ReadOnlyFormsNeverWriteTheirInputs) {
 
 TEST(DraftBlockMaskProviderLogic, AcceptsTheFixedSixInputForm) {
     DraftBlockMaskProvider provider;
-    EXPECT_EQ(provider.provider_id(), std::string("DraftBlockMask@ve1"));
     for (const char* layout : {"uncompressed", "u8_by_token", "u8_by_channel"}) {
         EXPECT_TRUE(provider.validate(make_dbm_view(2, layout))) << layout;
     }
@@ -1018,7 +1140,7 @@ TEST(DraftBlockMaskProviderLogic, RejectsABatchedInt8Ring) {
     DraftBlockMaskProvider provider;
     for (const char* layout : {"u8_by_token", "u8_by_channel"}) {
         auto v = make_dbm_view(2, layout);
-        v.inputs[1].dims[0] = 2;
+        set_dim(v.inputs[1], 0, 2);
         EXPECT_FALSE(provider.validate(v)) << layout;
     }
 }
@@ -1031,9 +1153,9 @@ TEST(DraftBlockMaskProviderLogic, EmptyRingSkipsTheRingPoolingStage) {
     for (const char* layout : {"uncompressed", "u8_by_token", "u8_by_channel"}) {
         auto v = make_dbm_view(2, layout);
         if (std::string(layout) == "uncompressed") {
-            v.inputs[1].dims[0] = 0;
+            set_dim(v.inputs[1], 0, 0);
         } else {
-            v.inputs[1].dims[1] = 0;
+            set_dim(v.inputs[1], 1, 0);
         }
         ASSERT_TRUE(provider.validate(v)) << layout;
         const auto stages = provider.make_stages(v);
@@ -1048,8 +1170,8 @@ TEST(DraftBlockMaskProviderLogic, EmptyRingSkipsTheRingPoolingStage) {
     {
         DraftBlockMaskProvider provider;
         auto v = make_dbm_view(2);
-        v.inputs[0].dims[0] = 0;  // Nq = 0: nothing to mask
-        v.inputs[1].dims[0] = 0;  // an empty ring leaves nothing for the K pooling stages to write
+        set_dim(v.inputs[0], 0, 0);  // Nq = 0: nothing to mask
+        set_dim(v.inputs[1], 0, 0);  // an empty ring leaves nothing for the K pooling stages to write
         RuntimeView rv;
         static_cast<NodeView&>(rv) = v;
         for (const auto& b : provider.internal_buffers(rv)) {
@@ -1061,7 +1183,7 @@ TEST(DraftBlockMaskProviderLogic, EmptyRingSkipsTheRingPoolingStage) {
         DraftBlockMaskProvider provider;
         for (const char* layout : {"uncompressed", "u8_by_token"}) {
             auto v = make_dbm_view(2, layout);
-            v.inputs[1].dims[std::string(layout) == "uncompressed" ? 0 : 1] = -1;
+            set_dim(v.inputs[1], std::string(layout) == "uncompressed" ? 0 : 1, -1);
             RuntimeView rv;
             static_cast<NodeView&>(rv) = v;
             EXPECT_EQ(provider.execution_order(rv, 5), (std::vector<uint32_t>{0, 1, 2, 3, 4})) << layout;
@@ -1083,16 +1205,16 @@ TEST(DraftBlockMaskProviderLogic, InferOutputsHasASingleBatchSlice) {
         ASSERT_EQ(outputs.size(), 1u) << layout;
         EXPECT_EQ(outputs[0].type, ov::element::u8) << layout;
         // [1, num_heads, Nq, Nk]: Nq = 4, Nk = Nk_ring (4) + Nk_cur (2).
-        EXPECT_EQ(outputs[0].dims, (std::vector<int64_t>{1, 2, 4, 6})) << layout;
+        EXPECT_EQ(dims_of(outputs[0]), (std::vector<int64_t>{1, 2, 4, 6})) << layout;
     }
     // Dynamic Nq / Nk_cur: the batch dimension stays 1, the unknown extents are dynamic.
     auto dynamic = make_dbm_view();
     dynamic.outputs.clear();
-    dynamic.inputs[0].dims[0] = -1;
-    dynamic.inputs[2].dims[0] = -1;
+    set_dim(dynamic.inputs[0], 0, -1);
+    set_dim(dynamic.inputs[2], 0, -1);
     const auto outputs = provider.infer_outputs(dynamic);
     ASSERT_EQ(outputs.size(), 1u);
-    EXPECT_EQ(outputs[0].dims, (std::vector<int64_t>{1, 2, -1, -1}));
+    EXPECT_EQ(dims_of(outputs[0]), (std::vector<int64_t>{1, 2, -1, -1}));
 }
 
 TEST(DraftBlockMaskProviderLogic, FiveFixedStages) {
@@ -1138,7 +1260,7 @@ TEST(DraftBlockMaskProviderLogic, DynamicRingBakesNoCacheLength) {
         auto view = make_dbm_view(2, layout);
         // Dynamic ring: its window count (dim 0), or the raw cache's Lk_cache (dim 1) that derives it.
         // A dynamic ring length is not an empty ring: every stage stays, in the list's own order.
-        view.inputs[1].dims[std::string(layout) == "uncompressed" ? 0 : 1] = -1;
+        set_dim(view.inputs[1], std::string(layout) == "uncompressed" ? 0 : 1, -1);
         const auto stages = provider.make_stages(view);
         ASSERT_EQ(stages.size(), 5u) << layout;
         for (const auto& s : stages) {

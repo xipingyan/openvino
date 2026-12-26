@@ -7,8 +7,6 @@
 // not merge padding into its outputs. The tests use an in-process kernel provider and force OpenCL convolutions, so
 // that the padding paths are reached on every device.
 
-#include <numeric>
-
 #include "convolution_inst.h"
 #include "crop_inst.h"
 #include "data_inst.h"
@@ -19,6 +17,7 @@
 #include "intel_gpu/primitives/crop.hpp"
 #include "intel_gpu/primitives/external_op.hpp"
 #include "intel_gpu/primitives/input_layout.hpp"
+#include "intel_gpu/primitives/reorder.hpp"
 #include "intel_gpu/runtime/extension_registry.hpp"
 #include "intel_gpu/runtime/internal_properties.hpp"
 #include "openvino/runtime/extension/gpu_extension_api.hpp"
@@ -34,14 +33,9 @@ namespace {
 
 using namespace ov::intel_gpu::ext;
 
-constexpr const char* kProviderId = "DenseIoCopy@test";
-
 // out = in, one stage, dense f32 tensors
 class CopyProvider final : public IGpuKernelProvider {
 public:
-    std::string provider_id() const override {
-        return kProviderId;
-    }
     std::string content_hash() const override {
         return "dense-io-test-1";
     }
@@ -65,10 +59,7 @@ public:
         return {stage};
     }
     void dispatch(uint32_t, const RuntimeView& view, DispatchSpec& out) const override {
-        const auto& dims = view.outputs.at(0).dims;
-        const size_t n = std::accumulate(dims.begin(), dims.end(), size_t{1}, [](size_t a, int64_t d) {
-            return a * static_cast<size_t>(d);
-        });
+        const size_t n = view.outputs.at(0).element_count();
         out.lws = {64, 1, 1};
         out.gws = {(n + 63) / 64 * 64, 1, 1};
         out.scalars = {Scalar::make_u32(static_cast<uint32_t>(n))};
@@ -78,16 +69,15 @@ public:
 class TestExtension final : public GpuExtension {
 public:
     bool bind(IGpuExtensionRegistry& registry, std::string& error) const override {
-        return registry.register_provider(ov::DiscreteTypeInfo{"DenseIoCopy", "test"}, std::make_shared<CopyProvider>(), error);
+        // "ExtRoundTrip" is the type of the primitive the serialization test deserializes.
+        return registry.register_provider(ov::DiscreteTypeInfo{"DenseIoCopy", "test"}, std::make_shared<CopyProvider>(), error) &&
+               registry.register_provider(ov::DiscreteTypeInfo{"ExtRoundTrip", "ve1"}, std::make_shared<CopyProvider>(), error);
     }
 };
 
-// A copy provider that records the views it gets in infer_outputs().
+// A copy provider that records the views it gets in infer_outputs() and in make_stages().
 class InferProbeProvider final : public IGpuKernelProvider {
 public:
-    std::string provider_id() const override {
-        return "InferProbe@test";
-    }
     std::string content_hash() const override {
         return "infer-probe-test-1";
     }
@@ -102,6 +92,10 @@ public:
         return m_copy.infer_outputs(view);
     }
     std::vector<StageSpec> make_stages(const NodeView& view) const override {
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_stage_views.push_back(view);
+        }
         return m_copy.make_stages(view);
     }
     void dispatch(uint32_t stage_idx, const RuntimeView& view, DispatchSpec& out) const override {
@@ -113,10 +107,16 @@ public:
         return m_views;
     }
 
+    std::vector<NodeView> stage_views() const {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_stage_views;
+    }
+
 private:
     CopyProvider m_copy;
     mutable std::mutex m_mutex;
     mutable std::vector<NodeView> m_views;
+    mutable std::vector<NodeView> m_stage_views;
 };
 
 class InferProbeExtension final : public GpuExtension {
@@ -141,16 +141,17 @@ ExecutionConfig make_config(engine& engine, bool has_conv = true) {
     return config;
 }
 
-ov::intel_gpu::ExtensionContext make_ext_ctx() {
-    return {ov::intel_gpu::GpuExtensionRegistry::create({std::make_shared<TestExtension>()}), {}};
+// A plain cldnn program build: runtime extensions do not take part in it (the ProgramBuilder resolves the providers of
+// its external ops, a hand-built topology carries them in the primitive).
+program::ptr make_program(engine& engine, const topology& topology, const ExecutionConfig& config) {
+    return program::build_program(engine, topology, config, false, false, false);
 }
 
-program::ptr make_program(engine& engine, const topology& topology, const ExecutionConfig& config, ov::intel_gpu::ExtensionContext ext_ctx) {
-    return program::build_program(engine, topology, config, false, false, false, std::move(ext_ctx));
-}
-
+// The primitive holds the provider it was created with (the ProgramBuilder resolves it during compilation): the
+// provider of "DenseIoCopy@test" is the TestExtension binding.
 external_op copy_op(const primitive_id& id, const input_info& input) {
-    return external_op(id, {input}, kProviderId, {}, 1, {data_types::f32}, {});
+    static const auto provider = std::make_shared<CopyProvider>();
+    return external_op(id, {input}, ov::DiscreteTypeInfo{"DenseIoCopy", "test"}, provider, {}, 1, {data_types::f32}, {});
 }
 
 std::vector<float> read(const memory::ptr& mem) {
@@ -177,7 +178,7 @@ TEST(external_op_dense_io, padded_producer_is_not_fed_to_the_kernel) {
     topology.add(convolution("conv", input_info("producer"), "weights", "", 1, {1, 1}, {1, 1}, {1, 1}, {1, 1}, false));
     topology.add(copy_op("ext", input_info("producer")));
 
-    network network(make_program(engine, topology, make_config(engine), make_ext_ctx()));
+    network network(make_program(engine, topology, make_config(engine)));
     network.set_input_data("input", input);
     auto outputs = network.execute();
 
@@ -210,7 +211,7 @@ TEST(external_op_dense_io, padding_is_not_merged_into_the_kernel_output) {
     topology.add(convolution("conv", input_info("ext"), "weights", "", 1, {1, 1}, {1, 1}, {1, 1}, {1, 1}, false));
     topology.add(activation("tap", input_info("ext"), activation_func::relu));
 
-    network network(make_program(engine, topology, make_config(engine), make_ext_ctx()));
+    network network(make_program(engine, topology, make_config(engine)));
     network.set_input_data("input", input);
     auto outputs = network.execute();
 
@@ -239,7 +240,7 @@ TEST(external_op_dense_io, crop_feeding_the_kernel_is_not_in_place) {
     topology.add(crop("crop", input_info("input"), tensor{1, 3, 4, 4}, tensor{0, 3, 0, 0}));
     topology.add(copy_op("ext", input_info("crop")));
 
-    network network(make_program(engine, topology, make_config(engine, false), make_ext_ctx()));
+    network network(make_program(engine, topology, make_config(engine, false)));
     network.set_input_data("input", input);
     auto outputs = network.execute();
 
@@ -282,8 +283,7 @@ TEST(external_op_dense_io, padding_is_not_folded_into_the_kernel_output) {
         topology.add(convolution("conv", input_info("producer"), "weights", "", 1, {1, 1}, {1, 1}, {1, 1}, {1, 1}, false));
         // A second consumer of the producer keeps the topology of both networks identical.
         topology.add(activation("tap", input_info("producer"), activation_func::relu));
-        auto ext_ctx = with_extension ? make_ext_ctx() : ov::intel_gpu::ExtensionContext{};
-        return network(make_program(engine, topology, config, std::move(ext_ctx)));
+        return network(make_program(engine, topology, config));
     };
 
     ExecutionConfig ext_config = make_config(engine, false);
@@ -328,6 +328,52 @@ TEST(external_op_dense_io, padding_is_not_folded_into_the_kernel_output) {
     }
 }
 
+// The reorder that produces the input of the kernel stays a real reorder: remove_redundant_reorders() may not reinterpret
+// an fsv16 buffer as bfyx when every user of the reorder reads dense tensors, because it merges the feature padding that a
+// dense reader cannot handle. The topology keeps the graph optimizer reachable (the producer is forced to OpenCL and a
+// convolution shares the fsv16 buffer); with the guard in place the reorder feeding the kernel is never reinterpreted, so
+// it reaches the kernel as a reorder node, which is asserted unconditionally (a conditional check would pass unnoticed
+// once the topology stopped producing it).
+TEST(external_op_dense_io, fsv16_reorder_feeding_the_kernel_is_not_reinterpreted) {
+    tests::random_generator rg(GET_SUITE_NAME);
+    auto& engine = get_test_engine();
+    const layout in_layout{{1, 20, 1, 1}, data_types::f32, format::bfyx};
+    auto input = engine.allocate_memory(in_layout);
+    set_values(input, rg.generate_random_1d<float>(in_layout.count(), -1, 1));
+    auto weights = engine.allocate_memory({{20, 20, 1, 1}, data_types::f32, format::bfyx});
+    set_values(weights, rg.generate_random_1d<float>(20 * 20, -1, 1));
+
+    topology topology;
+    topology.add(input_layout("input", in_layout));
+    topology.add(data("weights", weights));
+    topology.add(reorder("to_fsv16", input_info("input"), format::b_fs_yx_fsv16, data_types::f32));
+    topology.add(activation("producer", input_info("to_fsv16"), activation_func::relu));
+    topology.add(convolution("conv", input_info("to_fsv16"), "weights", "", 1, {1, 1}, {1, 1}, {1, 1}, {1, 1}, false));
+    topology.add(copy_op("ext", input_info("producer")));
+
+    ExecutionConfig config = make_config(engine, false);
+    config.set_property(ov::intel_gpu::force_implementations(
+        ov::intel_gpu::ImplForcingMap{{"producer", {format::b_fs_yx_fsv16, "", impl_types::ocl}}}));
+    network network(make_program(engine, topology, config));
+    network.set_input_data("input", input);
+    auto outputs = network.execute();
+
+    // Without the guard the reorder is reinterpreted (can_be_optimized), the producer is fed a padded fsv16 buffer and the
+    // kernel rejects it.
+    const auto& ext = network.get_program()->get_node("ext");
+    EXPECT_FALSE(ext.get_input_layout(0).data_padding);
+    ASSERT_TRUE(ext.get_dependency(0).is_type<reorder>())
+        << "the kernel must read through the reorder of the fsv16 buffer, got " << ext.get_dependency(0).id();
+    EXPECT_FALSE(ext.get_dependency(0).can_be_optimized()) << "the reorder feeding the kernel was reinterpreted";
+
+    const auto in_values = read(input);
+    const auto out_values = read(outputs.at("ext").get_memory());
+    ASSERT_EQ(out_values.size(), in_values.size());
+    for (size_t i = 0; i < in_values.size(); ++i) {
+        ASSERT_FLOAT_EQ(out_values[i], std::max(in_values[i], 0.0f)) << "index " << i;
+    }
+}
+
 // A provider that reads a dimension where it must be known (a JIT define of make_stages()) gets an exception instead of a
 // placeholder, so that a dynamic dimension cannot silently become 0 or -1 in a define.
 TEST(external_op_stages, static_dim_rejects_a_dynamic_dimension) {
@@ -337,7 +383,7 @@ TEST(external_op_stages, static_dim_rejects_a_dynamic_dimension) {
     EXPECT_THROW(d.static_dim(2), ov::Exception);
 }
 
-// Per-extension isolation: when two extensions claim the same operation type / provider id, that key is conflicted (the
+// Per-extension isolation: when two extensions claim the same operation type (the only registry key), it is conflicted (the
 // first loaded extension never wins silently) and reported in `error`, while an unrelated healthy extension stays usable.
 TEST(extension_registry, binding_failure_isolates_only_the_failing_extension) {
     std::string error;
@@ -349,22 +395,18 @@ TEST(extension_registry, binding_failure_isolates_only_the_failing_extension) {
     ASSERT_NE(registry, nullptr);
     const ov::DiscreteTypeInfo conflicted_type{"DenseIoCopy", "test"};
     EXPECT_EQ(registry->find_provider(conflicted_type), nullptr);
-    EXPECT_EQ(registry->find_provider(std::string(kProviderId)), nullptr);
     EXPECT_NE(registry->conflict_error(conflicted_type).find("DenseIoCopy"), std::string::npos);
-    EXPECT_NE(registry->conflict_error(std::string(kProviderId)).find(kProviderId), std::string::npos);
     EXPECT_NE(error.find("DenseIoCopy"), std::string::npos) << error;
 
     const ov::DiscreteTypeInfo healthy_type{"InferProbe", "test"};
     EXPECT_NE(registry->find_provider(healthy_type), nullptr);
-    EXPECT_NE(registry->find_provider(std::string("InferProbe@test")), nullptr);
     EXPECT_TRUE(registry->conflict_error(healthy_type).empty());
-    EXPECT_TRUE(registry->conflict_error(std::string("InferProbe@test")).empty());
 
     error.clear();
     const auto healthy = ov::intel_gpu::GpuExtensionRegistry::create({std::make_shared<TestExtension>()}, &error);
     ASSERT_NE(healthy, nullptr) << error;
     EXPECT_TRUE(error.empty());
-    EXPECT_NE(healthy->find_provider(std::string(kProviderId)), nullptr);
+    EXPECT_NE(healthy->find_provider(conflicted_type), nullptr);
 }
 
 // The attribute blob accepts exactly the canonical attribute types of openvino/runtime/extension/op_attributes.hpp.
@@ -432,10 +474,6 @@ ExecutionConfig make_probe_config(engine& engine, const std::shared_ptr<const IG
     return config;
 }
 
-ov::intel_gpu::ExtensionContext make_probe_ext_ctx(const std::shared_ptr<const IGpuKernelProvider>& provider) {
-    return {ov::intel_gpu::GpuExtensionRegistry::create({std::make_shared<InferProbeExtension>(provider)}), {}};
-}
-
 }  // namespace
 
 // infer_outputs() gets the device capabilities and no output descriptors (static shapes).
@@ -444,9 +482,9 @@ TEST(external_op_infer_outputs, view_has_device_and_no_outputs_static_shape) {
     const auto provider = std::make_shared<InferProbeProvider>();
     topology topology;
     topology.add(input_layout("x", {ov::PartialShape{1, 16}, data_types::f32, format::bfyx}));
-    topology.add(external_op("ext", {input_info("x")}, "InferProbe@test", {}, 1, {data_types::f32}, {}));
+    topology.add(external_op("ext", {input_info("x")}, ov::DiscreteTypeInfo{"InferProbe", "test"}, provider, {}, 1, {data_types::f32}, {}));
 
-    network network(make_program(engine, topology, make_probe_config(engine, provider), make_probe_ext_ctx(provider)));
+    network network(make_program(engine, topology, make_probe_config(engine, provider)));
     auto x = engine.allocate_memory({ov::PartialShape{1, 16}, data_types::f32, format::bfyx});
     set_values(x, std::vector<float>(16, 1.0f));
     network.set_input_data("x", x);
@@ -461,9 +499,9 @@ TEST(external_op_infer_outputs, view_has_device_and_no_outputs_dynamic_shape) {
     const auto provider = std::make_shared<InferProbeProvider>();
     topology topology;
     topology.add(input_layout("x", {ov::PartialShape{1, -1}, data_types::f32, format::bfyx}));
-    topology.add(external_op("ext", {input_info("x")}, "InferProbe@test", {}, 1, {data_types::f32}, {}));
+    topology.add(external_op("ext", {input_info("x")}, ov::DiscreteTypeInfo{"InferProbe", "test"}, provider, {}, 1, {data_types::f32}, {}));
 
-    network network(make_program(engine, topology, make_probe_config(engine, provider), make_probe_ext_ctx(provider)));
+    network network(make_program(engine, topology, make_probe_config(engine, provider)));
     for (const int64_t n : {16, 24}) {
         auto x = engine.allocate_memory({ov::PartialShape{1, n}, data_types::f32, format::bfyx});
         set_values(x, std::vector<float>(static_cast<size_t>(n), 2.0f));
@@ -478,9 +516,73 @@ TEST(external_op_infer_outputs, view_has_device_and_no_outputs_dynamic_shape) {
     bool saw16 = false;
     bool saw24 = false;
     for (const auto& view : views) {
-        saw16 |= view.inputs.at(0).dims == std::vector<int64_t>{1, 16};
-        saw24 |= view.inputs.at(0).dims == std::vector<int64_t>{1, 24};
+        const auto& in = view.inputs.at(0);
+        if (in.is_dynamic(1)) {
+            continue;  // the make_stages() view of a dynamic node
+        }
+        saw16 |= in.static_dim(1) == 16;
+        saw24 |= in.static_dim(1) == 24;
     }
     EXPECT_TRUE(saw16);
     EXPECT_TRUE(saw24);
+}
+
+// The SPI contract of a dynamic node: make_stages() is called once, for the node parameters, and sees a dynamic dimension
+// as -1 (the same value validate() rejects and TensorDesc::static_dim() refuses to read). A stage therefore cannot be
+// built for a run-time extent; such an extent has to travel as a scalar from dispatch(). This characterization test locks
+// the host behavior: it is green when the stages are built from the node params and red if a path builds them from a
+// run-time static shape instead.
+TEST(external_op_stages, dynamic_node_sees_minus_one_in_make_stages) {
+    auto& engine = get_test_engine();
+    const auto provider = std::make_shared<InferProbeProvider>();
+    topology topology;
+    topology.add(input_layout("x", {ov::PartialShape{1, -1}, data_types::f32, format::bfyx}));
+    topology.add(external_op("ext", {input_info("x")}, ov::DiscreteTypeInfo{"InferProbe", "test"}, provider, {}, 1, {data_types::f32}, {}));
+
+    network network(make_program(engine, topology, make_probe_config(engine, provider)));
+    for (const int64_t n : {16, 24}) {
+        auto x = engine.allocate_memory({ov::PartialShape{1, n}, data_types::f32, format::bfyx});
+        set_values(x, std::vector<float>(static_cast<size_t>(n), 2.0f));
+        network.set_input_data("x", x);
+        network.execute();
+    }
+
+    const auto stage_views = provider->stage_views();
+    ASSERT_FALSE(stage_views.empty());
+    for (const auto& view : stage_views) {
+        ASSERT_FALSE(view.inputs.empty());
+        EXPECT_EQ(view.inputs.at(0).rank(), 2u);
+        EXPECT_EQ(view.inputs.at(0).static_dim(0), 1) << "make_stages() saw a run-time static shape";
+        EXPECT_TRUE(view.inputs.at(0).is_dynamic(1)) << "make_stages() saw a run-time static shape";
+    }
+}
+
+// The operation type of a deserialized external_op is reconstructed on demand from the stored strings: it never points
+// into the storage of the source primitive, so cloning or destroying the source cannot dangle it.
+TEST(external_op_serialization, op_type_survives_load_clone_and_source_destruction) {
+    std::shared_ptr<external_op> loaded;
+    {
+        const external_op source("ext", {input_info("x")}, ov::DiscreteTypeInfo{"ExtRoundTrip", "ve1"}, nullptr, {{"scale", 2.5}}, 1,
+                                 {data_types::f32}, {});
+        std::stringstream stream;
+        {
+            BinaryOutputBuffer ob(stream);
+            source.save(ob);
+        }
+        // The deserialization resolves the provider of the primitive in the context of the importing buffer.
+        ov::intel_gpu::ExtensionContext ext_ctx{ov::intel_gpu::GpuExtensionRegistry::create({std::make_shared<TestExtension>()}), {}, {}};
+        BinaryInputBuffer ib(stream, get_test_engine(), false, std::move(ext_ctx));
+        loaded = std::make_shared<external_op>();
+        loaded->load(ib);
+    }
+    // The source primitive, which owned the strings of its type info, is destroyed here.
+    const std::shared_ptr<primitive> cloned = loaded->clone();
+    loaded.reset();
+    const auto clone = std::static_pointer_cast<cldnn::external_op>(cloned);
+    const ov::DiscreteTypeInfo op_type = clone->op_type();
+    EXPECT_EQ(std::string(op_type.name), "ExtRoundTrip");
+    EXPECT_EQ(std::string(op_type.version_id), "ve1");
+    EXPECT_EQ(op_type, (ov::DiscreteTypeInfo{"ExtRoundTrip", "ve1"}));
+    EXPECT_EQ(derive_provider_id(op_type), "ExtRoundTrip@ve1");
+    EXPECT_EQ(clone->attrs.at("scale").as<double>(), 2.5);
 }

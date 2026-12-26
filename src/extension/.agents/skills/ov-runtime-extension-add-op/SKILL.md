@@ -1,6 +1,6 @@
 ---
 name: ov-runtime-extension-add-op
-description: Add a new public operation (ve<N>) with a GPU OpenCL (ocl) kernel to the OpenVINO runtime extension (src/extension) end to end - ops.yaml, spec, op class, entry registration, CMake, GPU provider, kernel, binder, tests and checks. Use when asked to add, implement, or scaffold a new extension op / kernel / provider, or to understand which files an extension op touches. Do NOT use for OpenVINO release or backport work (see ov-runtime-extension-release), for changing semantics of an existing op (needs a new ve<N>), or for ops inside the OpenVINO core/plugin (outside src/extension).
+description: Add a new public operation (ve<N>) with a GPU OpenCL (ocl) kernel to the OpenVINO runtime extension (src/extension) end to end - ops.yaml, spec, op class, entry registration, CMake, GPU provider, kernel, binder, tests and checks. Use when asked to add, implement, or scaffold a new extension op / kernel / provider, or to understand which files an extension op touches. Do NOT use for OpenVINO release or backport work (see `docs/release_maintenance.md`), for changing semantics of an existing op (needs a new ve<N>), or for ops inside the OpenVINO core/plugin (outside src/extension).
 ---
 
 # Add a public op with a GPU OCL kernel to the runtime extension
@@ -153,14 +153,21 @@ Methods and their meaning:
 
 | Method | What to do |
 |---|---|
-| `provider_id()` | `"<Op>@ve<N>"`; stored in exported compiled models, must be stable |
 | `content_hash()` | return `std::string(kernels::sources_hash) + ":" + kernels::<op>_cl_hash` (provider logic + kernel source; both **generated**, never hand written; name rule: file `<op>.cl` -> `<op>_cl`; add every further kernel hash with `+`). It is stored in exported blobs: a change recompiles cached models that contain the op (models without it are not affected). A provider that also needs a pass of the same release must include that pass in the hash too (the hash must change when the pass changes) |
 | attributes (`view.attrs`) | nothing to implement: the plugin reads them with `ov::read_attributes` through `visit_attributes` (R4). They arrive with the canonical types of `openvino/runtime/extension/op_attributes.hpp`: float as `double`, integers as `int64_t`, `ov::Shape` and integer vectors as `std::vector<int64_t>`, enums and `ov::element::Type` as `std::string` |
 | `validate(NodeView)` | dtype/rank/device checks (`view.device.supports_fp16`); `false` = op unsupported on this device |
-| `infer_outputs(NodeView)` | output `TensorDesc`s from inputs only, no values; `view.outputs` is empty here (`provider_id`, `attrs`, `inputs`, `device` are valid); in every other callback `view.outputs` is valid |
+| `infer_outputs(NodeView)` | output `TensorDesc`s from inputs only, no values; `view.outputs` is empty here (`provider_id`, `attrs`, `inputs`, `device` are valid); in every other callback `view.outputs` is valid. `view.provider_id` is filled by the plugin (`"<Op>@ve<N>"`, derived from the registered operation type) for diagnostics and exported compiled models; the provider does not declare it |
 | `make_stages(NodeView)` | one `StageSpec` per kernel: name, `KernelLanguage::OCL`, `source = kernels::<op>_cl`, JIT `defines`, `build_options`, `args` |
 | `dispatch(stage, RuntimeView, DispatchSpec&)` | `gws`, `lws`, `scalars` (all shapes static here) |
-| optional `internal_buffers`, `execution_order`, `host_read_inputs`, `dispatch_depends_on_values` | scratch buffers (shape/attr dependent only), multi-stage order, small host-read inputs |
+| optional `internal_buffers`, `execution_order`, `host_read_inputs` | scratch buffers (shape/attr dependent only), multi-stage order, small host-read inputs (a provider that declares any gets its dispatch recomputed on every execution) |
+
+Dynamic shapes: for a node with a dynamic dimension the plugin builds the
+stages of `make_stages()` once and reuses them for every later shape. Kernel
+sources, JIT defines, build options and `args` must therefore not depend on a
+dynamic dimension: pass such an extent as a runtime scalar from `dispatch()` and
+read it with `TensorDesc::static_dim()` where it must be known (it throws instead
+of yielding 0 for a `-1`). A provider that cannot work shape-agnostically returns
+`false` from `validate()` for that view.
 
 Dynamic shapes: for a node with a dynamic dimension the plugin builds the
 stages of `make_stages()` once and reuses them for every later shape. Kernel
@@ -181,10 +188,9 @@ order**. `{ArgKind::INPUT, i}`, `{ArgKind::INOUT, i}` (an input also written in 
 
 `ArgKind::INOUT` (KV cache style operations): the kernel may write an input only when the argument is declared `INOUT`,
 and the GPU plugin enforces the three-layer rule (producer must be a `Parameter` / `ReadValueBase`, final graph and
-inference checks, see AGENTS.md). A provider that needs it must reject the node in `validate()` when the graphics stack
-it is built against cannot express it - never degrade the input to `ArgKind::INPUT`. SPI 1 (the first released SPI)
-carries `INOUT`, so production code never branches on the SPI; the mechanism is covered by the synthetic SPI 0 branch of
-the sample extension and `ov_runtime_extension_prev_spi_tests`.
+inference checks, see AGENTS.md). A provider that needs it must never degrade the input to `ArgKind::INPUT`. The SPI
+carries `INOUT`, so production code never branches on the SPI. See
+`src/plugins/intel_gpu/tests/unit/passes/external_op_inout_test.cpp` for the plugin-side contract of an `INOUT` input.
 
 ## Step 7 - OCL kernel
 
@@ -246,7 +252,9 @@ Kernel rules:
   kernel also writes in place (KV cache); the GPU plugin enforces a direct `Parameter` / `ReadValue` producer, no
   conversion or padding, and ordered sibling readers, and at inference rejects a bound tensor it has to copy (use a
   remote tensor or a USM host tensor of the same context). Declare it as `ArgKind::INOUT` — the released SPI always has
-  it, so no version conditional is needed (R9). See `BlockSparseAttentionWithCacheWriteProvider` for a complete example.
+  it, so no version conditional is needed (R9). See `src/plugins/intel_gpu/tests/unit/passes/external_op_inout_test.cpp`
+  for the plugin-side contract of an `INOUT` input. The reference FlashVSR example is `BlockSparseAttentionWithCacheWriteProvider`
+  (`src/gpu/ve1/providers/`).
 - Different dtype needs `half` pragma (`cl_khr_fp16`) and `validate()` must check
   `device.supports_fp16`.
 - Only OpenCL C kernels are built and tested in this tree: `KernelLanguage` of the SPI has `OCL` only, there is no CM
@@ -280,8 +288,11 @@ Only if the op is produced by a fusion/decomposition. Two examples live in `test
 `FuseSampleScaleAdd` (`Add(Mul(x, alpha), beta) -> SampleScaleAdd`) and `FuseSampleScaleAddRelu`
 (`Relu(SampleScaleAdd) -> SampleScaleAdd(relu)`), registered right after it.
 Passes are registered through `IGpuPassRegistry::register_pass()`, reached from `GpuExtension::bind()`, at `PRE_GPU_TRANSFORMATIONS` only (`POST_GPU_TRANSFORMATIONS`
-does not exist in the SPI). **The registration order is the execution order**: a pass that consumes what another pass
-produces must be registered right after it. `GpuExtension::content_hash()` must change when any pass changes.
+does not exist in the SPI). **The execution order is `(GpuPassDescriptor::priority, name)` over all loaded extensions,
+not the registration order**: a lower `priority` runs first and ties are broken by `name`, so a pass that consumes what
+another pass produces gets a higher `priority` (the sample uses 0 and 1, see `kFuseScaleAddPriority` and
+`kFuseScaleAddReluPriority` in its `bind()`). `name` and `priority` are inputs of the pass fingerprint, so a different
+pass set or order never shares a model cache entry. `GpuExtension::content_hash()` must change when any pass changes.
 The passes run only for a compilation that sets `ov::internal::enable_runtime_extension_passes`
 (`ENABLE_RUNTIME_EXTENSION_PASSES`); tests must pass it in the compile config.
 Naming convention of a fused node (same as built-in fusions): keep the friendly
@@ -312,13 +323,12 @@ build dir `build/`, binaries in `bin/intel64/Release/`):
 
 ```bash
 cmake --build build --target openvino_runtime_extension ov_ext_sample_extension ov_runtime_extension_tests \
-      ov_runtime_extension_unit_tests ov_runtime_extension_prev_spi_tests openvino_intel_gpu_plugin -j
+      ov_runtime_extension_unit_tests openvino_intel_gpu_plugin -j
 bin/intel64/Release/ov_runtime_extension_tests
 bin/intel64/Release/ov_runtime_extension_unit_tests
-bin/intel64/Release/ov_runtime_extension_prev_spi_tests
 python3 src/extension/tools/check_purity.py --all
 python3 src/extension/tools/check_op_completeness.py
-(cd build && ctest -L OV_EXT --output-on-failure)   # every gate, incl. exports, SONAME, snapshot and hash tests
+(cd build && ctest -L OV_EXT --output-on-failure)   # every gate, incl. exports, SONAME and hash tests
 ```
 
 Also check `git diff --stat`: adding an op should change only `src/extension/**`
@@ -343,7 +353,7 @@ layout below are all in `tests/mocks/sample/sample_extension.cpp`.
 | Build | `src/extension/CMakeLists.txt` (globs, no per-file edits), `src/extension/tests/CMakeLists.txt` |
 | Tests | `src/extension/tests/test_public_op.cpp`, `src/extension/tests/test_provider_logic.cpp`, `src/extension/tests/test_spi_binding.cpp`, `src/extension/tests/test_ext_scale_add_gpu.cpp`, `src/extension/tests/test_utils.hpp` |
 | Sample (reference, test only) | `src/extension/tests/mocks/sample/sample_extension.cpp` |
-| Checks | `src/extension/tools/check_op_completeness.py`, `src/extension/tools/check_purity.py`, `src/extension/tools/check_spi_snapshot.py`, `src/extension/tools/test_embed_kernels.py` (all run by `ctest -L OV_EXT`) |
+| Checks | `src/extension/tools/check_op_completeness.py`, `src/extension/tools/check_purity.py`, `src/extension/tools/test_embed_kernels.py` (all run by `ctest -L OV_EXT`) |
 | Read only (OV side, do not edit) | `src/inference/dev_api/openvino/runtime/extension/{gpu_extension_api,kernel_provider_extension}.hpp` |
 
 ## Common mistakes
@@ -357,8 +367,12 @@ layout below are all in `tests/mocks/sample/sample_extension.cpp`.
 - `internal_buffers()` or `infer_outputs()` depending on tensor values.
 - `gws` not a multiple of `lws`.
 - Tests that include the op class in `ov_runtime_extension_tests` (belongs in the unit target).
-- Adding an `#if OV_GPU_EXTENSION_SPI_VERSION` to production code: the SPI of a release is single (R9).
-- Registering a pass at `POST_GPU_TRANSFORMATIONS`: the SPI has PRE only, register the pass after the one it extends.
+- Adding a version conditional on the SPI to any source: the tree is built for exactly one SPI (R9).
+- Registering a pass at `POST_GPU_TRANSFORMATIONS`: the SPI has PRE only.
+- Expecting the registration order to be the execution order: the passes run by `(priority, name)`, so a pass that
+  consumes the output of another one needs a higher `priority`, not a later `register_pass()`.
+- Reading the dimensions of a `TensorDesc` directly: its storage is private. Use `rank()`, `is_dynamic(i)`,
+  `static_dim(i)` and `element_count()` (`static_dim()` and `element_count()` throw on a dynamic dimension).
 - Changing an existing op's semantics instead of adding a new `ve<N>`.
 - Registering a provider for an OpenVINO op type (e.g. `ov::op::v1::Add`) to replace its kernel: the GPU plugin
   uses built-in factories first, so it is never called. Rewrite the op into a `ve<N>` op with a plugin pass instead.

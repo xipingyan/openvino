@@ -113,6 +113,9 @@ class SourcesHashTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("missing.hpp", result.stderr)
 
+    # Needs the sources of the library: the gate runs in the build tree only (OV_EXT_SOURCE), so the decorator is a
+    # guard for a run against an installed package, where src/ and include/ do not exist.
+    @unittest.skipUnless((EXT_DIR / "src").is_dir() and (EXT_DIR / "include").is_dir(), "needs the extension sources")
     def test_extension_tree_hash_is_location_independent_and_complete(self):
         copy = self.tmp / "copy"
         # Only the sources and headers of the library are hashed (never the tests, whose mocks carry their own hashes).

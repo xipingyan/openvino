@@ -377,16 +377,19 @@ ExtensionContext Plugin::get_extension_context() const {
     const auto epoch = core->get_extensions_epoch();
     if (epoch != m_extension_registry_epoch) {
         m_extension_registry_error.clear();
-        m_extension_registry = GpuExtensionRegistry::create(core->get_extensions_copy(), &m_extension_registry_error);
+        m_extension_registry_pass_error.clear();
+        m_extension_registry = GpuExtensionRegistry::create(core->get_extensions_copy(),
+                                                            &m_extension_registry_error,
+                                                            &m_extension_registry_pass_error);
         if (!m_extension_registry_error.empty()) {
             OPENVINO_WARN("[GPU] Runtime extension binding failed: ", m_extension_registry_error);
         }
         m_extension_registry_epoch = epoch;
     }
-    // Copied under the same lock as the snapshot, so the two always describe the same binding attempt. A runtime
-    // extension that cannot be bound does not fail this call (the binding failure is logged via OPENVINO_WARN once per
-    // epoch); callers check validate_extension_registry() once the user properties are applied.
-    return {m_extension_registry, m_extension_registry_error};
+    // Copied under the same lock as the snapshot, so they always describe the same binding attempt. A runtime extension
+    // that cannot be bound does not fail this call (the binding failure is logged via OPENVINO_WARN once per epoch);
+    // callers check validate_extension_registry() once the user properties are applied.
+    return {m_extension_registry, m_extension_registry_error, m_extension_registry_pass_error};
 }
 
 ExecutionConfig Plugin::get_config_for_device(const std::string& device_id) const {
@@ -421,7 +424,7 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
 
     {
         OV_ITT_SCOPED_TASK(itt::domains::intel_gpu_plugin, "Plugin::compile_model::CreateCompiledModel");
-        return std::make_shared<CompiledModel>(transformed_model, shared_from_this(), context, config, weight_sharing_context, ext_ctx);
+        return std::make_shared<CompiledModel>(transformed_model, shared_from_this(), context, config, ext_ctx, weight_sharing_context);
     }
 }
 
@@ -455,7 +458,7 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
     }
 
 
-    return std::make_shared<CompiledModel>(transformed_model, shared_from_this(), context_impl, config, weight_sharing_context, ext_ctx);
+    return std::make_shared<CompiledModel>(transformed_model, shared_from_this(), context_impl, config, ext_ctx, weight_sharing_context);
 }
 
 ov::SoPtr<ov::IRemoteContext> Plugin::create_context(const ov::AnyMap& remote_properties) const {
@@ -701,8 +704,7 @@ std::shared_ptr<CompiledModel> import_blob(std::istream* model,
                                            context_impl,
                                            config,
                                            loaded_from_cache,
-                                           weight_sharing_context,
-                                           ext_ctx);
+                                           weight_sharing_context);
 }
 }  // namespace
 
@@ -1273,7 +1275,7 @@ uint32_t Plugin::get_max_batch_size(const ov::AnyMap& options) const {
 
         TransformationsPipeline transformations(config, context, ext_ctx);
         transformations.apply(cloned_model);
-        program = std::make_shared<ProgramBuilder>(cloned_model, engine, config, nullptr, ext_ctx);
+        program = std::make_shared<ProgramBuilder>(cloned_model, engine, config, ext_ctx);
         std::pair<int64_t, int64_t> device_memory_usage = program->get_compiled_program()->get_estimated_device_mem_usage();
         if (device_memory_usage.first == static_cast<int64_t>(-1L) && device_memory_usage.second == static_cast<int64_t>(-1L)) {
             return static_cast<uint32_t>(max_batch_size);

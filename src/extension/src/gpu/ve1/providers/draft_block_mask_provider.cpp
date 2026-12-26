@@ -82,13 +82,13 @@ Geometry get_geometry(const NodeView& view, const Config& c) {
     const auto& k = view.inputs.at(kKRing);
     const auto& mask = view.inputs.at(kLocalMask);
     OPENVINO_ASSERT(c.num_heads > 0 && c.num_slots > 0, view.provider_id, ": num_heads and num_slots must be positive");
-    OPENVINO_ASSERT(q.dims.size() == 3 && is_static_dim(q, 1) && is_static_dim(q, 2),
+    OPENVINO_ASSERT(q.rank() == 3 && is_static_dim(q, 1) && is_static_dim(q, 2),
                     view.provider_id,
                     ": requires a static block_s/D on q_windows");
-    OPENVINO_ASSERT((k.dims.size() == 3 || k.dims.size() == 4) && is_static_dim(k, 2),
+    OPENVINO_ASSERT((k.rank() == 3 || k.rank() == 4) && is_static_dim(k, 2),
                     view.provider_id,
                     ": requires a static dim 2 on k_ring_windows");
-    OPENVINO_ASSERT(mask.dims.size() == 2, view.provider_id, ": local_mask must be rank 2");
+    OPENVINO_ASSERT(mask.rank() == 2, view.provider_id, ": local_mask must be rank 2");
     Geometry g;
     g.num_heads = static_cast<size_t>(c.num_heads);
     g.Nq = dim_or_zero(q, 0);
@@ -98,7 +98,7 @@ Geometry get_geometry(const NodeView& view, const Config& c) {
     OPENVINO_ASSERT(D % g.num_heads == 0, view.provider_id, ": D must be divisible by num_heads");
     g.head_dim = D / g.num_heads;
     // Raw int8 cache [1, Lk_cache, Hkv, E(+meta)]: windows are derived as Lk_cache / block_s.
-    g.Nk_cache = k.dims.size() == 4 ? (g.block_s > 0 ? dim_or_zero(k, 1) / g.block_s : 0) : dim_or_zero(k, 0);
+    g.Nk_cache = k.rank() == 4 ? (g.block_s > 0 ? dim_or_zero(k, 1) / g.block_s : 0) : dim_or_zero(k, 0);
     g.Nk_cur = dim_or_zero(view.inputs.at(kKCur), 0);
     g.Nk = g.Nk_cache + g.Nk_cur;
     g.windows_per_slot = g.Nk_cache / static_cast<size_t>(c.num_slots);
@@ -200,10 +200,6 @@ bool is_int(const ov::element::Type& t) {
 
 }  // namespace
 
-std::string DraftBlockMaskProvider::provider_id() const {
-    return "DraftBlockMask@ve1";
-}
-
 std::string DraftBlockMaskProvider::content_hash() const {
     // Provider logic (every source of the library) and kernel sources: a change invalidates cached models that
     // contain the operation.
@@ -223,19 +219,19 @@ bool DraftBlockMaskProvider::validate(const NodeView& view) const {
     const auto& q = view.inputs[kQ];
     const auto& k = view.inputs[kKRing];
     const auto& mask = view.inputs[kLocalMask];
-    if (c.num_heads <= 0 || q.dims.size() != 3 || !is_static_dim(q, 1) || !is_static_dim(q, 2) ||
-        q.dims[2] % c.num_heads != 0 || mask.dims.size() != 2) {
+    if (c.num_heads <= 0 || q.rank() != 3 || !is_static_dim(q, 1) || !is_static_dim(q, 2) ||
+        q.static_dim(2) % c.num_heads != 0 || mask.rank() != 2) {
         return false;
     }
     // The k_ring layout is explicit: the raw int8 cache is rank 4 u8 (u8 is the only legal type of a rank-4
     // k_ring), the uncompressed ring a rank-3 f16 view.
-    if (c.compressed ? (k.type != ov::element::u8 || k.dims.size() != 4)
-                     : (k.type != ov::element::f16 || k.dims.size() != 3)) {
+    if (c.compressed ? (k.type != ov::element::u8 || k.rank() != 4)
+                     : (k.type != ov::element::f16 || k.rank() != 3)) {
         return false;
     }
     // The raw cache is one batch slice: its dim 0 selects the slice the pooling stage reads, and the mask is computed once
     // for batch 1, so a statically batched cache would silently read batch 0 of every later batch.
-    if (c.compressed && is_static_dim(k, 0) && k.dims[0] != 1) {
+    if (c.compressed && is_static_dim(k, 0) && k.static_dim(0) != 1) {
         return false;
     }
     if (!is_static_dim(k, 2) || q.type != ov::element::f16) {
@@ -256,21 +252,23 @@ bool DraftBlockMaskProvider::validate(const NodeView& view) const {
 std::vector<TensorDesc> DraftBlockMaskProvider::infer_outputs(const NodeView& view) const {
     const auto& q = view.inputs.at(kQ);
     const auto& k = view.inputs.at(kKRing);
+    // Dynamic extents stay dynamic: infer_outputs() propagates the shape it was given and must not throw on a view whose
+    // dimension is unknown.
     int64_t nk_ring = -1;
-    if (k.dims.size() == 4) {
-        if (k.dims[1] >= 0 && q.dims.size() == 3 && q.dims[1] > 0) {
-            nk_ring = k.dims[1] / q.dims[1];
+    if (k.rank() == 4) {
+        const int64_t nk_ring_dim = static_or_dynamic(k, 1);
+        const int64_t block_s = static_or_dynamic(q, 1);
+        if (nk_ring_dim >= 0 && q.rank() == 3 && block_s > 0) {
+            nk_ring = nk_ring_dim / block_s;
         }
-    } else if (!k.dims.empty()) {
-        nk_ring = k.dims[0];
+    } else if (k.rank() > 0) {
+        nk_ring = static_or_dynamic(k, 0);
     }
-    const auto& cur = view.inputs.at(kKCur);
-    const int64_t nk_cur = cur.dims.empty() ? -1 : cur.dims[0];
+    const int64_t nk_cur = static_or_dynamic(view.inputs.at(kKCur), 0);
     const int64_t nk = nk_ring >= 0 && nk_cur >= 0 ? nk_ring + nk_cur : -1;
-    TensorDesc out;
-    out.type = ov::element::u8;  // boolean mask, one byte per element
     // One batch slice: the mask is batch-independent, the attention ops broadcast a mask of batch 1.
-    out.dims = {1, get_config(view).num_heads, q.dims.empty() ? -1 : q.dims[0], nk};
+    TensorDesc out{ov::element::u8,  // boolean mask, one byte per element
+                   {1, get_config(view).num_heads, static_or_dynamic(q, 0), nk}};
     return {out};
 }
 
@@ -299,7 +297,8 @@ std::vector<uint32_t> DraftBlockMaskProvider::execution_order(const RuntimeView&
     order.reserve(n_stages);
     const auto c = get_config(view);
     const auto& k = view.inputs.at(kKRing);
-    const bool empty_ring = c.compressed ? is_static_dim(k, 1) && k.dims[1] == 0 : is_static_dim(k, 0) && k.dims[0] == 0;
+    const bool empty_ring = c.compressed ? is_static_dim(k, 1) && k.static_dim(1) == 0
+                                         : is_static_dim(k, 0) && k.static_dim(0) == 0;
     for (size_t i = 0; i < n_stages; i++) {
         if (!(empty_ring && i == POOL_K)) {
             order.push_back(static_cast<uint32_t>(i));

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include "intel_gpu/primitives/external_op.hpp"
 #include "external_op.hpp"
 
 #include <algorithm>
@@ -26,7 +27,6 @@ struct ExternalContext {
     std::string content_hash;
     gpu_ext::DeviceCaps caps;
     std::vector<uint32_t> host_read_inputs;
-    bool values_dependent = false;
 };
 using ExternalContextPtr = std::shared_ptr<const ExternalContext>;
 
@@ -38,12 +38,13 @@ struct ExternalRtParams : public ImplRuntimeParams {
 const std::vector<gpu_ext::HostValue> kNoHostValues;
 
 gpu_ext::TensorDesc to_tensor_desc(const cldnn::layout& l) {
-    gpu_ext::TensorDesc desc;
-    desc.type = l.data_type;
-    for (const auto& d : l.get_partial_shape()) {
-        desc.dims.push_back(d.is_static() ? d.get_length() : -1);
+    const auto& ps = l.get_partial_shape();
+    std::vector<int64_t> dims;
+    dims.reserve(ps.size());
+    for (const auto& d : ps) {
+        dims.push_back(d.is_static() ? d.get_length() : -1);
     }
-    return desc;
+    return gpu_ext::TensorDesc{l.data_type, std::move(dims)};
 }
 
 gpu_ext::HostValue read_host_value(uint32_t idx, const memory::ptr& mem, stream& strm) {
@@ -238,11 +239,10 @@ private:
 ExternalContextPtr make_context(const RuntimeParams& params, std::shared_ptr<const gpu_ext::IGpuKernelProvider> provider) {
     auto ctx = std::make_shared<ExternalContext>();
     ctx->provider = std::move(provider);
-    ctx->provider_id = ctx->provider->provider_id();
+    ctx->provider_id = cldnn::derive_provider_id(params.typed_desc<external_op>()->op_type());
     ctx->content_hash = ctx->provider->content_hash();
     ctx->caps = external_op_inst::get_device_caps(params);
     ctx->host_read_inputs = params.typed_desc<external_op>()->host_read_inputs;
-    ctx->values_dependent = ctx->provider->dispatch_depends_on_values(external_op_inst::make_node_view(params));
     return ctx;
 }
 
@@ -283,35 +283,24 @@ public:
         return copy;
     }
 
-    cldnn::event::ptr execute(const std::vector<cldnn::event::ptr>& events, cldnn::primitive_inst& instance) override {
-        // An aliased output that does not share the memory of its input is initialized here, before the first stage:
-        // the kernels then update it in place, and never touch the memory of the input.
-        static_cast<const cldnn::external_op_inst&>(instance).copy_unshared_aliases(events);
-        return PrimitiveImplOCL::execute(events, instance);
-    }
-
     void save(cldnn::BinaryOutputBuffer& ob) const override {
-        ob << m_ctx->provider_id;
         ob << m_ctx->content_hash;
         ob << _stages.size();
         PrimitiveImplOCL::save(ob);
     }
 
     void load(cldnn::BinaryInputBuffer& ib) override {
-        std::string provider_id;
         std::string content_hash;
         size_t n_stages = 0;
-        ib >> provider_id;
         ib >> content_hash;
         ib >> n_stages;
 
         const auto* params = static_cast<const kernel_impl_params*>(ib.getKernelImplParams());
         OPENVINO_ASSERT(params != nullptr, "[GPU] external_op: kernel impl params are not available on import");
         auto provider = external_op_inst::get_provider(*params);
-        OPENVINO_ASSERT(provider->provider_id() == provider_id, "[GPU] external_op: provider id mismatch on import");
         OPENVINO_ASSERT(provider->content_hash() == content_hash,
                         "[GPU] external_op: kernel provider ",
-                        provider_id,
+                        cldnn::derive_provider_id(params->typed_desc<external_op>()->op_type()),
                         " changed since the model was exported (content hash mismatch)");
 
         init_stages(make_context(*params, std::move(provider)), n_stages);
@@ -398,7 +387,9 @@ public:
         }
 
         for (auto* stage : _stages) {
-            if (m_ctx->values_dependent) {
+            // Host values are readable in dispatch() only: a provider that reads inputs on the host gets its dispatch
+            // parameters recomputed on every execution, not only when the shapes change.
+            if (!m_ctx->host_read_inputs.empty()) {
                 stage->kd.need_dispatch_data_update = true;
             }
             // Scalars are bound together with the other arguments

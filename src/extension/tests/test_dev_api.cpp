@@ -9,7 +9,9 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -21,7 +23,10 @@
 #include "openvino/extension/dev/ops/ve1/dual_source_block_sparse_attention.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/pass/serialize.hpp"
+#include "openvino/core/any.hpp"
 #include "openvino/runtime/core.hpp"
+#include "openvino/runtime/intel_gpu/properties.hpp"
+#include "openvino/runtime/properties.hpp"
 
 namespace {
 
@@ -106,6 +111,24 @@ std::shared_ptr<T> find_op(const std::shared_ptr<ov::Model>& model) {
         }
     }
     return nullptr;
+}
+
+bool has_gpu(ov::Core& core) {
+    for (const auto& d : core.get_available_devices()) {
+        if (d.rfind("GPU", 0) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// The extension library this test links. The gates of an installed package hand it over through the environment (see
+/// ov_ext_gates.CTestfile.in), so the same binary runs against the library of the package it was installed into.
+std::filesystem::path library_path() {
+    if (const char* env = std::getenv("OV_EXT_LIBRARY_PATH"); env != nullptr && *env != '\0') {
+        return std::filesystem::path(env);
+    }
+    return std::filesystem::path(OV_EXT_LIBRARY_PATH);
 }
 
 }  // namespace
@@ -324,7 +347,7 @@ TEST(RuntimeExtensionDevApi, SerializeAndReadBack) {
 
     // The same library (linked by this test) is loaded by path: the instance is shared.
     ov::Core core;
-    core.add_extension(OV_EXT_LIBRARY_PATH);
+    core.add_extension(library_path());
     auto model = core.read_model(xml.str(), weights);
 
     auto found = find_op<BlockSparseAttention>(model);
@@ -342,7 +365,7 @@ TEST(RuntimeExtensionDevApi, DualSourceFormRoundTrip) {
     EXPECT_NE(xml.str().find("type=\"DualSourceBlockSparseAttention\" version=\"ve1\""), std::string::npos);
 
     ov::Core core;
-    core.add_extension(OV_EXT_LIBRARY_PATH);
+    core.add_extension(library_path());
     auto model = core.read_model(xml.str(), make_weights(bin));
     auto found = find_op<DualSourceBlockSparseAttention>(model);
     ASSERT_NE(found, nullptr);
@@ -362,7 +385,7 @@ TEST(RuntimeExtensionDevApi, CacheWriteFormRoundTrip) {
     EXPECT_NE(xml.str().find("type=\"BlockSparseAttentionWithCacheWrite\" version=\"ve1\""), std::string::npos);
 
     ov::Core core;
-    core.add_extension(OV_EXT_LIBRARY_PATH);
+    core.add_extension(library_path());
     auto model = core.read_model(xml.str(), make_weights(bin));
     auto found = find_op<BlockSparseAttentionWithCacheWrite>(model);
     ASSERT_NE(found, nullptr);
@@ -383,7 +406,7 @@ TEST(RuntimeExtensionDevApi, DraftBlockMaskRoundTrip) {
     EXPECT_NE(xml.str().find("k_ring_layout=\"uncompressed\""), std::string::npos);
 
     ov::Core core;
-    core.add_extension(OV_EXT_LIBRARY_PATH);
+    core.add_extension(library_path());
     auto model = core.read_model(xml.str(), make_weights(bin));
     auto found = find_op<DraftBlockMask>(model);
     ASSERT_NE(found, nullptr);
@@ -392,4 +415,99 @@ TEST(RuntimeExtensionDevApi, DraftBlockMaskRoundTrip) {
     EXPECT_EQ(found->get_num_slots(), 2);
     EXPECT_EQ(found->get_k_ring_layout(), "uncompressed");
     EXPECT_EQ(found->get_output_partial_shape(0), (ov::PartialShape{1, 2, 4, 6}));
+}
+
+// The FlashVSR operation runs on the GPU through the library this test loads: the developer API, the handshake and the
+// ve1 DraftBlockMask provider end to end. The numbers are the reference semantics (mask = value > topk), not a golden file.
+TEST(RuntimeExtensionDevApi, InferOnGpu) {
+    ov::Core core;
+    if (!has_gpu(core)) {
+        GTEST_SKIP() << "No GPU device available";
+    }
+    // The provider runs CM kernels, which need systolic arrays: the same device gate as the FlashVSR GPU suite.
+    const auto caps = core.get_property("GPU", ov::device::capabilities);
+    if (std::find(caps.begin(), caps.end(), ov::intel_gpu::capability::HW_MATMUL) == caps.end()) {
+        GTEST_SKIP() << "CM kernels of the FlashVSR operations require a GPU with systolic arrays";
+    }
+    // q_windows [Nq=4, block_s=128, D=64], the pre-windowed uncompressed ring [Nk_ring=4, block_s, D], the current
+    // windows [Nk_cur=2, block_s, D], topk and valid_slots as scalars and a boolean local_mask [HW, HW].
+    auto q = P(ov::element::f16, {4, 128, 64});
+    auto k_ring = P(ov::element::f16, {4, 128, 64});
+    auto k_cur = P(ov::element::f16, {2, 128, 64});
+    auto local_mask = P(ov::element::boolean, {2, 2});
+    auto topk = P(ov::element::i64, ov::PartialShape{});
+    auto valid_slots = P(ov::element::i64, ov::PartialShape{});
+    auto dbm = std::make_shared<DraftBlockMask>(q, k_ring, k_cur, local_mask, topk, valid_slots, 2, 2);
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{dbm},
+                                             ov::ParameterVector{q, k_ring, k_cur, local_mask, topk, valid_slots});
+    model->output(0).set_names({"mask"});
+
+    core.add_extension(library_path());
+    auto compiled = core.compile_model(model, "GPU", ov::AnyMap{ov::hint::inference_precision(ov::element::f16)});
+    auto req = compiled.create_infer_request();
+
+    auto fill = [](ov::Tensor& tensor, float base) {
+        auto* data = tensor.data<ov::float16>();
+        for (size_t i = 0; i < tensor.get_size(); ++i) {
+            data[i] = ov::float16(base + static_cast<float>(i % 5) * 0.25f);
+        }
+    };
+    ov::Tensor tq(ov::element::f16, ov::Shape{4, 128, 64});
+    ov::Tensor tkr(ov::element::f16, ov::Shape{4, 128, 64});
+    ov::Tensor tkc(ov::element::f16, ov::Shape{2, 128, 64});
+    fill(tq, 0.0f);
+    fill(tkr, 1.0f);
+    fill(tkc, 2.0f);
+    ov::Tensor tmask(ov::element::boolean, ov::Shape{2, 2});
+    for (size_t i = 0; i < tmask.get_size(); ++i) {
+        static_cast<uint8_t*>(tmask.data())[i] = static_cast<uint8_t>(i % 2);
+    }
+    ov::Tensor ttopk(ov::element::i64, ov::Shape{});
+    ov::Tensor tslots(ov::element::i64, ov::Shape{});
+    ttopk.data<int64_t>()[0] = 2;
+    tslots.data<int64_t>()[0] = 2;
+    req.set_input_tensor(0, tq);
+    req.set_input_tensor(1, tkr);
+    req.set_input_tensor(2, tkc);
+    req.set_input_tensor(3, tmask);
+    req.set_input_tensor(4, ttopk);
+    req.set_input_tensor(5, tslots);
+    req.infer();
+
+    const auto out = req.get_output_tensor();
+    ASSERT_EQ(out.get_element_type(), ov::element::boolean) << "the mask is boolean";
+    // [1, num_heads=2, Nq=4, Nk=Nk_ring(4)+Nk_cur(2)].
+    ASSERT_EQ(out.get_shape(), (ov::Shape{1, 2, 4, 6}));
+
+    // The expected mask is the reference semantics on this process's own host: the op's evaluate() (which pools, scores,
+    // softmaxes and keeps the top-k per (head, temporal block) of HW = 2 rows) over the very same tensors.
+    const auto* mask_bytes = static_cast<const uint8_t*>(out.data());
+    ov::Tensor expected(ov::element::boolean, out.get_shape());
+    const ov::TensorVector evaluate_in{ov::Tensor(tq),
+                                       ov::Tensor(tkr),
+                                       ov::Tensor(tkc),
+                                       ov::Tensor(tmask),
+                                       ov::Tensor(ttopk),
+                                       ov::Tensor(tslots)};
+    ov::TensorVector evaluate_out{expected};
+    ASSERT_TRUE(dbm->evaluate(evaluate_out, evaluate_in)) << "DraftBlockMask::evaluate() is the reference of this case";
+    ASSERT_EQ(expected.get_shape(), out.get_shape());
+    const auto* expected_bytes = static_cast<const uint8_t*>(expected.data());
+
+    // The reference value itself: the producer supplies every key block, the query / key windows differ block by block
+    // and no value ties another, so the top-k is well defined. A reference that silently dropped to all zeros (or all
+    // ones) would make the comparison below vacuous, so it is checked to hold both values here.
+    size_t ones = 0;
+    for (size_t i = 0; i < expected.get_size(); ++i) {
+        EXPECT_LE(static_cast<uint32_t>(expected_bytes[i]), 1u) << "reference byte " << i;
+        ones += expected_bytes[i] & 1u;
+    }
+    EXPECT_GT(ones, 0u) << "the reference mask sets no block";
+    EXPECT_LT(ones, expected.get_size()) << "the reference mask sets every block";
+
+    // Element by element, not a summary: a mask that lost one block compared with the reference is a failure.
+    for (size_t i = 0; i < out.get_size(); ++i) {
+        EXPECT_LE(static_cast<uint32_t>(mask_bytes[i]), 1u) << "index " << i;
+        EXPECT_EQ(mask_bytes[i], expected_bytes[i]) << "the device mask and the reference mask differ at index " << i;
+    }
 }

@@ -82,10 +82,10 @@ struct Geometry {
 Geometry get_geometry(const NodeView& view, const Config& c) {
     const auto& q = view.inputs.at(0);
     const auto& k = view.inputs.at(1);
-    OPENVINO_ASSERT(q.dims.size() == 4 && is_static_dim(q, 0) && is_static_dim(q, 2) && is_static_dim(q, 3),
+    OPENVINO_ASSERT(q.rank() == 4 && is_static_dim(q, 0) && is_static_dim(q, 2) && is_static_dim(q, 3),
                     view.provider_id,
                     ": requires a static batch/num_heads/head_size on query");
-    OPENVINO_ASSERT(k.dims.size() == 4 && is_static_dim(k, 2),
+    OPENVINO_ASSERT(k.rank() == 4 && is_static_dim(k, 2),
                     view.provider_id,
                     ": requires a static num_kv_heads on key");
     Geometry g;
@@ -220,13 +220,13 @@ StageSpec cache_write_stage(const NodeView& view, const Config& c, bool is_key) 
     const uint32_t cache_idx = is_key ? 1 : 2;
     const uint32_t updates_idx = is_key ? 3 : 4;
     const auto& cache = view.inputs.at(cache_idx);
-    OPENVINO_ASSERT(cache.dims.size() == 4 && is_static_dim(cache, 2) && is_static_dim(cache, 3),
+    OPENVINO_ASSERT(cache.rank() == 4 && is_static_dim(cache, 2) && is_static_dim(cache, 3),
                     view.provider_id,
                     ": cache write requires a static Hkv/E on key_cache/value_cache");
     const bool compressed = cache.type == ov::element::u8;
     const bool by_channel = compressed && is_key && c.key_cache_by_channel;
-    const int64_t num_kv_heads = cache.dims[2];
-    const int64_t head_size = logical_head_size(cache.dims[3], compressed, by_channel);
+    const int64_t num_kv_heads = cache.static_dim(2);
+    const int64_t head_size = logical_head_size(cache.static_dim(3), compressed, by_channel);
     if (!compressed) {
         OPENVINO_ASSERT((num_kv_heads * head_size) % 16 == 0,
                         view.provider_id,
@@ -311,7 +311,7 @@ bool is_static_lq(const NodeView& view) {
 }
 
 bool lq_is_one(const NodeView& view) {
-    return is_static_lq(view) && view.inputs.at(0).dims[1] == 1;
+    return is_static_lq(view) && view.inputs.at(0).static_dim(1) == 1;
 }
 
 // Single source: the op runs one prefill call or a split-KV decode of one query token. The stage list follows the
@@ -343,19 +343,6 @@ std::vector<StageSpec> single_source_stages(const Geometry& g, const Config& c, 
 
 }  // namespace
 
-// One implementation shared by the providers: the variant (source form, write-back) is the only difference.
-template <BsaVariant variant>
-std::string BlockSparseAttentionProviderImpl<variant>::provider_id() const {
-    switch (variant) {
-    case BsaVariant::SINGLE_SOURCE:
-        return "BlockSparseAttention@ve1";
-    case BsaVariant::DUAL_SOURCE:
-        return "DualSourceBlockSparseAttention@ve1";
-    default:
-        return "BlockSparseAttentionWithCacheWrite@ve1";
-    }
-}
-
 template <BsaVariant variant>
 std::string BlockSparseAttentionProviderImpl<variant>::content_hash() const {
     // Provider logic (every source of the library) and kernel sources: a change invalidates cached models that
@@ -381,13 +368,18 @@ bool BlockSparseAttentionProviderImpl<variant>::validate(const NodeView& view) c
     const auto& k = view.inputs[1];
     const auto& v = view.inputs[2];
     const auto& mask = view.inputs[c.mask_idx];
-    if (q.dims.size() != 4 || k.dims.size() != 4 || v.dims.size() != 4 || mask.dims.size() != 4) {
+    if (q.rank() != 4 || k.rank() != 4 || v.rank() != 4 || mask.rank() != 4) {
         return false;
     }
-    if (!is_static_dim(q, 0) || !is_static_dim(q, 2) || !is_static_dim(q, 3) || !is_static_dim(k, 2)) {
+    if (!is_static_dim(q, 0) || !is_static_dim(q, 2) || !is_static_dim(q, 3)) {
         return false;
     }
     const bool compressed = c.multisource && k.type == ov::element::u8;
+    // A dynamic Hkv is a device limit of the kernel that bakes NUM_KV_HEADS (both forms read it); the write-back form
+    // also bakes E, see the cache check below.
+    if (!c.multisource && !is_static_dim(k, 2)) {
+        return false;
+    }
     if (compressed && !c.write_to_cache) {
         return false;
     }
@@ -412,7 +404,13 @@ bool BlockSparseAttentionProviderImpl<variant>::validate(const NodeView& view) c
         if (wi.type != ov::element::i32 && wi.type != ov::element::i64) {
             return false;
         }
-        if (!compressed && is_static_dim(k, 3) && (k.dims[2] * k.dims[3]) % 16 != 0) {
+        // cache_write_stage() bakes Hkv (dim 2) and E (dim 3) of key_cache / value_cache into JIT defines and asserts
+        // they are static; the same requirement is reported as "unsupported" here instead of throwing in make_stages().
+        // The value cache shares the head size (checked just below), so its dim 2 / dim 3 pin both caches.
+        if (k.rank() != 4 || !is_static_dim(k, 2) || !is_static_dim(k, 3) || !is_static_dim(v, 2) || !is_static_dim(v, 3)) {
+            return false;
+        }
+        if (!compressed && (k.static_dim(2) * k.static_dim(3)) % 16 != 0) {
             return false;
         }
     }
@@ -426,15 +424,15 @@ bool BlockSparseAttentionProviderImpl<variant>::validate(const NodeView& view) c
     // throws, like the other device limits above (f16 only, block size 128/256).
     // BlockSparseAttentionGpu.BroadcastBlockMaskIsRejected pins the head case.
     if (!is_static_dim(mask, 0) || !is_static_dim(mask, 1) ||
-        (mask.dims[0] != 1 && mask.dims[0] != q.dims[0]) || mask.dims[1] != q.dims[2]) {
+        (mask.static_dim(0) != 1 && mask.static_dim(0) != q.static_dim(0)) || mask.static_dim(1) != q.static_dim(2)) {
         return false;
     }
     // A single CMFLA_HEAD_SIZE is used for Q/K/V and the output.
-    if (is_static_dim(v, 3) && q.dims[3] != v.dims[3] - (compressed ? kByTokenMetaWidth : 0)) {
+    if (is_static_dim(v, 3) && q.static_dim(3) != v.static_dim(3) - (compressed ? kByTokenMetaWidth : 0)) {
         return false;
     }
     // The decode kernel reads head_size in chunks of 16 without a boundary guard.
-    if (!c.multisource && q.dims[3] % 16 != 0) {
+    if (!c.multisource && q.static_dim(3) % 16 != 0) {
         return false;
     }
     return true;
@@ -446,14 +444,15 @@ std::vector<TensorDesc> BlockSparseAttentionProviderImpl<variant>::infer_outputs
     const auto& q = view.inputs.at(0);
     const auto& v = view.inputs.at(2);
     const bool compressed = c.multisource && view.inputs.at(1).type == ov::element::u8;
-    int64_t ev = v.dims.size() == 4 ? v.dims[3] : -1;
+    // The head size stays dynamic (-1) when the value is: infer_outputs() must not throw on a dynamic view, it
+    // propagates the shape it was given.
+    int64_t ev = v.rank() == 4 ? static_or_dynamic(v, 3) : -1;
     if (compressed && ev >= 0) {
         ev -= kByTokenMetaWidth;
     }
-    TensorDesc out;
-    out.type = q.type;
-    out.dims = {q.dims.at(0), q.dims.at(1), q.dims.at(2), ev};
-    return {out};
+    // Every extent is propagated as it came in: Lq is a dynamic dimension of the node, never a value to read here.
+    return {TensorDesc{q.type,
+                       {static_or_dynamic(q, 0), static_or_dynamic(q, 1), static_or_dynamic(q, 2), ev}}};
 }
 
 template <BsaVariant variant>

@@ -45,11 +45,12 @@ flowchart LR
 ## GPU plugin
 
 - `Plugin::get_config_for_device()` attaches a frozen `GpuExtensionRegistry`
-  (providers by op type / id, passes, content hash) to every
+  (providers keyed by `ov::DiscreteTypeInfo` — the operation type is the only
+  key —, passes, content hash) to every
   `ExecutionConfig` used for compile / import / query.
 - Every load of the library goes through `ov::Core::add_extension(path)`, which deduplicates by library handle, so the
   registry binds an extension once per `ov::Core`. Every extension is bound in isolation: one that fails, throws,
-  registers passes without a content hash, or registers a provider id or pass name that is already bound (two different
+  registers passes without a content hash, or registers an operation type or a pass name that is already bound (two different
   extensions, or two different copies of the library) is skipped and reported, while the healthy extensions stay usable;
   the error is reported by the compilations that need the extension.
 - Transformations: the passes registered through `GpuExtension::bind()` run at
@@ -73,11 +74,13 @@ flowchart LR
   `query_model` reports unsupported nodes. New shape inference is forced for
   such models.
 - `ocl_v2::ExternalImpl` builds one stage per `StageSpec` (OpenCL C or CM,
-  compiled as separate programs), calls `dispatch()` when shapes (or host-read
-  values) change, allocates `internal_buffers()` (shape dependent only, host
-  values are not available there) and follows `execution_order()`.
-- Export stores `provider_id`, `content_hash` and the stage count; import fails
-  (and Core recompiles) if the provider is missing or its hash changed.
+  compiled as separate programs), calls `dispatch()` when the shapes change and,
+  once any host input is declared, before every execution of every stage,
+  allocates `internal_buffers()` (shape dependent only, host values are not
+  available there) and follows `execution_order()`.
+- Export stores the name and version_id of the operation type (the only registry key, from which the provider identity
+  `"<name>@<version_id>"` is derived), `content_hash` and the stage count; import fails (and Core recompiles) if the provider is missing or its hash
+  changed.
 - Extension op types and provider ids are also reported in the execution-graph
   info of the compiled model (`graph.cpp`), not only in the blob.
 - Model cache compatibility, two independent mechanisms:
@@ -94,17 +97,13 @@ flowchart LR
     the same `runtime_requirements_version` with and without the passes, and the import does not compare it against
     anything (a stale pass set is excluded by the cache key, not detected on import).
 
-## Two OpenVINO releases from one source
+## One source per OpenVINO release
 
-The same `src/extension/` source is built once for master and once for the previous release (N-1), each time against the
-SDK of the release it is meant for (never one binary for two releases). The production sources carry no
-`#if OV_GPU_EXTENSION_SPI_VERSION` at all: the first released SPI already contains `ArgKind::INOUT` and
-`GpuExtension`, so the binder is written against exactly one SPI (`check_purity.py --no-version-ifs`, R9). The
-adaptation mechanism is executed, not documented, by the sample extension: the same
-`tests/mocks/sample/sample_extension.cpp` is compiled against the synthetic SPI 0 snapshot
-(`tests/mocks/sdk_synthetic_v0`) and checked by `ov_runtime_extension_prev_spi_tests` (no pass slot under SPI 0, an
-`INOUT` requirement fails fast in `validate()`). The real N-1 snapshot (`tests/mocks/sdk_prev`) stays empty until the
-first release branch is cut. The SONAME of the library follows the one of `libopenvino`.
+Each release branch carries its own `src/extension/` source and is built against the SDK of the release it is meant for:
+`master` for master OV, `extension/releases/<N>` for OV N and `extension/releases/<N-1>` for OV N-1. Every source of the
+tree, the tests included, is written against exactly one SPI: the SPI has no version macro and the code carries no
+version conditional (`check_purity.py`: R9). N-1 is a release branch of its own, so the tree keeps no simulation of an
+older SPI. The SONAME of the library follows the one of `libopenvino`.
 
 ## Lifetime
 

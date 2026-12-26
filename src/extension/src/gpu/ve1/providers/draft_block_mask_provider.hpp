@@ -18,7 +18,6 @@ namespace ov::op::extension::gpu {
  */
 class DraftBlockMaskProvider final : public ov::intel_gpu::ext::IGpuKernelProvider {
 public:
-    std::string provider_id() const override;
     std::string content_hash() const override;
     bool validate(const ov::intel_gpu::ext::NodeView& view) const override;
     std::vector<ov::intel_gpu::ext::TensorDesc> infer_outputs(const ov::intel_gpu::ext::NodeView& view) const override;

@@ -51,12 +51,18 @@ inline size_t cm_q_step(const ov::intel_gpu::ext::DeviceCaps& caps) {
 }
 
 inline bool is_static_dim(const ov::intel_gpu::ext::TensorDesc& t, size_t idx) {
-    return t.dims.size() > idx && t.dims[idx] >= 0;
+    return t.rank() > idx && !t.is_dynamic(idx);
+}
+
+/// Dimension value, -1 (dynamic) when the dimension is unknown or out of range: infer_outputs() propagates the shape it
+/// was given and must not throw on a dynamic view (a static_dim() call would).
+inline int64_t static_or_dynamic(const ov::intel_gpu::ext::TensorDesc& t, size_t idx) {
+    return is_static_dim(t, idx) ? t.static_dim(idx) : -1;
 }
 
 /// Dimension value, 0 when dynamic or out of range (mirrors the fork's "best effort" geometry).
 inline size_t dim_or_zero(const ov::intel_gpu::ext::TensorDesc& t, size_t idx) {
-    return is_static_dim(t, idx) ? static_cast<size_t>(t.dims[idx]) : 0;
+    return is_static_dim(t, idx) ? static_cast<size_t>(t.static_dim(idx)) : 0;
 }
 
 /// Reads an integer scalar (i32 / i64) host value.

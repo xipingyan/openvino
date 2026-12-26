@@ -44,13 +44,6 @@
 #include "openvino/core/type/element_type.hpp"
 #include "openvino/pass/manager.hpp"
 
-/**
- * @brief Version of this SPI (binder, providers, registries and the data description). Incremented by one with every
- * change of the SPI. A runtime extension that supports more than one OpenVINO release selects the code of an older SPI
- * with it (only in the thin adapter layer of the extension, never in operation, provider or pass code).
- */
-#define OV_GPU_EXTENSION_SPI_VERSION 1
-
 namespace ov::intel_gpu::ext {
 
 // ----------------------------------------------------------------------------------------------------------------
@@ -61,12 +54,26 @@ namespace ov::intel_gpu::ext {
 enum class GpuArch : uint32_t { UNKNOWN = 0, GEN9, GEN11, XE_LP, XE_HP, XE_HPG, XE_HPC, XE2, XE3, XE3P };
 
 /// @brief Tensor description. Tensors passed to kernels are always dense (no padding) in planar (bfyx-like) order.
+/// @details A dynamic dimension is only possible in NodeView at compile time. It is never read as a value: query it with
+/// is_dynamic(i), and read a dimension with static_dim(i) / element_count() only where it must be known.
 struct TensorDesc {
-    ov::element::Type type = ov::element::dynamic;
-    std::vector<int64_t> dims;  ///< -1 marks a dynamic dimension (only possible in NodeView at compile time)
+    TensorDesc() = default;
+    /// @brief A dimension of -1 is dynamic.
+    TensorDesc(ov::element::Type type, std::vector<int64_t> dims) : type(type), m_dims(std::move(dims)) {}
 
+    ov::element::Type type = ov::element::dynamic;
+
+    /// @brief Number of dimensions. The rank is always known (a model with dynamic rank is not supported).
+    size_t rank() const {
+        return m_dims.size();
+    }
+    /// @brief Whether dimension `i` is dynamic (unknown until run time).
+    bool is_dynamic(size_t i) const {
+        OPENVINO_ASSERT(i < m_dims.size(), "TensorDesc: dimension ", i, " is out of range for rank ", m_dims.size());
+        return m_dims[i] < 0;
+    }
     bool is_static() const {
-        for (auto d : dims) {
+        for (auto d : m_dims) {
             if (d < 0) {
                 return false;
             }
@@ -76,16 +83,20 @@ struct TensorDesc {
     /// @brief A dimension that must be known where it is read (e.g. a JIT define in make_stages()).
     /// Throws for a dynamic or out-of-range dimension instead of yielding a placeholder.
     int64_t static_dim(size_t i) const {
-        OPENVINO_ASSERT(i < dims.size() && dims[i] >= 0, "TensorDesc: dimension ", i, " is not static");
-        return dims[i];
+        OPENVINO_ASSERT(i < m_dims.size() && m_dims[i] >= 0, "TensorDesc: dimension ", i, " is not static");
+        return m_dims[i];
     }
+    /// @brief Number of elements. Throws for a dynamic dimension instead of yielding a placeholder.
     size_t element_count() const {
         size_t n = 1;
-        for (auto d : dims) {
-            n *= static_cast<size_t>(d < 0 ? 0 : d);
+        for (size_t i = 0; i < m_dims.size(); i++) {
+            n *= static_cast<size_t>(static_dim(i));
         }
         return n;
     }
+
+private:
+    std::vector<int64_t> m_dims;  ///< -1 marks a dynamic dimension (only possible in NodeView at compile time)
 };
 
 /// @brief Device capabilities relevant for kernel selection.
@@ -176,13 +187,6 @@ struct RuntimeView : NodeView {
 /// @details INPUT arguments are read only: a kernel must not write them. INOUT is an input that the kernel also writes
 /// in place (for example a KV cache updated by the operation). Only an argument declared INOUT may be written.
 enum class ArgKind : uint8_t { INPUT = 0, OUTPUT = 1, INTERNAL = 2, SCALAR = 3, INOUT = 4 };
-
-/// @brief An output that shares the memory of an input: the plugin binds both to the same buffer (see
-/// IGpuKernelProvider::output_aliases()).
-struct OutputAlias {
-    uint32_t output_index = 0;
-    uint32_t input_index = 0;
-};
 
 /// @brief Kernel argument binding. `index` is the input / output / internal buffer / scalar index.
 struct ArgBinding {
@@ -277,9 +281,6 @@ class IGpuKernelProvider {
 public:
     virtual ~IGpuKernelProvider() = default;
 
-    /// @brief Stable provider id, e.g. "ExtScaleAdd@ve1". Stored in exported compiled models.
-    virtual std::string provider_id() const = 0;
-
     /// @brief Hash of kernel sources and provider logic. A mismatch invalidates cached compiled models that contain
     /// the operation (it is stored in exported blobs and checked on import). The logic of the passes of the same
     /// extension is covered by GpuExtension::content_hash() and is not part of this hash.
@@ -290,10 +291,12 @@ public:
 
     /// @brief Output descriptors computed from input descriptors (must not depend on input values).
     /// `view.outputs` is empty; `view.provider_id`, `view.attrs`, `view.inputs` and `view.device` are valid. Dynamic
-    /// input dimensions are reported as -1.
+    /// input dimensions are dynamic (query with is_dynamic(i)).
     virtual std::vector<TensorDesc> infer_outputs(const NodeView& view) const = 0;
 
     /// @brief Inputs whose values must be copied to the host before each execution (small tensors only).
+    /// @note Declaring any host input makes dispatch() run on every execution (for every stage), not only when the
+    /// shapes change.
     /// @note Cost: the plugin waits for the producers of these inputs (the event of the producer on an out-of-order
     /// queue; on an in-order queue the queue is drained unless the copy is already blocking) and performs a
     /// device -> host transfer before every execution, so the stream is synchronized once per execution. Keep the list
@@ -314,20 +317,8 @@ public:
         return {};
     }
 
-    /// @brief Zero-copy sharing happens only for `ReadValue -> Op -> Assign` (static shapes); otherwise the plugin
-    /// copies the input into the output before the kernels run.
-    /// @details Scope: this method ONLY serves the `ReadValue -> Op -> Assign` pattern, where the plugin can prove that
-    /// the producer state buffer is exclusively owned by the op for this execution and writes the result back through
-    /// the matching `Assign`. It CANNOT replace ArgKind::INOUT: an alias is a hint for an output, it does not declare an
-    /// input the kernel writes in place (KV cache, in-place transpose), so it does not lift the `inout_inputs()` /
-    /// `ArgKind::INOUT` obligation nor its validation. An input a kernel writes must still be declared in
-    /// `inout_inputs()` and bound as ArgKind::INOUT, or the plugin is free to bind it to a copy and the write is lost.
-    virtual std::vector<OutputAlias> output_aliases(const NodeView& /*view*/) const {
-        return {};
-    }
-
     /// @brief Kernels of the implementation for this node instance.
-    /// @details For a node with dynamic dimensions (-1 in `view`) the plugin builds the stages once and reuses them
+    /// @details For a node with dynamic dimensions (see is_dynamic(i)) the plugin builds the stages once and reuses them
     /// for every later shape. Sources, defines, build options and argument lists must therefore not depend on a
     /// dynamic dimension: pass such extents as scalars from dispatch(). A provider that cannot do so must return
     /// false from validate() for that view.
@@ -348,11 +339,6 @@ public:
 
     /// @brief Dispatch parameters for one stage.
     virtual void dispatch(uint32_t stage_idx, const RuntimeView& view, DispatchSpec& out) const = 0;
-
-    /// @brief If true, dispatch() is called on every execution, not only when shapes change.
-    virtual bool dispatch_depends_on_values(const NodeView& view) const {
-        return !host_read_inputs(view).empty();
-    }
 };
 
 /// @brief Registry the plugin passes to IGpuExtensionRegistry (via GpuExtension::bind()).
@@ -366,8 +352,8 @@ public:
     ///       an extension operation with a plugin pass (IGpuPassRegistry).
     /// @param op_type Operation type implemented by the provider
     /// @param provider Kernel provider, must not be null
-    /// @param error Set to the concrete conflict (operation type or provider id already registered) on failure
-    /// @return false if the provider is null or the operation type / provider id is already registered in this batch
+    /// @param error Set to the concrete conflict (operation type already registered) on failure
+    /// @return false if the provider is null or the operation type is already registered in this batch
     virtual bool register_provider(const ov::DiscreteTypeInfo& op_type,
                                    std::shared_ptr<const IGpuKernelProvider> provider,
                                    std::string& error) = 0;
@@ -383,11 +369,7 @@ enum class GpuPassStage : uint32_t {
 };
 
 /// @brief Read-only device / compilation context passed to pass callbacks.
-/// @details `struct_size` and `version` guard append-only evolution: a future field is appended after `device` and the
-/// reader checks `struct_size` before reading past the version it knows.
 struct GpuPassContext {
-    uint32_t struct_size = sizeof(GpuPassContext);
-    uint32_t version = 1;
     ov::element::Type inference_precision = ov::element::dynamic;
     DeviceCaps device;
 };
