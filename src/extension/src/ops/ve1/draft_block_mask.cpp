@@ -27,6 +27,24 @@ DraftBlockMask::DraftBlockMask(const Output<Node>& q_windows,
     : Op({q_windows, k_ring_windows, k_cur_windows, local_mask, topk, valid_slots}),
       m_num_heads(num_heads),
       m_num_slots(num_slots),
+    m_k_ring_layout(k_ring_layout) {
+    constructor_validate_and_infer_types();
+}
+
+// LEGACY WORKAROUND: the ignored legacy `seqlen` input is only carried, never read (not even validated).
+DraftBlockMask::DraftBlockMask(const Output<Node>& q_windows,
+                               const Output<Node>& k_ring_windows,
+                               const Output<Node>& k_cur_windows,
+                               const Output<Node>& local_mask,
+                               const Output<Node>& topk,
+                               const Output<Node>& valid_slots,
+                               const Output<Node>& seqlen,
+                               int64_t num_heads,
+                               int64_t num_slots,
+                               const std::string& k_ring_layout)
+    : Op({q_windows, k_ring_windows, k_cur_windows, local_mask, topk, valid_slots, seqlen}),
+      m_num_heads(num_heads),
+      m_num_slots(num_slots),
       m_k_ring_layout(k_ring_layout) {
     constructor_validate_and_infer_types();
 }
@@ -34,10 +52,11 @@ DraftBlockMask::DraftBlockMask(const Output<Node>& q_windows,
 void DraftBlockMask::validate_and_infer_types() {
     OV_OP_SCOPE(DraftBlockMask_validate_and_infer_types);
 
+    // LEGACY WORKAROUND: a node upgraded from a 7-port legacy IR has the extra, ignored `seqlen` input (kLegacyInputs).
     NODE_VALIDATION_CHECK(this,
-                          get_input_size() == kInputs,
+                          get_input_size() == kInputs || get_input_size() == kLegacyInputs,
                           "DraftBlockMask expects 6 inputs (q_windows, k_ring_windows, k_cur_windows, local_mask, "
-                          "topk, valid_slots), but it has ",
+                          "topk, valid_slots) -- or 7 with the ignored legacy seqlen input -- but it has ",
                           get_input_size());
     NODE_VALIDATION_CHECK(this, m_num_heads > 0, "num_heads must be positive, got: ", m_num_heads);
     NODE_VALIDATION_CHECK(this, m_num_slots > 0, "num_slots must be positive, got: ", m_num_slots);
@@ -127,7 +146,20 @@ bool DraftBlockMask::visit_attributes(AttributeVisitor& visitor) {
 
 std::shared_ptr<ov::Node> DraftBlockMask::clone_with_new_inputs(const ov::OutputVector& new_args) const {
     OV_OP_SCOPE(DraftBlockMask_clone_with_new_inputs);
+    // LEGACY WORKAROUND: a 6- or 7-input node is cloned as it is (the legacy `seqlen` input is carried over).
     check_new_args_count(this, new_args);
+    if (new_args.size() == kLegacyInputs) {
+        return std::make_shared<DraftBlockMask>(new_args.at(Q_WINDOWS),
+                                                new_args.at(K_RING),
+                                                new_args.at(K_CUR),
+                                                new_args.at(LOCAL_MASK),
+                                                new_args.at(TOPK),
+                                                new_args.at(VALID_SLOTS),
+                                                new_args.at(kLegacyInputs - 1),
+                                                m_num_heads,
+                                                m_num_slots,
+                                                m_k_ring_layout);
+    }
     return std::make_shared<DraftBlockMask>(new_args.at(Q_WINDOWS),
                                             new_args.at(K_RING),
                                             new_args.at(K_CUR),
@@ -209,7 +241,8 @@ void evaluate_draft_block_mask(const ov::TensorVector& inputs,
 
 bool DraftBlockMask::evaluate(ov::TensorVector& outputs, const ov::TensorVector& inputs) const {
     OV_OP_SCOPE(DraftBlockMask_evaluate);
-    OPENVINO_ASSERT(inputs.size() == kInputs && outputs.size() == 1,
+    // LEGACY WORKAROUND: inputs beyond kInputs (the ignored legacy `seqlen`) are never read.
+    OPENVINO_ASSERT((inputs.size() == kInputs || inputs.size() == kLegacyInputs) && outputs.size() == 1,
                     "DraftBlockMask::evaluate: unexpected input count");
 
     const auto& q_shape = inputs[Q_WINDOWS].get_shape();  // [Nq, block_s, D]

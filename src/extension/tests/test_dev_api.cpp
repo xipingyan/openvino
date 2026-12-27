@@ -285,6 +285,16 @@ TEST(RuntimeExtensionDevApi, DraftBlockMaskHasAFixedSixInputContract) {
     EXPECT_EQ(clone->get_num_slots(), 2);
     EXPECT_EQ(clone->get_k_ring_layout(), "uncompressed");
     EXPECT_THROW(op->clone_with_new_inputs({q, k_ring, k_cur, mask, topk}), ov::Exception);
+
+    // LEGACY WORKAROUND: an upgraded legacy node carries one extra, ignored input (`seqlen`).
+    auto legacy_op = std::make_shared<DraftBlockMask>(
+        q, k_ring, k_cur, mask, topk, valid_slots, topk, 2, 2);
+    EXPECT_EQ(legacy_op->get_input_size(), DraftBlockMask::kLegacyInputs);
+    EXPECT_EQ(legacy_op->get_output_partial_shape(0), (ov::PartialShape{1, 2, 4, 6}));
+    auto legacy_clone = legacy_op->clone_with_new_inputs(legacy_op->input_values());
+    EXPECT_EQ(legacy_clone->get_input_size(), DraftBlockMask::kLegacyInputs);
+    EXPECT_EQ(legacy_clone->get_output_partial_shape(0), (ov::PartialShape{1, 2, 4, 6}));
+    EXPECT_THROW(op->clone_with_new_inputs({q, k_ring, k_cur, mask, topk, valid_slots, topk, topk}), ov::Exception);
 }
 
 // RTTI across the shared library boundary: the typeinfo of the class is exported, so casts work in both directions.

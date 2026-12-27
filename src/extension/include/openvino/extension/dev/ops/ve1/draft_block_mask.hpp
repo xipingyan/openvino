@@ -29,7 +29,7 @@ namespace ov::op::extension::ve1 {
 /// The mask is computed once (the windows carry no batch axis), so the output has a batch dimension of 1; its
 /// consumer (`BlockSparseAttention` and the other attention ops) broadcasts a mask of batch 1 across its own batch.
 ///
-/// Inputs (fixed arity of 6, in order):
+/// Inputs (fixed arity of 6, in order; an upgraded legacy node also carries an ignored 7th input, see kLegacyInputs):
 ///   0 q_windows     [Nq, block_s, D], floating-point
 ///   1 k_ring_windows  the persistent K history; its layout is given by the `k_ring_layout` attribute:
 ///                   "uncompressed": [Nk_ring, block_s, D], same floating-point type as q_windows;
@@ -60,6 +60,11 @@ public:
     /// \brief Number of inputs.
     static constexpr size_t kInputs = 6;
 
+    // LEGACY WORKAROUND: number of inputs of a node upgraded from a 7-port legacy IR: kInputs plus an ignored `seqlen`
+    // at index 6 that only create_from_legacy() attaches and no kernel reads. Remove it (with the 6-or-7 acceptance) once
+    // the legacy IRs are re-exported.
+    static constexpr size_t kLegacyInputs = 7;
+
     /// \brief Values of the `k_ring_layout` attribute.
     static constexpr const char* kLayoutUncompressed = "uncompressed";
     static constexpr const char* kLayoutU8ByToken = "u8_by_token";
@@ -85,16 +90,29 @@ public:
                    int64_t num_slots,
                    const std::string& k_ring_layout = kLayoutUncompressed);
 
+    // LEGACY WORKAROUND: the same node with the ignored legacy `seqlen` input at index 6 (kLegacyInputs).
+    DraftBlockMask(const Output<Node>& q_windows,
+                   const Output<Node>& k_ring_windows,
+                   const Output<Node>& k_cur_windows,
+                   const Output<Node>& local_mask,
+                   const Output<Node>& topk,
+                   const Output<Node>& valid_slots,
+                   const Output<Node>& seqlen,
+                   int64_t num_heads,
+                   int64_t num_slots,
+                   const std::string& k_ring_layout = kLayoutUncompressed);
+
     void validate_and_infer_types() override;
     bool visit_attributes(AttributeVisitor& visitor) override;
     std::shared_ptr<ov::Node> clone_with_new_inputs(const ov::OutputVector& new_args) const override;
 
     /// \brief Creates the canonical ve1 node from a legacy ("extension" version) IR node.
     /// @details See src/ops/legacy_upgrade.hpp. The legacy variant was selected by the input count; this builds the
-    ///          fixed-arity node (dropping the legacy `seqlen` input), sets every attribute explicitly and returns
-    ///          exactly one output, like the legacy op. The 4-, 6- and 7-input forms are dual source; the 5-input
-    ///          single-source form is only a temporary bridge for pre-ve1 FlashVSR IRs: its windowed k becomes
-    ///          `k_cur` and the ring is an empty Constant [0, block_s, D] of the query type.
+    ///          node, sets every attribute explicitly and returns exactly one output, like the legacy op. The 4-, 6-
+    ///          and 7-input forms are dual source; the 5-input single-source form is only a temporary bridge for
+    ///          pre-ve1 FlashVSR IRs: its windowed k becomes `k_cur` and the ring is an empty Constant [0, block_s, D]
+    ///          of the query type. The legacy `seqlen` input is kept as an ignored 7th input so that a 7-port legacy
+    ///          layer reads back (LEGACY WORKAROUND: kLegacyInputs).
     static ov::OutputVector create_from_legacy(const ov::OutputVector& inputs, ov::AttributeVisitor& visitor);
 
     bool has_evaluate() const override;

@@ -1063,11 +1063,33 @@ TEST(DraftBlockMaskProviderLogic, AcceptsTheFixedSixInputForm) {
     EXPECT_TRUE(provider.validate(make_dbm_view(4)));
 }
 
-// There is no 3/4/5/7-input form: the arity is exactly 6.
+// There is no 3/4/5/8-input form: the arity is 6, plus the ignored `seqlen` of an upgraded legacy node (7).
 TEST(DraftBlockMaskProviderLogic, RejectsAnyOtherArity) {
     DraftBlockMaskProvider provider;
-    for (const size_t n : {3u, 4u, 5u, 7u, 8u}) {
+    for (const size_t n : {3u, 4u, 5u, 8u}) {
         EXPECT_FALSE(provider.validate(make_dbm_view(2, "uncompressed", n))) << n << " inputs";
+    }
+}
+
+// LEGACY WORKAROUND: a node upgraded from a 7-port legacy IR carries an extra input that nothing reads: it is accepted
+// and no stage binds it.
+TEST(DraftBlockMaskProviderLogic, LegacyExtraInputIsAcceptedAndUnbound) {
+    DraftBlockMaskProvider provider;
+    for (const char* layout : {"uncompressed", "u8_by_token", "u8_by_channel"}) {
+        const auto view = make_dbm_view(2, layout, ov::op::extension::ve1::DraftBlockMask::kLegacyInputs);
+        ASSERT_TRUE(provider.validate(view)) << layout;
+        const auto six = provider.make_stages(make_dbm_view(2, layout));
+        for (const auto& stage : provider.make_stages(view)) {
+            for (const auto& arg : stage.args) {
+                EXPECT_FALSE(arg.kind == ArgKind::INPUT &&
+                             arg.index >= ov::op::extension::ve1::DraftBlockMask::kInputs)
+                    << layout << " " << stage.name << " argument " << arg.index;
+            }
+        }
+        ASSERT_EQ(six.size(), 5u);
+        for (size_t i = 0; i < six.size(); ++i) {
+            EXPECT_EQ(six[i].args.size(), provider.make_stages(view)[i].args.size()) << layout << " stage " << i;
+        }
     }
 }
 

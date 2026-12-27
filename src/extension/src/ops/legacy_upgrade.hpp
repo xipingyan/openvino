@@ -19,8 +19,8 @@
 //
 //   * the legacy op is created as the canonical `ve1` node -- `ve1::BlockSparseAttention` /
 //     `ve1::DualSourceBlockSparseAttention` / `ve1::BlockSparseAttentionWithCacheWrite` (a missing `scale` is
-//     synthesized as `1/sqrt(E)`), and `ve1::DraftBlockMask` (the legacy `seqlen` input is dropped; a missing
-//     `topk` / `valid_slots` is synthesized from the legacy attributes);
+//     synthesized as `1/sqrt(E)`), and `ve1::DraftBlockMask` (the legacy `seqlen` input is dropped, except in the
+//     7-input form, LEGACY WORKAROUND: kLegacyInputs; a missing `topk` / `valid_slots` is synthesized from the legacy attributes);
 //   * the new mode attributes are set explicitly here, never required from the old XML;
 //   * strictly one node per legacy node with the same number of outputs in the same order (the
 //     deserializer connects the edges by `output(i)`).

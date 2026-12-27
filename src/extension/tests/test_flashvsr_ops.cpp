@@ -701,11 +701,11 @@ TEST(DraftBlockMaskOp, RuntimeTopkAndValidSlots) {
                                                P(element::i64, PartialShape::dynamic()),
                                                2,
                                                1);
-    EXPECT_EQ(op->get_input_size(), 6u);
+    EXPECT_EQ(op->get_input_size(), DraftBlockMask::kInputs);
     EXPECT_EQ(op->get_output_partial_shape(0), (PartialShape{1, 2, Dimension::dynamic(), Dimension::dynamic()}));
     auto cloned = ov::as_type_ptr<DraftBlockMask>(op->clone_with_new_inputs(op->input_values()));
     ASSERT_NE(cloned, nullptr);
-    EXPECT_EQ(cloned->get_input_size(), 6u);
+    EXPECT_EQ(cloned->get_input_size(), DraftBlockMask::kInputs);
     EXPECT_EQ(cloned->get_num_heads(), 2);
     EXPECT_EQ(cloned->get_num_slots(), 1);
     EXPECT_EQ(cloned->get_k_ring_layout(), DraftBlockMask::kLayoutUncompressed);
@@ -872,12 +872,12 @@ TEST(DraftBlockMaskOp, MultiSourceInt8ValidSlots) {
                                                12,
                                                3,
                                                DraftBlockMask::kLayoutU8ByChannel);
-    EXPECT_EQ(op->get_input_size(), 6u);
+    EXPECT_EQ(op->get_input_size(), DraftBlockMask::kInputs);
     EXPECT_TRUE(op->is_k_ring_compressed());
     EXPECT_EQ(op->get_output_partial_shape(0), (PartialShape{1, 12, -1, -1}));
     auto cloned = ov::as_type_ptr<DraftBlockMask>(op->clone_with_new_inputs(op->input_values()));
     ASSERT_NE(cloned, nullptr);
-    EXPECT_EQ(cloned->get_input_size(), 6u);
+    EXPECT_EQ(cloned->get_input_size(), DraftBlockMask::kInputs);
     EXPECT_EQ(cloned->get_num_slots(), 3);
     EXPECT_EQ(cloned->get_num_heads(), 12);
     EXPECT_EQ(cloned->get_k_ring_layout(), "u8_by_channel");
@@ -1724,12 +1724,13 @@ TEST(FlashVsrOpsIr, LegacyBlockSparseAttentionRejectsInconsistentForms) {
 }
 
 // Legacy DraftBlockMask read from a real version="extension" IR. The legacy 6-input form is
-// [q, k_ring, k_cur, local_mask, seqlen, topk]; the ve1 node drops `seqlen`, so it has 6 inputs again with the legacy
-// `topk` at input 4 and a synthesized valid_slots Constant at input 5. The XML is obtained by renaming the version of
-// a canonical 6-port IR (the legacy `num_heads` attribute is shared; `num_slots` / `k_ring_layout` are ignored or
-// derived by the legacy reader), so its 6 `<input><port>` entries map onto the 6 ports of the new node.
-// NOTE: a legacy layer with 7 input ports (old valid_slots form) cannot be expressed this way: the IR deserializer
-// indexes the XML ports against the new, shorter node; that form is covered through create_from_legacy() below.
+// [q, k_ring, k_cur, local_mask, seqlen, topk]; the ve1 node has 6 inputs with the legacy `topk` at input 4 and a
+// synthesized valid_slots Constant at input 5 (this form does not keep the legacy `seqlen` at all). The XML is obtained
+// by renaming the version of a canonical 6-port IR (the legacy `num_heads` attribute is shared; `num_slots` /
+// `k_ring_layout` are ignored or derived by the legacy reader), so its 6 `<input><port>` entries map onto the 6 ports of
+// the new node.
+// The 7-port legacy form (valid_slots form) is read from a real IR too: the upgraded node keeps an ignored 7th input
+// (`seqlen`), see the LEGACY WORKAROUND in the op header (LegacyDraftBlockMask7PortXmlIsReadBack below).
 TEST(FlashVsrOpsIr, LegacyDraftBlockMask6InputXmlDropsSeqlen) {
     ov::Core core;
     core.add_extension(extension_library());
@@ -1750,6 +1751,94 @@ TEST(FlashVsrOpsIr, LegacyDraftBlockMask6InputXmlDropsSeqlen) {
     EXPECT_EQ(dbm->clone_with_new_inputs(dbm->input_values())->get_input_size(), DraftBlockMask::kInputs);
 }
 
+// LEGACY WORKAROUND: the real dit.xml legacy layer has 7 ports [q, k_ring, k_cur, local_mask, seqlen, topk,
+// valid_slots]. The upgraded ve1 node keeps `seqlen` as an ignored 7th input, so the IR reader can address every XML
+// port (`node->input(i)` per <port>; without it the read fails with "node index is out of range"). The upgraded model is
+// re-serialized with all 7 ports and read back.
+TEST(FlashVsrOpsIr, LegacyDraftBlockMask7PortXmlIsReadBack) {
+    ov::Core core;
+    core.add_extension(extension_library());
+    auto q = P(element::f16, {-1, 128, 1536});
+    auto k_ring = P(element::u8, {1, -1, 12, 160});
+    auto k_cur = P(element::f16, {-1, 128, 1536});
+    auto mask = P(element::u8, {-1, -1});
+    auto seqlen = P(element::i64, {1});
+    auto topk = P(element::i64, {1});
+    auto valid = P(element::i64, {1});
+    seqlen->set_friendly_name("seqlen");
+    topk->set_friendly_name("topk");
+    valid->set_friendly_name("valid_slots");
+    auto dbm = std::make_shared<DraftBlockMask>(q, k_ring, k_cur, mask, topk, valid, 12, 3,
+                                                DraftBlockMask::kLayoutU8ByChannel);
+    auto model_in = std::make_shared<ov::Model>(ov::OutputVector{dbm},
+                                                ov::ParameterVector{q, k_ring, k_cur, mask, seqlen, topk, valid});
+    auto legacy = to_legacy_version(serialize(model_in), "DraftBlockMask", "DraftBlockMask");
+
+    // The serialized ve1 layer has the 6 ports [q, k_ring, k_cur, local_mask, topk, valid_slots]; the unused `seqlen` is
+    // parameter layer 4. Both edits below replace one whole block, so no offset has to survive an insertion.
+    const auto k_layer = legacy.xml.find("type=\"DraftBlockMask\" version=\"extension\"");
+    ASSERT_NE(k_layer, std::string::npos);
+    // 0. The legacy layer carried `key_cache_by_channel` instead of `k_ring_layout`; the ve1 attribute is dropped by the
+    //    reader anyway, so it is replaced here by the legacy one (which is what selects u8_by_channel below).
+    auto data_end = legacy.xml.find("/>", legacy.xml.find("<data", k_layer));
+    ASSERT_NE(data_end, std::string::npos);
+    legacy.xml.insert(data_end, " key_cache_by_channel=\"true\"");
+    // 1. The ports from local_mask (3) on: [seqlen, topk, valid_slots] join them as 4, 5, 6.
+    const auto k_port3 = legacy.xml.find("<port id=\"3\"", legacy.xml.find("<input>", k_layer));
+    const auto k_input_end = legacy.xml.find("</input>", k_port3);
+    ASSERT_LT(k_port3, k_input_end);
+    legacy.xml.replace(k_port3,
+                       k_input_end - k_port3,
+                       "<port id=\"3\" precision=\"U8\">\n\t\t\t\t\t<dim>-1</dim>\n\t\t\t\t\t<dim>-1</dim>\n\t\t\t\t</port>"
+                       "\n\t\t\t\t<port id=\"4\" precision=\"I64\">\n\t\t\t\t\t<dim>1</dim>\n\t\t\t\t</port>"
+                       "\n\t\t\t\t<port id=\"5\" precision=\"I64\">\n\t\t\t\t\t<dim>1</dim>\n\t\t\t\t</port>"
+                       "\n\t\t\t\t<port id=\"6\" precision=\"I64\">\n\t\t\t\t\t<dim>1</dim>\n\t\t\t\t</port>");
+    // 2. The edges into the layer, in the legacy port order: [q, k_ring, k_cur, local_mask, seqlen, topk, valid_slots]
+    //    = layers [0, 1, 2, 3, 4, 5, 6] (local_mask is parameter layer 3, `seqlen` layer 4).
+    const auto k_edges = legacy.xml.find("<edges>");
+    ASSERT_NE(k_edges, std::string::npos);
+    const auto k_edges_end = legacy.xml.find("</edges>", k_edges);
+    ASSERT_NE(k_edges_end, std::string::npos);
+    std::string edges;
+    for (const auto& [from_layer, to_port] :
+         {std::pair<const char*, int>{"0", 0}, {"1", 1}, {"2", 2}, {"3", 3}, {"4", 4}, {"5", 5}, {"6", 6}}) {
+        edges += std::string("\n\t\t<edge from-layer=\"") + from_layer + "\" from-port=\"0\" to-layer=\"7\" to-port=\"" +
+                 std::to_string(to_port) + "\" />";
+    }
+    // The edges out of the layer (into Result) are kept verbatim.
+    for (auto it = legacy.xml.find("<edge from-layer=\"7\"", k_edges); it < k_edges_end;
+         it = legacy.xml.find("<edge from-layer=\"7\"", it + 1)) {
+        const auto close = legacy.xml.find("/>", it);
+        edges += "\n\t\t" + legacy.xml.substr(it, close + 2 - it);
+    }
+    legacy.xml.replace(k_edges, k_edges_end - k_edges + std::strlen("</edges>"), "<edges>" + edges + "\n\t</edges>");
+
+    ASSERT_NO_FATAL_FAILURE(expect_legacy_upgrade(core, legacy.xml, legacy.weights(), "DraftBlockMask", 7u));
+
+    auto model = core.read_model(legacy.xml, legacy.weights());
+    auto upgraded = find_op<DraftBlockMask>(model);
+    ASSERT_NE(upgraded, nullptr);
+    // The canonical indices are kept: topk / valid_slots are what the legacy 6th / 7th ports feed, and input 6 is the
+    // ignored `seqlen` the upgrade carries for the reader.
+    EXPECT_EQ(upgraded->get_input_size(), DraftBlockMask::kLegacyInputs);
+    const auto source = [&](size_t i) {
+        return upgraded->input_value(i).get_node()->get_friendly_name();
+    };
+    EXPECT_EQ(source(DraftBlockMask::TOPK), "topk");
+    EXPECT_EQ(source(DraftBlockMask::VALID_SLOTS), "valid_slots");
+    EXPECT_EQ(source(DraftBlockMask::kLegacyInputs - 1), "seqlen");
+    EXPECT_EQ(upgraded->get_num_heads(), 12);
+    EXPECT_EQ(upgraded->get_num_slots(), 3);
+    EXPECT_EQ(upgraded->get_k_ring_layout(), DraftBlockMask::kLayoutU8ByChannel);
+    EXPECT_FALSE(upgraded->has_evaluate());
+
+    // The upgraded model re-serializes the 7-port node and reads it back as itself.
+    const auto resaved = serialize(model);
+    auto replayed = find_op<DraftBlockMask>(core.read_model(resaved.xml, resaved.weights()));
+    ASSERT_NE(replayed, nullptr);
+    EXPECT_EQ(replayed->get_input_size(), DraftBlockMask::kLegacyInputs);
+    EXPECT_EQ(replayed->get_k_ring_layout(), DraftBlockMask::kLayoutU8ByChannel);
+}
 namespace {
 
 ov::OutputVector legacy_dbm_from(const ov::OutputVector& inputs, bool key_cache_by_channel = false, int64_t topk = 3) {
@@ -1764,8 +1853,8 @@ ov::OutputVector legacy_dbm_from(const ov::OutputVector& inputs, bool key_cache_
 
 }  // namespace
 
-// Legacy 6-input form (runtime seqlen + topk): `seqlen` is dropped, topk is kept, valid_slots is synthesized as
-// Constant(i32 1) with a single slot.
+// Legacy 6-input form (runtime seqlen + topk): topk is kept, valid_slots is synthesized as Constant(i32 1) with a single
+// slot; this form does not keep the `seqlen` input at all (only the 7-input form does, see kLegacyInputs).
 TEST(FlashVsrOpsIr, LegacyDraftBlockMask6InputDropsSeqlen) {
     auto q = P(element::f16, PartialShape::dynamic(3));
     auto kr = P(element::f16, PartialShape::dynamic(3));
@@ -1783,7 +1872,7 @@ TEST(FlashVsrOpsIr, LegacyDraftBlockMask6InputDropsSeqlen) {
     EXPECT_EQ(dbm->input_value(DraftBlockMask::K_RING).get_node_shared_ptr(), kr);
     EXPECT_EQ(dbm->input_value(DraftBlockMask::K_CUR).get_node_shared_ptr(), kcur);
     EXPECT_EQ(dbm->input_value(DraftBlockMask::LOCAL_MASK).get_node_shared_ptr(), mask);
-    // The old topk (input 5) moves to input 4; the seqlen parameter is not consumed any more.
+    // The old topk (input 5) moves to input 4; the seqlen parameter is not consumed (only the 7-input form keeps it).
     EXPECT_EQ(dbm->input_value(DraftBlockMask::TOPK).get_node_shared_ptr(), topk_param);
     EXPECT_TRUE(seqlen_param->output(0).get_target_inputs().empty());
     const auto valid = ov::as_type_ptr<ov::op::v0::Constant>(
@@ -1795,6 +1884,8 @@ TEST(FlashVsrOpsIr, LegacyDraftBlockMask6InputDropsSeqlen) {
     EXPECT_EQ(dbm->get_num_heads(), 2);
     EXPECT_EQ(dbm->get_k_ring_layout(), DraftBlockMask::kLayoutUncompressed);
     EXPECT_EQ(dbm->get_output_size(), 1u);
+    // LEGACY WORKAROUND: only the 7-input form keeps the extra input; a 6-input legacy form still upgrades to 6.
+    EXPECT_EQ(dbm->get_input_size(), 6u);
 }
 
 // Legacy 4-input form (attribute topk): topk becomes an i32 Constant, valid_slots the Constant 1 (num_slots = 1).
@@ -1833,9 +1924,11 @@ TEST(FlashVsrOpsIr, LegacyDraftBlockMask7InputKeepsValidSlotsAndLayout) {
         const auto outputs = legacy_dbm_from({q, kr, kcur, mask, seqlen_param, topk_param, valid_param});
         auto dbm = ov::as_type_ptr<DraftBlockMask>(outputs.at(0).get_node_shared_ptr());
         ASSERT_NE(dbm, nullptr);
-        ASSERT_EQ(dbm->get_input_size(), DraftBlockMask::kInputs);
+        // LEGACY WORKAROUND: the 7-input form keeps `seqlen` as an ignored 7th input (kLegacyInputs).
+        ASSERT_EQ(dbm->get_input_size(), DraftBlockMask::kLegacyInputs);
         EXPECT_EQ(dbm->input_value(DraftBlockMask::TOPK).get_node_shared_ptr(), topk_param);
         EXPECT_EQ(dbm->input_value(DraftBlockMask::VALID_SLOTS).get_node_shared_ptr(), valid_param);
+        EXPECT_EQ(dbm->input_value(6).get_node_shared_ptr(), seqlen_param);
         EXPECT_EQ(dbm->get_num_slots(), 3);
         EXPECT_EQ(dbm->get_k_ring_layout(), DraftBlockMask::kLayoutUncompressed);
     }

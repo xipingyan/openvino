@@ -50,7 +50,8 @@ The layout of `k_ring_windows` is an explicit attribute, never guessed from dtyp
 
 Rejected combinations (`NodeValidationFailure` in the operation, unsupported in the provider):
 
-- an input count other than 6, an unknown `k_ring_layout`, `num_heads <= 0` or `num_slots <= 0`;
+- an input count other than 6 (7 with the ignored legacy `seqlen`, see the legacy workaround), an unknown
+  `k_ring_layout`, `num_heads <= 0` or `num_slots <= 0`;
 - a rank-4 `k_ring_windows` that is not `u8`, a `u8_*` layout with a rank-3 ring (or `uncompressed` with a rank-4 one);
 - `Lk_cache % block_s != 0` (one shared derivation, `derive_nk_ring()` in `draft_block_mask_shape_inference.hpp`);
 - `Nk_ring % num_slots != 0`, or `Nk_ring` / `Nk_cur` not a multiple of `HW`;
@@ -71,7 +72,7 @@ node with the same output count and order. The forms map to the fixed-arity op a
 | 4 `q, k_ring, k_cur, local_mask` (attribute `topk`) | `topk` constant from the attribute, whole ring valid (`num_slots = 1`, `valid_slots = 1`) |
 | 5 `q, k, local_mask, seqlen, topk` (temporary bridge) | `k` becomes `k_cur`, `k_ring` the empty Constant `[0, block_s, D]` of `q`'s type, `topk` = input 4, `seqlen` dropped, whole ring valid |
 | 6 `..., local_mask, seqlen, topk` | `seqlen` dropped, whole ring valid |
-| 7 `..., local_mask, seqlen, topk, valid_slots` | `seqlen` dropped, `num_slots` from the attribute |
+| 7 `..., local_mask, seqlen, topk, valid_slots` | `seqlen` kept as an ignored 7th input, `num_slots` from the attribute |
 
 **NOTE**: the 5-input single-source form is temporary support for pre-ve1 FlashVSR IRs; remove it once those IRs are
 re-exported. It needs `q_windows` with static `block_s` and `D`, and a `k` of `q`'s element type. The 3-input single-source form
@@ -81,11 +82,30 @@ A `u8` ring selects `u8_by_channel` / `u8_by_token` from the legacy `key_cache_b
 `seqlen` and `batch_size` attributes are ignored (`seqlen` is `Nq / HW`; the single-batch mask is broadcast by its
 consumer).
 
-Because the IR reader walks the XML `<input>` `<port>` list by index and addresses `ovNode->input(index)`
-(`xml_deserialize_util.cpp`), a legacy layer with more ports than the upgraded node is subject to the reader's
-port-range check: only the 7-input form (7 ports) exceeds the node's 6 inputs; the 4-, 5- and 6-input forms have fewer
-ports than or as many as the node, so they read back from a real IR. The 7-input form is covered through
-`create_from_legacy()` only, and the IR deserializer itself is outside this extension.
+The IR reader walks the XML `<input>` `<port>` list and addresses `ovNode->input(index)` per port
+(`xml_deserialize_util.cpp`), so the upgraded node must have a port for every port of the legacy layer: all four forms
+(4, 5, 6 and 7 ports) read back from a real IR. The 7-port form relies on the legacy workaround below.
+
+### LEGACY WORKAROUND: the ignored `seqlen` input (remove when the legacy IRs are re-exported)
+
+The 7-input legacy form keeps its `seqlen` as an **optional, ignored 7th input** (`kLegacyInputs` in
+`draft_block_mask.hpp`), laid out as `[q_windows, k_ring_windows, k_cur_windows, local_mask, topk, valid_slots,
+seqlen]`. Only `create_from_legacy()` builds it; every other form of the node has 6 inputs, `kInputs` and every input
+index stay unchanged, and no kernel (reference or GPU) ever reads input 6.
+
+Everything tagged `LEGACY WORKAROUND:` is grep-able and goes away in the same change, once the FlashVSR fork re-exports
+its IRs with the `ve1` version:
+
+- `include/openvino/extension/dev/ops/ve1/draft_block_mask.hpp`: `kLegacyInputs` and the 7-input constructor;
+- `src/ops/ve1/draft_block_mask.cpp`: the 7-input constructor, the 6-or-7 acceptance in `validate_and_infer_types()`,
+  `clone_with_new_inputs()` and `evaluate()`;
+- `src/ops/common/draft_block_mask_shape_inference.hpp`: the 6-or-7 input-count check;
+- `src/ops/ve1/draft_block_mask_legacy.cpp`: carrying `seqlen` into the upgraded node for the 7-input form;
+- `src/gpu/ve1/providers/draft_block_mask_provider.cpp`: the 6-or-7 arity check in `validate()`;
+- `src/ops/legacy_upgrade.hpp` and the tagged tests.
+
+Saving an upgraded model writes a 7-port `ve1` layer. Such IRs stop loading together with the workaround, so re-export
+them from the source model; loading and re-saving a legacy IR keeps the 7th port.
 
 Serialization always writes `ve1`: the legacy version is read-only.
 

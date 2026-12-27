@@ -41,6 +41,8 @@ constexpr uint32_t kKCur = Input::K_CUR;
 constexpr uint32_t kLocalMask = Input::LOCAL_MASK;
 constexpr uint32_t kTopk = Input::TOPK;
 constexpr uint32_t kValidSlots = Input::VALID_SLOTS;
+// LEGACY WORKAROUND: input 6 of a node upgraded from a 7-port legacy IR (the ignored `seqlen`) is never an argument of
+// any stage: every ArgKind::INPUT index below stays in [0, Input::kInputs).
 
 struct Config {
     int64_t num_heads = 0;
@@ -232,7 +234,10 @@ std::string DraftBlockMaskProvider::content_hash() const {
 
 bool DraftBlockMaskProvider::validate(const NodeView& view) const {
     // Fixed arity: [q, k_ring, k_cur, local_mask, topk, valid_slots].
-    if (view.inputs.size() != Input::kInputs || view.outputs.size() != 1 || !cm_device_supported(view.device)) {
+    // LEGACY WORKAROUND: a node upgraded from a 7-port legacy IR also has the ignored `seqlen` input (kLegacyInputs); no
+    // stage binds it.
+    if ((view.inputs.size() != Input::kInputs && view.inputs.size() != Input::kLegacyInputs) ||
+        view.outputs.size() != 1 || !cm_device_supported(view.device)) {
         return false;
     }
     const auto c = get_config(view);

@@ -491,6 +491,8 @@ struct DbmCase {
     // infers of one request. valid_sequence must then hold one entry per step.
     std::vector<size_t> length_sequence;
     bool poison_invalid = false;          // ring windows invalid in some step would win top-k if not masked
+    // LEGACY WORKAROUND: an upgraded legacy node keeps an ignored 7th input (`seqlen`) the kernels must never read.
+    bool legacy_seqlen = false;
     uint32_t seed = 11;
     // Non-null: receives one mask per executed step (in order), so that a dynamic-ring run can be compared with the
     // static-ring run of the same data (P5).
@@ -581,15 +583,31 @@ protected:
         const char* layout = !c.compressed ? DraftBlockMask::kLayoutUncompressed
                              : c.by_channel ? DraftBlockMask::kLayoutU8ByChannel
                                             : DraftBlockMask::kLayoutU8ByToken;
-        auto op = std::make_shared<DraftBlockMask>(q,
-                                                   k,
-                                                   k_cur,
-                                                   mask,
-                                                   topk_in,
-                                                   valid_in,
-                                                   static_cast<int64_t>(c.num_heads),
-                                                   static_cast<int64_t>(c.num_slots),
-                                                   layout);
+        std::shared_ptr<DraftBlockMask> op;
+        if (c.legacy_seqlen) {
+            // LEGACY WORKAROUND: the 7th input of the upgraded node is an i64 scalar the kernels never bind.
+            auto seqlen_in = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, {static_cast<int64_t>(c.seqlen)});
+            op = std::make_shared<DraftBlockMask>(q,
+                                                  k,
+                                                  k_cur,
+                                                  mask,
+                                                  topk_in,
+                                                  valid_in,
+                                                  seqlen_in,
+                                                  static_cast<int64_t>(c.num_heads),
+                                                  static_cast<int64_t>(c.num_slots),
+                                                  layout);
+        } else {
+            op = std::make_shared<DraftBlockMask>(q,
+                                                  k,
+                                                  k_cur,
+                                                  mask,
+                                                  topk_in,
+                                                  valid_in,
+                                                  static_cast<int64_t>(c.num_heads),
+                                                  static_cast<int64_t>(c.num_slots),
+                                                  layout);
+        }
         auto compiled = compile(std::make_shared<ov::Model>(ov::OutputVector{op}, params));
 
         // Inference
@@ -1191,6 +1209,16 @@ TEST_F(BlockSparseAttentionGpu, CacheWriteToPlainHostTensorIsRejected) {
 // topk and valid_slots are Constants, a fully populated uncompressed ring.
 TEST_F(DraftBlockMaskGpu, StaticConstantTopkAndValidSlots) {
     run(DbmCase{});
+}
+
+// LEGACY WORKAROUND: the same node with the ignored 7th input of an upgraded legacy IR compiles and gives the same
+// mask as the 6-input node.
+TEST_F(DraftBlockMaskGpu, LegacySeqlenInputCompilesAndIsIgnored) {
+    DbmCase c;
+    c.legacy_seqlen = true;
+    run(c);
+    c.dyn_tokens = true;
+    run(c);
 }
 
 TEST_F(DraftBlockMaskGpu, DynamicRuntimeTopk) {

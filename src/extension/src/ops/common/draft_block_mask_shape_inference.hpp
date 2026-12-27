@@ -17,10 +17,12 @@ namespace ov::op::extension::ve1 {
 template <class T, class TRShape = result_shape_t<T>>
 std::vector<TRShape> shape_infer(const DraftBlockMask* op, const std::vector<T>& input_shapes) {
     using DimType = typename T::value_type;
+    // LEGACY WORKAROUND: 7 inputs is a node upgraded from a 7-port legacy IR; input 6 (`seqlen`) is ignored.
     NODE_SHAPE_INFER_CHECK(op,
                            input_shapes,
-                           input_shapes.size() == DraftBlockMask::kInputs,
-                           "DraftBlockMask expects 6 inputs.");
+                           input_shapes.size() == DraftBlockMask::kInputs ||
+                               input_shapes.size() == DraftBlockMask::kLegacyInputs,
+                           "DraftBlockMask expects 6 inputs (7 with the ignored legacy seqlen input).");
 
     const auto& q_shape = input_shapes[DraftBlockMask::Q_WINDOWS];
     const auto& k_cur_shape = input_shapes[DraftBlockMask::K_CUR];

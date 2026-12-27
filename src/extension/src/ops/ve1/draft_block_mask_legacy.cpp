@@ -67,9 +67,9 @@ ov::OutputVector DraftBlockMask::create_from_legacy(const ov::OutputVector& inpu
     //   dual source, runtime + slots: 7 [..., local_mask, seqlen, topk, valid_slots]
     //
     // The canonical op is dual source with the fixed inputs [q, k_ring, k_cur, local_mask, topk, valid_slots]:
-    // `seqlen` is dropped (it is always Nq / HW), the `topk` attribute of the 4-input form becomes a `topk` constant,
-    // and a form without `valid_slots` has its whole ring valid, i.e. one slot with `valid_slots` = 1. The layout of
-    // the ring follows its element type: a `u8` ring is the raw int8 cache, BY_CHANNEL or BY_TOKEN as the legacy
+    // `seqlen` (always Nq / HW) is never read, the `topk` attribute of the 4-input form becomes a `topk` constant, and a
+    // form without `valid_slots` has its whole ring valid, i.e. one slot with `valid_slots` = 1. The layout of the ring
+    // follows its element type: a `u8` ring is the raw int8 cache, BY_CHANNEL or BY_TOKEN as the legacy
     // `key_cache_by_channel` attribute says.
     //
     // NOTE: the 5-input form is TEMPORARY support for pre-ve1 single-source FlashVSR IRs; remove it once those IRs are
@@ -88,6 +88,9 @@ ov::OutputVector DraftBlockMask::create_from_legacy(const ov::OutputVector& inpu
     const auto& local_mask = inputs[single_source ? 2 : 3];
     ov::Output<ov::Node> topk;
     ov::Output<ov::Node> valid_slots;
+    // LEGACY WORKAROUND: the 7-input form keeps its `seqlen` as an ignored 7th input, so that the upgraded node has a
+    // port for every `<port>` of the legacy layer (the IR reader addresses node->input(i) per XML port).
+    ov::Output<ov::Node> seqlen;
     int64_t num_slots = a.num_slots;
     if (n == 4) {
         OPENVINO_ASSERT(a.topk > 0, "legacy DraftBlockMask: topk attribute must be positive, got ", a.topk, ".");
@@ -96,6 +99,7 @@ ov::OutputVector DraftBlockMask::create_from_legacy(const ov::OutputVector& inpu
         topk = inputs[single_source ? 4 : 5];
     }
     if (n == 7) {
+        seqlen = inputs[4];
         valid_slots = inputs[6];
     } else {
         num_slots = 1;
@@ -106,15 +110,26 @@ ov::OutputVector DraftBlockMask::create_from_legacy(const ov::OutputVector& inpu
     if (k_ring.get_element_type() == element::u8) {
         layout = a.key_cache_by_channel ? DraftBlockMask::kLayoutU8ByChannel : DraftBlockMask::kLayoutU8ByToken;
     }
-    const auto node = std::make_shared<DraftBlockMask>(inputs[0],
-                                                       k_ring,
-                                                       k_cur,
-                                                       local_mask,
-                                                       topk,
-                                                       valid_slots,
-                                                       a.num_heads,
-                                                       num_slots,
-                                                       layout);
+    // LEGACY WORKAROUND: only the 7-input form produces the 7-input node (kLegacyInputs); every other form stays at 6.
+    const auto node = n == 7 ? std::make_shared<DraftBlockMask>(inputs[0],
+                                                               k_ring,
+                                                               k_cur,
+                                                               local_mask,
+                                                               topk,
+                                                               valid_slots,
+                                                               seqlen,
+                                                               a.num_heads,
+                                                               num_slots,
+                                                               layout)
+                             : std::make_shared<DraftBlockMask>(inputs[0],
+                                                               k_ring,
+                                                               k_cur,
+                                                               local_mask,
+                                                               topk,
+                                                               valid_slots,
+                                                               a.num_heads,
+                                                               num_slots,
+                                                               layout);
     return node->outputs();
 }
 
