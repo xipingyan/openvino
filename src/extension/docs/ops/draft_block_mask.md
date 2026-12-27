@@ -64,21 +64,28 @@ keeps all of it), so no host synchronization is needed per execution.
 
 IRs exported by the FlashVSR fork carry `version="extension"` and selected the variant by input count. They are read by
 `LegacyUpgradeOpExtension` (`src/extension/src/ops/legacy_upgrade.hpp`), whose `create()` builds **one** canonical `ve1`
-node with the same output count and order. Only the dual-source forms map to the fixed-arity op:
+node with the same output count and order. The forms map to the fixed-arity op as follows:
 
 | Legacy inputs | Mapping |
 |---|---|
 | 4 `q, k_ring, k_cur, local_mask` (attribute `topk`) | `topk` constant from the attribute, whole ring valid (`num_slots = 1`, `valid_slots = 1`) |
+| 5 `q, k, local_mask, seqlen, topk` (temporary bridge) | `k` becomes `k_cur`, `k_ring` the empty Constant `[0, block_s, D]` of `q`'s type, `topk` = input 4, `seqlen` dropped, whole ring valid |
 | 6 `..., local_mask, seqlen, topk` | `seqlen` dropped, whole ring valid |
 | 7 `..., local_mask, seqlen, topk, valid_slots` | `seqlen` dropped, `num_slots` from the attribute |
 
-The single-source legacy forms (3 and 5 inputs) have no counterpart and are rejected. A `u8` ring selects
-`u8_by_channel` / `u8_by_token` from the legacy `key_cache_by_channel` attribute. The legacy `seqlen` and `batch_size`
-attributes are ignored (`seqlen` is `Nq / HW`; the single-batch mask is broadcast by its consumer).
+**NOTE**: the 5-input single-source form is temporary support for pre-ve1 FlashVSR IRs; remove it once those IRs are
+re-exported. It needs `q_windows` with static `block_s` and `D`, and a `k` of `q`'s element type. The 3-input single-source form
+is rejected.
+
+A `u8` ring selects `u8_by_channel` / `u8_by_token` from the legacy `key_cache_by_channel` attribute. The legacy
+`seqlen` and `batch_size` attributes are ignored (`seqlen` is `Nq / HW`; the single-batch mask is broadcast by its
+consumer).
 
 Because the IR reader walks the XML `<input>` `<port>` list by index and addresses `ovNode->input(index)`
-(`xml_deserialize_util.cpp`), a legacy layer with more input ports than the upgraded node (the 6/7-input forms, whose
-`seqlen` port is dropped) is subject to the reader's port-range check; the IR deserializer is outside this extension.
+(`xml_deserialize_util.cpp`), a legacy layer with more ports than the upgraded node is subject to the reader's
+port-range check: only the 7-input form (7 ports) exceeds the node's 6 inputs; the 4-, 5- and 6-input forms have fewer
+ports than or as many as the node, so they read back from a real IR. The 7-input form is covered through
+`create_from_legacy()` only, and the IR deserializer itself is outside this extension.
 
 Serialization always writes `ve1`: the legacy version is read-only.
 

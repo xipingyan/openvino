@@ -92,7 +92,9 @@ public:
     /// \brief Creates the canonical ve1 node from a legacy ("extension" version) IR node.
     /// @details See src/ops/legacy_upgrade.hpp. The legacy variant was selected by the input count; this builds the
     ///          fixed-arity node (dropping the legacy `seqlen` input), sets every attribute explicitly and returns
-    ///          exactly one output, like the legacy op.
+    ///          exactly one output, like the legacy op. The 4-, 6- and 7-input forms are dual source; the 5-input
+    ///          single-source form is only a temporary bridge for pre-ve1 FlashVSR IRs: its windowed k becomes
+    ///          `k_cur` and the ring is an empty Constant [0, block_s, D] of the query type.
     static ov::OutputVector create_from_legacy(const ov::OutputVector& inputs, ov::AttributeVisitor& visitor);
 
     bool has_evaluate() const override;

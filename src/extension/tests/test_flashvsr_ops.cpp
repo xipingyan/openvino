@@ -1852,13 +1852,55 @@ TEST(FlashVsrOpsIr, LegacyDraftBlockMask7InputKeepsValidSlotsAndLayout) {
     }
 }
 
-// Only the dual-source legacy forms (4, 6, 7 inputs) have a ve1 counterpart.
+// TEMPORARY single-source 5-input form [q, k, local_mask, seqlen, topk]: k becomes k_cur behind an empty ring.
+TEST(FlashVsrOpsIr, LegacyDraftBlockMask5InputMapsToAnEmptyRing) {
+    // Dynamic window counts and HW, as in the exported DiT.
+    auto q = P(element::f32, {-1, 4, 4});
+    auto k = P(element::f32, {-1, 4, 4});
+    auto mask = P(element::boolean, {-1, -1});
+    auto seqlen = P(element::i64, {1});
+    auto topk = P(element::i64, {1});
+    const auto outputs = legacy_dbm_from({q, k, mask, seqlen, topk});
+
+    ASSERT_EQ(outputs.size(), 1u);
+    auto dbm = ov::as_type_ptr<DraftBlockMask>(outputs.at(0).get_node_shared_ptr());
+    ASSERT_NE(dbm, nullptr);
+    EXPECT_EQ(dbm->input_value(DraftBlockMask::K_CUR).get_node_shared_ptr(), k);
+    EXPECT_EQ(dbm->input_value(DraftBlockMask::LOCAL_MASK).get_node_shared_ptr(), mask);
+    EXPECT_EQ(dbm->input_value(DraftBlockMask::TOPK).get_node_shared_ptr(), topk);
+    EXPECT_TRUE(seqlen->output(0).get_target_inputs().empty());
+    EXPECT_EQ(dbm->input_value(DraftBlockMask::K_RING).get_partial_shape(), (PartialShape{0, 4, 4}));
+    EXPECT_EQ(dbm->get_num_slots(), 1);
+    EXPECT_EQ(dbm->get_output_partial_shape(0), (PartialShape{1, 2, -1, -1}));
+
+    // evaluate_op() needs a static output shape, so the output tensor starts empty here.
+    ov::TensorVector out{ov::Tensor(element::boolean, ov::Shape{0})};
+    ASSERT_TRUE(dbm->evaluate(out,
+                              {make_tensor(element::f32, {4, 4, 4}, random_f32(64, 41)),
+                               ov::Tensor(element::f32, {0, 4, 4}),
+                               make_tensor(element::f32, {2, 4, 4}, random_f32(32, 42)),
+                               make_bool_tensor({2, 2}, {1, 1, 1, 1}),
+                               make_i64_scalar(1),
+                               make_i64_scalar(1)}));
+    EXPECT_EQ(out[0].get_shape(), (ov::Shape{1, 2, 4, 2}));
+
+    // The empty ring Constant must survive serialization.
+    const auto resaved = serialize(std::make_shared<ov::Model>(outputs, ov::ParameterVector{q, k, mask, seqlen, topk}));
+    ov::Core core;
+    core.add_extension(extension_library());
+    auto replayed = find_op<DraftBlockMask>(core.read_model(resaved.xml, resaved.weights()));
+    ASSERT_NE(replayed, nullptr);
+    EXPECT_EQ(replayed->input_value(DraftBlockMask::K_RING).get_partial_shape(), (PartialShape{0, 4, 4}));
+}
+
+// Only the dual-source forms (4, 6, 7 inputs) and the bridged 5-input form are readable.
 TEST(FlashVsrOpsIr, LegacyDraftBlockMaskSingleSourceFormsAreRejected) {
     auto q = P(element::f16, PartialShape::dynamic(3));
     auto k = P(element::f16, PartialShape::dynamic(3));
     auto mask = P(element::boolean, PartialShape::dynamic(2));
-    // 3: [q, k, local_mask]; 5: [q, k, local_mask, seqlen, topk]
+    // 3: [q, k, local_mask]
     EXPECT_THROW(legacy_dbm_from({q, k, mask}), ov::Exception);
+    // 5: the empty ring needs static block_s and D.
     EXPECT_THROW(legacy_dbm_from({q, k, mask, P(element::i64, {1}), P(element::i64, {1})}), ov::Exception);
 }
 

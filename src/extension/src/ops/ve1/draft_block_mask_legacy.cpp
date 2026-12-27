@@ -43,14 +43,26 @@ ov::Output<ov::Node> i32_scalar(int64_t value) {
     return ov::op::v0::Constant::create(element::i32, ov::Shape{}, std::vector<int32_t>{static_cast<int32_t>(value)});
 }
 
+// An empty ring [0, block_s, D] of the query type, for the single-source form that has none.
+ov::Output<ov::Node> empty_k_ring(const ov::Output<ov::Node>& q_windows) {
+    const auto& shape = q_windows.get_partial_shape();
+    OPENVINO_ASSERT(shape.rank().is_static() && shape.size() == 3 && shape[1].is_static() && shape[2].is_static(),
+                    "legacy DraftBlockMask: the 5-input form needs q_windows [Nq, block_s, D] with static block_s and D, "
+                    "got ",
+                    shape,
+                    ".");
+    const ov::Shape empty{0, static_cast<size_t>(shape[1].get_length()), static_cast<size_t>(shape[2].get_length())};
+    return ov::op::v0::Constant::create(q_windows.get_element_type(), empty, {0});
+}
+
 }  // namespace
 
 ov::OutputVector DraftBlockMask::create_from_legacy(const ov::OutputVector& inputs, ov::AttributeVisitor& visitor) {
-    // The legacy forms, port for port; only the dual-source ones have a fixed-arity ve1 counterpart:
+    // The legacy forms, port for port; all but the 3-input form map to ve1:
     //
     //   single source, attributes   : 3 [q_windows, k_windows, local_mask]                       (not supported)
     //   dual source, attributes     : 4 [q_windows, k_ring_windows, k_cur_windows, local_mask]
-    //   single source, runtime      : 5 [q_windows, k_windows, local_mask, seqlen, topk]         (not supported)
+    //   single source, runtime      : 5 [q_windows, k_windows, local_mask, seqlen, topk]         (temporary bridge)
     //   dual source, runtime        : 6 [q_windows, k_ring_windows, k_cur_windows, local_mask, seqlen, topk]
     //   dual source, runtime + slots: 7 [..., local_mask, seqlen, topk, valid_slots]
     //
@@ -59,14 +71,21 @@ ov::OutputVector DraftBlockMask::create_from_legacy(const ov::OutputVector& inpu
     // and a form without `valid_slots` has its whole ring valid, i.e. one slot with `valid_slots` = 1. The layout of
     // the ring follows its element type: a `u8` ring is the raw int8 cache, BY_CHANNEL or BY_TOKEN as the legacy
     // `key_cache_by_channel` attribute says.
+    //
+    // NOTE: the 5-input form is TEMPORARY support for pre-ve1 single-source FlashVSR IRs; remove it once those IRs are
+    // re-exported. Its `k_windows` becomes `k_cur` behind an empty ring.
     const auto a = read_dbm_attributes(visitor);
     const size_t n = inputs.size();
-    OPENVINO_ASSERT(n == 4 || n == 6 || n == 7,
+    OPENVINO_ASSERT(n == 4 || n == 5 || n == 6 || n == 7,
                     "legacy DraftBlockMask: ",
                     n,
-                    " inputs have no ve1 counterpart (only the dual-source forms with 4, 6 or 7 inputs are supported; "
-                    "the single-source forms are not).");
+                    " inputs have no ve1 counterpart (only the 4-, 5-, 6- and 7-input forms are supported; the "
+                    "3-input single-source form is not).");
 
+    const bool single_source = n == 5;
+    const auto k_ring = single_source ? empty_k_ring(inputs[0]) : inputs[1];
+    const auto& k_cur = inputs[single_source ? 1 : 2];
+    const auto& local_mask = inputs[single_source ? 2 : 3];
     ov::Output<ov::Node> topk;
     ov::Output<ov::Node> valid_slots;
     int64_t num_slots = a.num_slots;
@@ -74,7 +93,7 @@ ov::OutputVector DraftBlockMask::create_from_legacy(const ov::OutputVector& inpu
         OPENVINO_ASSERT(a.topk > 0, "legacy DraftBlockMask: topk attribute must be positive, got ", a.topk, ".");
         topk = i32_scalar(a.topk);
     } else {
-        topk = inputs[5];
+        topk = inputs[single_source ? 4 : 5];
     }
     if (n == 7) {
         valid_slots = inputs[6];
@@ -84,13 +103,13 @@ ov::OutputVector DraftBlockMask::create_from_legacy(const ov::OutputVector& inpu
     }
 
     const char* layout = DraftBlockMask::kLayoutUncompressed;
-    if (inputs[1].get_element_type() == element::u8) {
+    if (k_ring.get_element_type() == element::u8) {
         layout = a.key_cache_by_channel ? DraftBlockMask::kLayoutU8ByChannel : DraftBlockMask::kLayoutU8ByToken;
     }
     const auto node = std::make_shared<DraftBlockMask>(inputs[0],
-                                                       inputs[1],
-                                                       inputs[2],
-                                                       inputs[3],
+                                                       k_ring,
+                                                       k_cur,
+                                                       local_mask,
                                                        topk,
                                                        valid_slots,
                                                        a.num_heads,

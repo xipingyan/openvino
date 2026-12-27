@@ -1385,6 +1385,43 @@ TEST_F(DraftBlockMaskGpu, EmptyRing) {
     run(c);
 }
 
+// The bridged single-source legacy IR has its empty ring as a zero-sized Constant, not as a Parameter.
+TEST_F(DraftBlockMaskGpu, EmptyConstantRing) {
+    DbmCase c;
+    c.windows_per_slot = 0;
+    run(c);  // skips without a suitable GPU and creates m_core
+    if (IsSkipped()) {
+        return;
+    }
+    constexpr int64_t H = 2, block_s = 16, Nq = 4, Nk = 4, HW = 2;
+    constexpr size_t D = 32;
+    auto q = param(ov::element::f16, {Nq, block_s, static_cast<int64_t>(D)}, "q");
+    auto k_ring = ov::op::v0::Constant::create(ov::element::f16, ov::Shape{0, block_s, D}, {0});
+    auto k_cur = param(ov::element::f16, {Nk, block_s, static_cast<int64_t>(D)}, "k_cur");
+    auto local_mask = param(ov::element::u8, {HW, HW}, "local_mask");
+    auto topk = param(ov::element::i64, {1}, "topk");
+    auto valid_slots = ov::op::v0::Constant::create(ov::element::i32, ov::Shape{}, {1});
+    auto op = std::make_shared<DraftBlockMask>(q, k_ring, k_cur, local_mask, topk, valid_slots, H, 1);
+    auto compiled = compile(std::make_shared<ov::Model>(ov::OutputVector{op->output(0)},
+                                                        ov::ParameterVector{q, k_cur, local_mask, topk}));
+
+    const auto q_data = random_f16(Nq * block_s * D, 11);
+    const auto k_data = random_f16(Nk * block_s * D, 12);
+    std::vector<uint8_t> mask_data{1, 0, 1, 1};
+    auto req = compiled.create_infer_request();
+    req.set_tensor("q", make_tensor(ov::element::f16, {Nq, block_s, D}, q_data));
+    req.set_tensor("k_cur", make_tensor(ov::element::f16, {Nk, block_s, D}, k_data));
+    req.set_tensor("local_mask", make_tensor(ov::element::u8, {HW, HW}, mask_data));
+    req.set_tensor("topk", make_tensor(ov::element::i64, {1}, std::vector<int64_t>{1}));
+    req.infer();
+
+    std::vector<char> ref(H * Nq * Nk);
+    const std::vector<char> mask_ref(mask_data.begin(), mask_data.end());
+    ov::op::extension::reference::draft_block_mask<ov::float16>(q_data.data(), k_data.data(), mask_ref.data(), ref.data(),
+                                                                Nq, Nk, block_s, D, H, HW, Nq / HW, 1, 1, 0, 1);
+    expect_equal_mask(req.get_output_tensor(0), ref);
+}
+
 // ------------------------------------------------------------------------------------------------------------------
 // PyTorch golden fixtures (src/extension/tools/generate_flashvsr_golden.py -> flashvsr_pytorch_golden.hpp)
 // ------------------------------------------------------------------------------------------------------------------
