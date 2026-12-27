@@ -487,8 +487,14 @@ struct DbmCase {
     bool by_channel = false;
     bool expect_infer_error = false;  // infer() must throw (invalid runtime valid_slots)
     std::vector<int64_t> valid_sequence;  // non-empty: one infer per value on the same request
+    // Non-empty: one ring length (Nk_ring, in windows) per step, i.e. a dynamic ring whose own extent changes between two
+    // infers of one request. valid_sequence must then hold one entry per step.
+    std::vector<size_t> length_sequence;
     bool poison_invalid = false;          // ring windows invalid in some step would win top-k if not masked
     uint32_t seed = 11;
+    // Non-null: receives one mask per executed step (in order), so that a dynamic-ring run can be compared with the
+    // static-ring run of the same data (P5).
+    std::vector<ov::Tensor>* capture = nullptr;
 };
 
 class DraftBlockMaskGpu : public FlashVsrOpsGpu {
@@ -499,7 +505,6 @@ protected:
         // windows_per_slot == 0 is the empty ring (Nk_ring == 0): only the cur source is pooled.
         const size_t nk_cache = c.num_slots * c.windows_per_slot;
         const size_t nk_cur = c.k_cur_groups * c.hw;
-        const size_t Nk = nk_cache + nk_cur;
         const int64_t valid_slots = c.valid_slots.value_or(static_cast<int64_t>(c.num_slots));
         const size_t Lk_cache = nk_cache * c.block_s;
         const bool dyn = c.dyn_tokens;
@@ -509,6 +514,10 @@ protected:
         auto k_cur_data = random_f16(nk_cur * c.block_s * D, c.seed + 2);
         const std::vector<int64_t> steps = c.valid_sequence.empty() ? std::vector<int64_t>{valid_slots}
                                                                     : c.valid_sequence;
+        // The ring length of every step (a dynamic ring whose extent changes per infer); a fixed ring has one.
+        const std::vector<size_t> ring_steps = c.length_sequence.empty() ? std::vector<size_t>(steps.size(), nk_cache)
+                                                                        : c.length_sequence;
+        ASSERT_EQ(ring_steps.size(), steps.size()) << "length_sequence and valid_sequence must have one entry per step";
         if (c.poison_invalid) {
             // Every ring window that is invalid in at least one step would beat all valid ones: its pooled vector points
             // in the direction of its own query window with a gain that grows with the window index.
@@ -602,17 +611,55 @@ protected:
         if (c.runtime_valid_slots) {
             req.set_tensor("valid_slots", valid_tensor(c.valid_slots_type, valid_slots));
         }
-        // Reference over concat(cache, cur)
-        std::vector<ov::float16> k_all = k_data;
-        k_all.insert(k_all.end(), k_cur_data.begin(), k_cur_data.end());
+        // Reference over concat(cache, cur): built per step, over that step's ring length (below).
         std::vector<char> mask_ref(local_mask.begin(), local_mask.end());
-        const size_t ring = nk_cache;
 
-        // Several steps run on ONE request: the stages are built once and reused for every later shape / value.
-        for (const int64_t v : steps) {
-            SCOPED_TRACE("valid_slots=" + std::to_string(v));
+        // Several steps run on ONE request: the stages are built once and reused for every later shape / value. A step
+        // whose ring length differs from the model's own feeds a shorter / longer ring tensor, which the dynamic ring
+        // shape admits; the reference is computed for that step's own Nk_ring.
+        for (size_t step = 0; step < steps.size(); step++) {
+            const int64_t v = steps[step];
+            const size_t nk_ring = ring_steps[step];
+            const size_t lk_cache_step = nk_ring * c.block_s;
+            SCOPED_TRACE("step " + std::to_string(step) + ", valid_slots=" + std::to_string(v) + ", Nk_ring=" +
+                         std::to_string(nk_ring) + (c.compressed ? " compressed" : " f16"));
             if (c.runtime_valid_slots) {
                 req.set_tensor("valid_slots", valid_tensor(c.valid_slots_type, v));
+            }
+            if (nk_ring != nk_cache) {
+                if (c.compressed) {
+                    // A packed u8 cache is not a byte prefix of the longer one: its metadata region B is laid out per
+                    // [token][head] and every 16-token group owns its own (scale, zero point) pair. Repack this step's
+                    // ring from the dequantized values, so the step feeds a well-formed short cache.
+                    // Lk_cache * Hkv * E: the ring's own values, in the layout the packers take.
+                    const size_t head_e = c.head_dim;
+                    std::vector<ov::float16> ring_step(k_data.begin(),
+                                                       k_data.begin() + lk_cache_step * c.num_heads * head_e);
+                    const auto packed_step = c.by_channel
+                                                 ? quantize_cache_packed_by_channel(ring_step, lk_cache_step, c.num_heads, head_e)
+                                                 : quantize_cache_packed(ring_step, lk_cache_step, c.num_heads, head_e);
+                    req.set_tensor("k",
+                                   make_tensor(ov::element::u8,
+                                               {1, lk_cache_step, c.num_heads, static_cast<size_t>(k_last)},
+                                               packed_step));
+                } else {
+                    req.set_tensor("k",
+                                   make_tensor(ov::element::f16,
+                                               {nk_ring, c.block_s, D},
+                                               std::vector<ov::float16>(k_data.begin(),
+                                                                        k_data.begin() + nk_ring * c.block_s * D)));
+                }
+            } else if (c.length_sequence.size() > 0) {
+                // Back to the full ring after a shortened step: restore the model's own tensor.
+                if (c.compressed) {
+                    req.set_tensor(
+                        "k",
+                        make_tensor(ov::element::u8,
+                                    {1, Lk_cache, c.num_heads, static_cast<size_t>(k_last)},
+                                    k_packed));
+                } else {
+                    req.set_tensor("k", make_tensor(ov::element::f16, {nk_cache, c.block_s, D}, k_data));
+                }
             }
             if (c.expect_infer_error) {
                 // The provider asserts valid_slots in [0, num_slots] at run time.
@@ -622,18 +669,25 @@ protected:
             req.infer();
 
             const auto out_shape = req.get_output_tensor(0).get_shape();
-            ASSERT_EQ(out_shape, (ov::Shape{1, c.num_heads, Nq, Nk}));
+            ASSERT_EQ(out_shape, (ov::Shape{1, c.num_heads, Nq, nk_ring + nk_cur}));
 
             // valid_slots is clamped to [0, num_slots] on the device: that is the expected value.
             const size_t clamped = static_cast<size_t>(std::min<int64_t>(std::max<int64_t>(v, 0), c.num_slots));
-            const size_t valid_ring = clamped * c.windows_per_slot;
-            std::vector<char> ref(c.num_heads * Nq * Nk);
+            // The device masks whole slots of THIS step's ring: dbm_valid_k_windows() of the kernels multiplies the
+            // clamped slot count by num_k_windows_cache / NUM_SLOTS, so a ring shorter than num_slots windows has one
+            // window per slot and a ring of 3 windows over 2 slots masks 1 window per valid slot.
+            const size_t valid_ring = clamped * (nk_ring / c.num_slots);
+            // The reference reads the ring slice of this step: the ring windows [0, nk_ring) of the padded cache.
+            std::vector<ov::float16> k_step(k_data.begin(), k_data.begin() + nk_ring * c.block_s * D);
+            k_step.insert(k_step.end(), k_cur_data.begin(), k_cur_data.end());
+            const size_t nk_step = nk_ring + nk_cur;
+            std::vector<char> ref(c.num_heads * Nq * nk_step);
             ov::op::extension::reference::draft_block_mask<ov::float16>(q_data.data(),
-                                                                        k_all.data(),
+                                                                        k_step.data(),
                                                                         mask_ref.data(),
                                                                         ref.data(),
                                                                         Nq,
-                                                                        Nk,
+                                                                        nk_step,
                                                                         c.block_s,
                                                                         D,
                                                                         c.num_heads,
@@ -641,9 +695,15 @@ protected:
                                                                         c.seqlen,
                                                                         c.topk,
                                                                         1,
-                                                                        ring,
+                                                                        nk_ring,
                                                                         valid_ring);
             expect_equal_mask(req.get_output_tensor(0), ref);
+            if (c.capture != nullptr) {
+                const auto out = req.get_output_tensor(0);
+                ov::Tensor copy(out.get_element_type(), out.get_shape());
+                out.copy_to(copy);
+                c.capture->push_back(copy);
+            }
         }
     }
 
@@ -1174,6 +1234,84 @@ TEST_F(DraftBlockMaskGpu, MultiSourceInt8ValidSlotsZero) {
     run(c);
 }
 
+// P5: a dynamic ring whose slots are only partially valid computes exactly the mask its static-ring twin computes for the
+// same data and the same valid_slots. Both rings are built from one loop over the ring windows, so the poison of the
+// invalid slots covers the same window count in both graphs -- only the graph's ring extent differs (dynamic vs static).
+TEST_F(DraftBlockMaskGpu, DynamicRingPartiallyValidMatchesTheStaticPath) {
+    for (const bool compressed : {false, true}) {
+        for (const int64_t first_step : {1, 2}) {
+            SCOPED_TRACE(std::string(compressed ? "u8 ring" : "f16 ring") + ", first valid_slots " +
+                         std::to_string(first_step));
+            const std::vector<int64_t> steps{first_step, 0, 2, 3};
+            DbmCase c;
+            c.dyn_tokens = true;
+            c.compressed = compressed;
+            c.runtime_valid_slots = true;
+            c.poison_invalid = true;
+            c.valid_sequence = steps;
+            std::vector<ov::Tensor> dynamic_masks;
+            c.capture = &dynamic_masks;
+            run(c);  // asserts every step against the reference, and records the masks
+            ASSERT_EQ(dynamic_masks.size(), steps.size());
+
+            // The static twin: the same case with the ring extent known at compile time.
+            DbmCase fixed = c;
+            fixed.dyn_tokens = false;
+            std::vector<ov::Tensor> static_masks;
+            fixed.capture = &static_masks;
+            run(fixed);
+            ASSERT_EQ(static_masks.size(), steps.size());
+            for (size_t i = 0; i < steps.size(); i++) {
+                SCOPED_TRACE("step " + std::to_string(i));
+                EXPECT_EQ(dynamic_masks[i].get_shape(), static_masks[i].get_shape());
+                expect_same_tensor(dynamic_masks[i], static_masks[i]);
+            }
+            // A partially valid ring really is partially masked: the steps do not all produce one mask.
+            bool differs = false;
+            for (size_t i = 1; i < dynamic_masks.size(); i++) {
+                differs |= std::memcmp(dynamic_masks[i].data(),
+                                       dynamic_masks[0].data(),
+                                       dynamic_masks[i].get_byte_size()) != 0;
+            }
+            EXPECT_TRUE(differs) << "the valid_slots sequence must move the mask";
+        }
+    }
+}
+
+// P5: the ring length itself changes between two infers of ONE request (not only valid_slots). The stages are built once
+// from the dynamic shape and reused, so the ring length must reach the kernels as a dispatch scalar: every step below is
+// checked against the reference computed for that step's own Nk_ring, and the mask of a shortened ring must stop growing
+// with the windows the longer ring had.
+TEST_F(DraftBlockMaskGpu, DynamicRingLengthChangesOnOneRequest) {
+    for (const bool compressed : {false, true}) {
+        DbmCase c;
+        c.dyn_tokens = true;
+        c.compressed = compressed;
+        c.hw = 2;
+        c.seqlen = 2;
+        c.num_slots = 2;
+        c.windows_per_slot = 2;  // Nk_ring = 4 windows, split into 4 x 1-window steps below
+        c.k_cur_groups = 1;
+        c.runtime_valid_slots = true;
+        // A different ring length per step, on the same infer request: Nk (= Nk_ring + Nk_cur) is the output's last dim.
+        // Every length is a whole number of the node's ring slots: the provider dispatches one work item per ring window
+        // and asserts the ring is slot-counted at run time, so that rule (not the shape inference) bounds the values.
+        std::vector<size_t> lengths{4, 2, 4, 0, 2, 4};
+        c.length_sequence = lengths;
+        c.valid_sequence.assign(lengths.size(), static_cast<int64_t>(c.num_slots));
+        std::vector<ov::Tensor> masks;
+        c.capture = &masks;
+        run(c);
+        ASSERT_EQ(masks.size(), lengths.size());
+        const size_t nk_cur = c.k_cur_groups * c.hw;
+        for (size_t i = 0; i < lengths.size(); i++) {
+            SCOPED_TRACE(std::string(compressed ? "u8 ring" : "f16 ring") + ", Nk_ring=" +
+                         std::to_string(lengths[i]));
+            ASSERT_EQ(masks[i].get_shape(), (ov::Shape{1, c.num_heads, c.seqlen * c.hw, lengths[i] + nk_cur}));
+        }
+    }
+}
+
 // The ring length is dynamic, so the stages are built once and reused for every later shape: a value that changes between
 // two infers must still mask the ring windows it leaves invalid.
 TEST_F(DraftBlockMaskGpu, DynamicRingPartiallyValid) {
@@ -1462,4 +1600,194 @@ TEST_F(FlashVsrOpsGpu, PyTorchGolden_DraftBlockMaskDualSourceValidSlots) {
     for (size_t i = 0; i < sizeof(golden::kDbmExpectedMask); i++) {
         ASSERT_EQ(static_cast<int>(o[i]), static_cast<int>(golden::kDbmExpectedMask[i])) << "index " << i;
     }
+}
+
+// ------------------------------------------------------------------------------------------------------------------
+// P0: the shapes of the real FlashVSR graph (remote v57/e2e/bundle_pi/dit.xml). The attention op writes its target
+// cache in place and the DraftBlockMask node is read from an IR whose shapes are partly dynamic. The shapes below are
+// reconstructed exactly as that IR writes them; the test pins down that the node is ACCEPTED (so a GPU model of this
+// graph cannot fail with "does not support this node" over the DraftBlockMask geometry) and that the mask it computes
+// is the batch-1 slice the attention node broadcasts over.
+// ------------------------------------------------------------------------------------------------------------------
+namespace {
+
+const ov::Dimension dyn{};
+
+std::shared_ptr<ov::op::v0::Parameter> ir_param(const ov::element::Type& type, const ov::PartialShape& shape, const char* name) {
+    auto p = std::make_shared<ov::op::v0::Parameter>(type, shape);
+    p->set_friendly_name(name);
+    p->output(0).set_names({name});
+    return p;
+}
+
+// The DraftBlockMask node of the real dit.xml, with the IR's own geometry, run against the host reference. Lk_cache is
+// 384 tokens -- 3 ring windows, divisible by num_slots 3 -- and the IR's runtime topk / valid_slots are bound as i64
+// rank-1 tensors. Step 0 leaves one valid slot and the ring its original values, step 1 the whole ring and one window
+// rewritten: the mask must move, and each step must equal the reference of that step.
+void run_dit_dbm_steps(ov::Core& core) {
+    constexpr int64_t H = 12, E = 128, block_s = 128;
+    constexpr int64_t Lk_cache = 384, Nq = 2, Nk_cur = 3, HW = 1, num_slots = 3;
+    constexpr size_t D = static_cast<size_t>(H * E);
+    const int64_t Nk_ring = Lk_cache / block_s;
+    // The ring carries the window tokens in the BY_CHANNEL layout the IR's cache_k.0 Parameter has: 128 channels + one
+    // (f16 scale, f16 zero point) pair per channel per 16-token group of 160.
+    const int64_t k_last = BlockSparseAttentionWithCacheWrite::get_packed_cache_last_dim(E, true, true);
+    ASSERT_EQ(k_last, 160);
+
+    auto q = param(ov::element::f16, {dim(true, Nq), block_s, static_cast<int64_t>(D)}, "q");
+    auto k_ring = param(ov::element::u8, {1, dim(true, Lk_cache), H, k_last}, "k_ring");
+    auto k_cur = param(ov::element::f16, {dim(true, Nk_cur), block_s, static_cast<int64_t>(D)}, "k_cur");
+    auto local_mask = param(ov::element::u8, {dim(true, HW), dim(true, HW)}, "local_mask");
+    auto topk = param(ov::element::i64, {1}, "topk");
+    auto valid_slots = param(ov::element::i64, {1}, "valid_slots");
+    auto op = std::make_shared<DraftBlockMask>(q, k_ring, k_cur, local_mask, topk, valid_slots, H, num_slots,
+                                               DraftBlockMask::kLayoutU8ByChannel);
+    EXPECT_EQ(op->get_output_partial_shape(0), (ov::PartialShape{1, H, dim(true, Nq), dim(true, Nk_ring + Nk_cur)}));
+    const std::shared_ptr<const ov::Model> model = std::make_shared<const ov::Model>(
+        ov::OutputVector{op->output(0)},
+        ov::ParameterVector{q, k_ring, k_cur, local_mask, topk, valid_slots});
+    auto compiled = core.compile_model(model, "GPU", ov::AnyMap{});
+
+    // Key/value rows are scale * (q + 2 * k): the scores live away from exp() underflow and the mask stays dense.
+    const auto q_data = random_f16(static_cast<size_t>(Nq * block_s) * D, 5);
+    auto k_cur_data = random_f16(static_cast<size_t>(Nk_cur * block_s) * D, 6);
+    for (size_t i = 0; i < k_cur_data.size(); i++) {
+        k_cur_data[i] = ov::float16(0.5f * (static_cast<float>(q_data[i % q_data.size()]) +
+                                            2.0f * static_cast<float>(k_cur_data[i])));
+    }
+    // HW = 1: the local window keeps every key column.
+    const std::vector<uint8_t> mask_data(static_cast<size_t>(HW * HW), 1);
+    std::vector<ov::float16> k_data = random_f16(static_cast<size_t>(Nk_ring * block_s) * D, 7);
+    for (size_t i = 0; i < k_data.size(); i++) {
+        k_data[i] = ov::float16(0.5f * (static_cast<float>(q_data[i % q_data.size()]) + 2.0f * static_cast<float>(k_data[i])));
+    }
+    std::mt19937 gen(9);
+    std::uniform_int_distribution<int> byte(0, 255);
+    // One ring window's real values, as keys pointing at their own query windows like the rest of the ring.
+    const auto write_window = [&](size_t w) {
+        for (size_t i = 0; i < block_s * D; i++) {
+            const float qv = static_cast<float>(q_data[i % q_data.size()]);
+            k_data[w * block_s * D + i] = ov::float16(0.5f * (qv + 2.0f * static_cast<float>(byte(gen)) / 255.0f));
+        }
+    };
+
+    // The packed cache of the ring as it feeds the kernels, and as the reference dequantizes it.
+    const auto pack = [&]() {
+        return quantize_cache_packed_by_channel(k_data, static_cast<size_t>(Lk_cache), static_cast<size_t>(H), E);
+    };
+    const auto quantized = [&](const std::vector<uint8_t>& packed) {
+        return dequantize_cache_packed_by_channel(packed, static_cast<size_t>(Lk_cache), static_cast<size_t>(H), E);
+    };
+    auto k_packed = pack();
+    auto k_deq = quantized(k_packed);
+    std::vector<ov::Tensor> masks;
+
+    auto req = compiled.create_infer_request();
+    req.set_tensor("q", make_tensor(ov::element::f16, {Nq, block_s, static_cast<size_t>(D)}, q_data));
+    req.set_tensor("k_cur", make_tensor(ov::element::f16, {Nk_cur, block_s, static_cast<size_t>(D)}, k_cur_data));
+    req.set_tensor("local_mask", make_tensor(ov::element::u8, {static_cast<size_t>(HW), static_cast<size_t>(HW)}, mask_data));
+    req.set_tensor("topk", make_tensor(ov::element::i64, {1}, std::vector<int64_t>{2}));
+
+    const auto step = [&](int64_t slots) {
+        req.set_tensor("k_ring", make_tensor(ov::element::u8,
+                                             {1, static_cast<size_t>(Lk_cache), static_cast<size_t>(H),
+                                              static_cast<size_t>(k_last)},
+                                             k_packed));
+        req.set_tensor("valid_slots", make_tensor(ov::element::i64, {1}, std::vector<int64_t>{slots}));
+        req.infer();
+        // valid_slots is clamped to [0, num_slots] on the device; windows_per_slot is 3 / 3 = 1.
+        const size_t clamped = static_cast<size_t>(std::min<int64_t>(std::max<int64_t>(slots, 0), num_slots));
+        std::vector<ov::float16> k_step(k_deq);
+        k_step.insert(k_step.end(), k_cur_data.begin(), k_cur_data.end());
+        std::vector<char> ref(static_cast<size_t>(H * Nq) * static_cast<size_t>(Nk_ring + Nk_cur));
+        std::vector<char> mask_ref(mask_data.begin(), mask_data.end());
+        ov::op::extension::reference::draft_block_mask<ov::float16>(q_data.data(),
+                                                                   k_step.data(),
+                                                                   mask_ref.data(),
+                                                                   ref.data(),
+                                                                   static_cast<size_t>(Nq),
+                                                                   static_cast<size_t>(Nk_ring + Nk_cur),
+                                                                   static_cast<size_t>(block_s),
+                                                                   D,
+                                                                   static_cast<size_t>(H),
+                                                                   static_cast<size_t>(HW),
+                                                                   static_cast<size_t>(Nq / HW),
+                                                                   2,
+                                                                   1,
+                                                                   static_cast<size_t>(Nk_ring),
+                                                                   clamped);
+        expect_equal_mask(req.get_output_tensor(0), ref);
+        const auto out = req.get_output_tensor(0);
+        ov::Tensor copy(out.get_element_type(), out.get_shape());
+        out.copy_to(copy);
+        masks.push_back(copy);
+    };
+
+    step(1);
+    write_window(2);
+    k_packed = pack();
+    k_deq = quantized(k_packed);
+    step(3);
+    ASSERT_EQ(masks.size(), 2u);
+    // Each step asserts equality with its own reference above; this only pins that the steps are not one repeated mask, so
+    // a kernel ignoring both the ring contents and valid_slots cannot pass.
+    EXPECT_NE(0, std::memcmp(masks[1].data(), masks[0].data(), masks[1].get_byte_size()))
+        << "step 1 must differ from step 0";
+}
+
+}  // namespace
+
+// The dit.xml geometry: H = 12 heads of E = 128, block 128. The compressed caches carry their quantization metadata in
+// the last extent (160 = by_token, 132 = by_channel over 128 channels), the mask is BOOL there ([1, H, ?, ?]).
+TEST_F(FlashVsrOpsGpu, DitIrShapesAreSupported) {
+    constexpr int64_t H = 12, E = 128, block = 128;
+    // dit.xml: key_cache is BY_CHANNEL packed -- 128 logical channels + one (f16 scale, f16 zero point) pair per
+    // channel per 16-token group = 160 -- and value_cache BY_TOKEN: 128 + one pair per token = 132. The attention op
+    // keys BY_CHANNEL off its own key_cache_by_channel attribute, while `value_cache` always stays BY_TOKEN (see
+    // BlockSparseAttentionWithCacheWrite::validate_and_infer_types), which is exactly the 160 / 132 the IR writes.
+    const int64_t k_last = BlockSparseAttentionWithCacheWrite::get_packed_cache_last_dim(E, true, true);
+    const int64_t v_last = BlockSparseAttentionWithCacheWrite::get_packed_cache_last_dim(E, true, false);
+    EXPECT_EQ(k_last, 160);
+    EXPECT_EQ(v_last, 132);
+    auto q = ir_param(ov::element::f16, {1, dyn, H, E}, "q");
+    auto k_cache = ir_param(ov::element::u8, {1, dyn, H, k_last}, "key_cache");
+    auto v_cache = ir_param(ov::element::u8, {1, dyn, H, v_last}, "value_cache");
+    auto k_cur = ir_param(ov::element::f16, {1, dyn, H, E}, "key_cur");
+    auto v_cur = ir_param(ov::element::f16, {1, dyn, H, E}, "value_cur");
+    auto mask = ir_param(ov::element::boolean, {1, H, dyn, dyn}, "mask");
+    auto write_indices = ir_param(ov::element::i64, {dyn}, "write_indices");
+    // scale is input 6 of the fixed layout, write_indices input 7. dit.xml writes a rank-0 FP16 scale (port 6).
+    auto scale = ir_param(ov::element::f16, ov::PartialShape{}, "scale");
+    auto attention = std::make_shared<BlockSparseAttentionWithCacheWrite>(q, k_cache, v_cache, k_cur, v_cur, mask,
+                                                                         scale, write_indices, block, block, false, true);
+    EXPECT_EQ(attention->get_key_cache_by_channel(), true);
+
+    // DraftBlockMask: [?, 128, 1536] f16 windows over the same cache, local mask [?, ?] u8, i64 scalars.
+    auto dbm_q = ir_param(ov::element::f16, {dyn, 128, H * E}, "dbm_q");
+    auto dbm_k = ir_param(ov::element::u8, {1, dyn, H, k_last}, "dbm_k");
+    auto dbm_k_cur = ir_param(ov::element::f16, {dyn, 128, H * E}, "dbm_k_cur");
+    auto dbm_mask = ir_param(ov::element::u8, {dyn, dyn}, "dbm_local_mask");
+    auto topk = ir_param(ov::element::i64, {1}, "topk");
+    auto valid = ir_param(ov::element::i64, {1}, "valid_slots");
+    auto dbm = std::make_shared<DraftBlockMask>(dbm_q, dbm_k, dbm_k_cur, dbm_mask, topk, valid, H, 1,
+                                                DraftBlockMask::kLayoutU8ByChannel);
+    // The IR's own output shape: [1, 12, ?, ?] (Nq keeps the query's symbol-free dynamic extent).
+    EXPECT_EQ(dbm->get_output_partial_shape(0), (ov::PartialShape{1, ov::Dimension(H), dyn, dyn}));
+
+    ov::ParameterVector params{q, k_cache, v_cache, k_cur, v_cur, mask, scale, write_indices,
+                               dbm_q, dbm_k, dbm_k_cur, dbm_mask, topk, valid};
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{attention->output(0), dbm->output(0)}, params);
+    const auto supported = m_core->query_model(model, "GPU");
+    std::string reported;
+    for (const auto& entry : supported) {
+        reported += entry.first + " ";
+    }
+    // query_model() reports the nodes the plugin DOES run (the keys of the map it returns), so both extension ops must
+    // be in it, each exactly once.
+    EXPECT_EQ(supported.count(attention->get_friendly_name()), 1u) << "reported: " << reported;
+    EXPECT_EQ(supported.count(dbm->get_friendly_name()), 1u) << "reported: " << reported;
+
+    // The same node with the IR's own extents runs. Lk_cache 384 is 3 ring windows, divisible by num_slots 3 (P5 parity
+    // is bit-exact against the loop below, which asserts that every step differs from its predecessor).
+    ASSERT_NO_FATAL_FAILURE(run_dit_dbm_steps(*m_core));
 }

@@ -3,53 +3,17 @@
 //
 #pragma once
 
+#include <string>
+
 #include "openvino/extension/dev/ops/ve1/draft_block_mask.hpp"
+#include "ops/common/draft_block_mask_resolve.hpp"
 #include "ops/common/shape_infer_utils.hpp"
 
 namespace ov::op::extension::ve1 {
 
-// Window count of the K ring, the single derivation shared by shape inference and validation:
-//   rank 3 (uncompressed layout): the pre-windowed [Nk_ring, block_s, D] view, Nk_ring is dim 0;
-//   rank 4 (u8 layouts): the raw, unwindowed int8 cache [1, Lk_cache, Hkv, E(+meta)] -- Nk_ring = Lk_cache / block_s
-//     (block_s = q_windows' own dim 1), which requires Lk_cache % block_s == 0: a cache with a partial trailing
-//     window cannot be addressed by whole windows, so it is rejected instead of silently truncated.
-//     The make_stages() defines (WINDOW_TOKENS) read dim 1 as the cache's own Lk_cache: the leading cache axis is
-//     always a single batch slice, so dim 0 must be 1.
-// Dynamic while a needed extent is dynamic.
-template <class T>
-typename T::value_type derive_nk_ring(const ov::Node* op, const std::vector<T>& input_shapes) {
-    using DimType = typename T::value_type;
-    const auto& q_shape = input_shapes[DraftBlockMask::Q_WINDOWS];
-    const auto& k_ring_shape = input_shapes[DraftBlockMask::K_RING];
-    if (!k_ring_shape.rank().is_static()) {
-        return DimType();
-    }
-    if (k_ring_shape.rank().get_length() == 3) {
-        return k_ring_shape[0];
-    }
-    if (!k_ring_shape[1].is_static() || !q_shape.rank().is_static() || !q_shape[1].is_static()) {
-        return DimType();
-    }
-    NODE_SHAPE_INFER_CHECK(op,
-                           input_shapes,
-                           k_ring_shape[0].compatible(1),
-                           "k_ring_windows must be a single batch slice: dim 0 must be 1, got ",
-                           k_ring_shape[0],
-                           ".");
-    const auto block_s = q_shape[1].get_length();
-    const auto lk_cache = k_ring_shape[1].get_length();
-    NODE_SHAPE_INFER_CHECK(op, input_shapes, block_s > 0, "q_windows block_s must be positive.");
-    NODE_SHAPE_INFER_CHECK(op,
-                           input_shapes,
-                           lk_cache % block_s == 0,
-                           "k_ring_windows Lk_cache (",
-                           lk_cache,
-                           ") must be divisible by block_s (",
-                           block_s,
-                           ").");
-    return DimType(lk_cache / block_s);
-}
-
+// Shapes of DraftBlockMask. The geometry (window counts, the layout rules) is resolved once by
+// resolve_draft_block_mask() (ops/common/draft_block_mask_resolve.hpp), which the GPU provider uses as well; this function
+// keeps the per-input rank checks and renders the failures resolve_* reports for a malformed node.
 template <class T, class TRShape = result_shape_t<T>>
 std::vector<TRShape> shape_infer(const DraftBlockMask* op, const std::vector<T>& input_shapes) {
     using DimType = typename T::value_type;
@@ -59,7 +23,6 @@ std::vector<TRShape> shape_infer(const DraftBlockMask* op, const std::vector<T>&
                            "DraftBlockMask expects 6 inputs.");
 
     const auto& q_shape = input_shapes[DraftBlockMask::Q_WINDOWS];
-    const auto& k_ring_shape = input_shapes[DraftBlockMask::K_RING];
     const auto& k_cur_shape = input_shapes[DraftBlockMask::K_CUR];
     const auto& mask_shape = input_shapes[DraftBlockMask::LOCAL_MASK];
 
@@ -76,30 +39,37 @@ std::vector<TRShape> shape_infer(const DraftBlockMask* op, const std::vector<T>&
                                idx == DraftBlockMask::TOPK ? "topk" : "valid_slots",
                                " input must be rank 0 or 1.");
     }
-
-    // The rank of k_ring_windows follows its layout: rank 3 pre-windowed floating-point, rank 4 the raw u8 cache.
     NODE_SHAPE_INFER_CHECK(op,
                            input_shapes,
-                           k_ring_shape.rank().compatible(op->is_k_ring_compressed() ? 4 : 3),
-                           "k_ring_windows must be rank ",
-                           op->is_k_ring_compressed() ? 4 : 3,
-                           " for k_ring_layout '",
-                           op->get_k_ring_layout(),
-                           "'.");
-    NODE_SHAPE_INFER_CHECK(op, input_shapes, k_cur_shape.rank().compatible(3), "k_cur_windows must be rank 3.");
+                           k_cur_shape.rank().compatible(3),
+                           "k_cur_windows must be rank 3.");
+
+    DraftBlockMaskGeometry g;
+    DraftBlockMaskInputs in;
+    in.rank = [&](size_t i) {
+        return input_shapes[i].rank().is_static() ? input_shapes[i].rank().get_length() : int64_t{-1};
+    };
+    in.dim = [&](size_t i, size_t d) {
+        const auto& shape = input_shapes[i];
+        return shape.rank().is_static() && shape.rank().get_length() > static_cast<int>(d) && shape[d].is_static()
+                   ? shape[d].get_length()
+                   : int64_t{-1};
+    };
+    const auto fail = [&](const std::string& why) {
+        NODE_SHAPE_INFER_CHECK(op, input_shapes, false, why);
+    };
+    if (!resolve_draft_block_mask(op->get_k_ring_layout(), in, g, fail)) {
+        return {TRShape{}};  // resolve_* always reports through `fail`, which throws
+    }
 
     const auto num_heads = op->get_num_heads();
-    const DimType Nq = q_shape.rank().is_static() ? q_shape[0] : DimType();
-    const DimType D = q_shape.rank().is_static() ? q_shape[2] : DimType();
-
-    // Total output key-window columns: Nk_ring + Nk_cur (a plain sum -- unlike BlockSparseAttention's block-count
-    // columns, DraftBlockMask's output columns map 1:1 to input windows, no block_size division involved).
-    const DimType Nk_ring = derive_nk_ring(op, input_shapes);
-    const DimType Nk_cur = k_cur_shape.rank().is_static() ? k_cur_shape[0] : DimType();
-    DimType Nk;
-    if (Nk_ring.is_static() && Nk_cur.is_static()) {
-        Nk = DimType(Nk_ring.get_length() + Nk_cur.get_length());
-    }
+    // Nq is carried over verbatim (symbol and interval): a consumer of the mask indexes it with the same axis as
+    // q_windows. A query of dynamic rank has no extent to carry over.
+    const auto Nq = q_shape.rank().is_static() ? DimType(q_shape[0]) : DimType();
+    const DimType D = g.feature_dim;
+    const DimType Nk_ring = g.nk_ring;
+    const DimType Nk_cur = g.num_k_cur_windows;
+    const DimType Nk = g.nk;
 
     if (D.is_static()) {
         NODE_SHAPE_INFER_CHECK(op,

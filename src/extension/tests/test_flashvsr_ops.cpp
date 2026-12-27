@@ -941,6 +941,88 @@ TEST(DraftBlockMaskOp, Rank4KRingMustBeU8) {
     }
 }
 
+// The rank of k_ring_windows is read, not folded: an unknown rank is compatible with both forms, a known rank must be
+// the form the layout names. Rank 0 (a scalar) carries no window, so it is refused like any other wrong rank; the
+// negative case below fails if "rank unknown" and "rank 0" are read as one value again.
+TEST(DraftBlockMaskOp, Rank0KRingIsRejectedUnlikeAnUnknownRank) {
+    // Rank 0: refused, with the message of a wrongly ranked ring.
+    for (const char* layout : {DraftBlockMask::kLayoutUncompressed, DraftBlockMask::kLayoutU8ByToken}) {
+        SCOPED_TRACE(layout);
+        const bool compressed = std::string(layout) != DraftBlockMask::kLayoutUncompressed;
+        const auto ring = compressed ? P(element::u8, PartialShape{}) : P(element::f16, PartialShape{});
+        expect_validation_error(
+            [&] {
+                DraftBlockMask(P(element::f16, {4, 4, 8}),
+                               ring,
+                               P(element::f16, {2, 4, 8}),
+                               P(element::boolean, {2, 2}),
+                               I32(2),
+                               I32(1),
+                               2,
+                               2,
+                               layout);
+            },
+            compressed ? "k_ring_windows must be rank 4 for k_ring_layout 'u8_by_token'"
+                       : "k_ring_windows must be rank 3 for k_ring_layout 'uncompressed'");
+    }
+    // An unknown rank is not a rank 0: the same node with a fully dynamic k_ring_windows is accepted.
+    EXPECT_NO_THROW(DraftBlockMask(P(element::f16, {4, 4, 8}),
+                                   P(element::f16, PartialShape::dynamic()),
+                                   P(element::f16, {2, 4, 8}),
+                                   P(element::boolean, {2, 2}),
+                                   I32(2),
+                                   I32(1),
+                                   2,
+                                   2,
+                                   DraftBlockMask::kLayoutUncompressed));
+}
+
+// The output's Nq is q_windows' own extent: its symbol and its interval are carried over verbatim (they describe the same
+// axis of the same node), while the derived extents get their own plain dimension. Dropping the symbol (e.g. by
+// rebuilding the dimension from its value) is what this test fails on.
+TEST(DraftBlockMaskOp, OutputNqKeepsTheQuerySymbolAndInterval) {
+    // A query of unknown rank carries no Nq to copy: indexing its extent by value would throw (the output's Nq is dynamic).
+    auto unknown = P(element::f16, PartialShape::dynamic());
+    EXPECT_NO_THROW({
+        DraftBlockMask no_throw(unknown,
+                                P(element::f16, {4, 128, 4}),
+                                P(element::f16, {2, 128, 4}),
+                                P(element::u8, {2, 2}),
+                                I32(2),
+                                I32(1),
+                                2,
+                                2);
+        EXPECT_EQ(no_throw.get_output_partial_shape(0), (PartialShape{1, 2, Dimension::dynamic(), 6}));
+    });
+    const auto symbol = std::make_shared<ov::Symbol>();
+    auto q_shape = PartialShape{Dimension::dynamic(), 128, 4};
+    q_shape[0].set_symbol(symbol);
+    auto q = std::make_shared<ov::op::v0::Parameter>(element::f16, q_shape);
+    auto op = std::make_shared<DraftBlockMask>(q->output(0),
+                                               P(element::f16, {4, 128, 4}),
+                                               P(element::f16, {2, 128, 4}),
+                                               P(element::boolean, {2, 2}),
+                                               I32(2),
+                                               I32(1),
+                                               2,
+                                               2);
+    const auto out = op->get_output_partial_shape(0);
+    ASSERT_EQ(out.rank().get_length(), 4);
+    EXPECT_TRUE(out[2].get_symbol() == symbol);
+    EXPECT_EQ(out[2], Dimension::dynamic());
+    // A known interval is carried over too (not collapsed to its static value, and not widened).
+    auto ranged = std::make_shared<ov::op::v0::Parameter>(element::f16, PartialShape{Dimension(8, 16), 128, 4});
+    auto op2 = std::make_shared<DraftBlockMask>(ranged->output(0),
+                                                P(element::f16, {4, 128, 4}),
+                                                P(element::f16, {2, 128, 4}),
+                                                P(element::boolean, {2, 2}),
+                                                I32(2),
+                                                I32(1),
+                                                2,
+                                                2);
+    EXPECT_EQ(op2->get_output_partial_shape(0)[2], Dimension(8, 16));
+}
+
 TEST(DraftBlockMaskOp, InvalidLayoutAndLayoutRankMismatchAreRejected) {
     // Unknown layout string.
     expect_validation_error(

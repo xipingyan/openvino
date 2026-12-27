@@ -18,6 +18,7 @@
 #include "openvino/core/node.hpp"
 #include "openvino/core/type/bfloat16.hpp"
 #include "openvino/core/type/float16.hpp"
+#include "openvino/extension/dev/ops/ve1/draft_block_mask.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/multiply.hpp"
@@ -1315,4 +1316,133 @@ TEST(DraftBlockMaskProviderLogic, DispatchesEveryStage) {
     provider.dispatch(4, rv, d);
     ASSERT_EQ(d.scalars.size(), 4u);
     EXPECT_EQ(d.scalars[3].v.i32, 3);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// P3: the op and the provider read one resolution. The same malformed node must be refused by both, with the node's own
+// validation failure reporting the malformed input and the provider's validate() returning false for that same view.
+// ---------------------------------------------------------------------------------------------------------------
+
+namespace {
+
+using ov::op::extension::ve1::DraftBlockMask;
+
+// Builds an op from static inputs and reports the
+// validation failure, or "" when the op accepts the node.
+template <class Make>
+std::string op_error(Make&& make) {
+    try {
+        make();
+    } catch (const ov::NodeValidationFailure& e) {
+        return e.what();
+    }
+    return {};
+}
+
+ov::Output<ov::Node> p(const ov::element::Type& t, const ov::Shape& shape, const std::string& name) {
+    auto param = std::make_shared<ov::op::v0::Parameter>(t, shape);
+    param->set_friendly_name(name);
+    param->output(0).set_names({name});
+    return param->output(0);
+}
+
+// The two sides of one malformed node: the op's message (empty = accepted) and the provider's verdict.
+struct TwoSides {
+    std::string op;
+    bool provider = false;
+};
+
+template <class MakeOp, class Provider>
+TwoSides both_sides(MakeOp&& make_op, const Provider& provider, const NodeView& view) {
+    TwoSides r;
+    r.op = op_error(make_op);
+    r.provider = provider.validate(view);
+    return r;
+}
+
+}  // namespace
+
+TEST(DraftBlockMaskProviderLogic, MalformedRingIsRefusedByTheOpAndTheProvider) {
+    DraftBlockMaskProvider provider;
+    const auto mask = ov::op::v0::Constant::create(ov::element::u8, {2, 2}, {1});
+    const auto topk = ov::op::v0::Constant::create(ov::element::i64, {1}, {2});
+    const auto slots = ov::op::v0::Constant::create(ov::element::i64, {1}, {2});
+    const auto q = p(ov::element::f16, {4, 128, 4}, "q");
+    const auto k_cur = p(ov::element::f16, {2, 128, 4}, "k_cur");
+    // The raw int8 cache of the helper is [1, 512, 2, 6]: 512 is not a whole number of 128-token windows.
+    auto view = make_dbm_view(2, "u8_by_token");
+    set_dim(view.inputs[1], 1, 500);
+    const auto ring = p(ov::element::u8, {1, 500, 2, 6}, "k");
+    const auto sides = both_sides(
+        [&] { DraftBlockMask(q, ring, k_cur, mask, topk, slots, 2, 2, DraftBlockMask::kLayoutU8ByToken); },
+        provider,
+        view);
+    EXPECT_EQ(sides.op.empty(), sides.provider) << "op: " << sides.op;
+    EXPECT_FALSE(sides.op.empty()) << "the cache is not a whole number of windows: neither side may accept it";
+
+    // A batched raw cache (one batch slice only).
+    auto batched = make_dbm_view(2, "u8_by_token");
+    set_dim(batched.inputs[1], 0, 2);
+    const auto batched_ring = p(ov::element::u8, {2, 512, 2, 6}, "k");
+    const auto batched_sides = both_sides(
+        [&] { DraftBlockMask(q, batched_ring, k_cur, mask, topk, slots, 2, 2, DraftBlockMask::kLayoutU8ByToken); },
+        provider,
+        batched);
+    EXPECT_EQ(batched_sides.op.empty(), batched_sides.provider) << "op: " << batched_sides.op;
+    EXPECT_FALSE(batched_sides.op.empty());
+
+    // The well-formed ring: both accept.
+    const auto ok_ring = p(ov::element::u8, {1, 512, 2, 6}, "k");
+    EXPECT_TRUE(op_error([&] { DraftBlockMask(q, ok_ring, k_cur, mask, topk, slots, 2, 2, DraftBlockMask::kLayoutU8ByToken); }).empty());
+    EXPECT_TRUE(provider.validate(make_dbm_view(2, "u8_by_token")));
+}
+
+// R5 makes a dynamic dimension unreadable (static_dim() throws), so validate() cannot see the run-time batch at compile
+// time. P4: a dynamic ring is only valid for a run-time batch of 1; at run time the plugin calls infer_outputs() with the
+// real shapes, and its throw is the only guard.
+TEST(DraftBlockMaskProviderLogic, DynamicRingRejectsRunTimeBatchAboveOne) {
+    DraftBlockMaskProvider provider;
+    // The helper's batch-1 geometry: Nq = 4 windows, Nk_cur = 2 windows, HW = 2, Nk_ring = 4 windows over 2 slots.
+    for (const char* layout : {"uncompressed", "u8_by_token", "u8_by_channel"}) {
+        const bool compressed = std::string(layout) != "uncompressed";
+        auto view = make_dbm_view(2, layout);
+        set_dim(view.inputs[0], 0, 4);
+        set_dim(view.inputs[2], 0, 2);
+        set_dim(view.inputs[1], compressed ? 1 : 0, -1);  // the ring length: the node's only dynamic extent
+        ASSERT_TRUE(provider.validate(view)) << layout;
+        EXPECT_NO_THROW(provider.infer_outputs(view)) << layout << " a dynamic ring at batch 1";
+        if (compressed) {
+            // The raw cache carries the batch: its slice axis is read by the pooling stage, and a dynamic ring supports
+            // one slice only.
+            for (const int64_t batch : {2, 4}) {
+                auto batched = view;
+                set_dim(batched.inputs[1], 0, batch);
+                EXPECT_FALSE(provider.validate(batched)) << layout << " run-time batch " << batch;
+                EXPECT_THROW(provider.infer_outputs(batched), ov::Exception) << layout << " run-time batch " << batch;
+            }
+        }
+        // A node without a dynamic ring keeps whatever extent it was compiled for.
+        auto static_ring = view;
+        set_dim(static_ring.inputs[1], compressed ? 1 : 0, compressed ? 512 : 4);
+        EXPECT_NO_THROW(provider.infer_outputs(static_ring)) << layout << " a static ring";
+    }
+}
+
+// P4: the rejection is reachable and carries the resolution's own reason, i.e. the resolution's message (not a bare
+// "unsupported node") is what an operator reading the failure gets.
+TEST(DraftBlockMaskProviderLogic, BatchedRingIsReportedAsASingleBatchSlice) {
+    DraftBlockMaskProvider provider;
+    for (const char* layout : {"u8_by_token", "u8_by_channel"}) {
+        auto view = make_dbm_view(2, layout);
+        set_dim(view.inputs[1], 0, 2);
+        EXPECT_FALSE(provider.validate(view)) << layout;
+        // The provider's infer_outputs() reports the same resolution failure with its reason; the plugin never gets
+        // there for this node (validate() already refused it), so this only checks the message is not lost.
+        try {
+            provider.infer_outputs(view);
+            ADD_FAILURE() << layout << ": a batched raw cache resolved";
+        } catch (const ov::Exception& e) {
+            EXPECT_NE(std::string(e.what()).find("single batch slice"), std::string::npos) << e.what();
+        }
+    }
 }

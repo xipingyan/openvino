@@ -11,11 +11,13 @@
 #include "cm_provider_utils.hpp"
 #include "embedded_kernels.hpp"
 #include "openvino/extension/dev/ops/ve1/draft_block_mask.hpp"
+#include "ops/common/draft_block_mask_resolve.hpp"
 
 namespace ov::op::extension::gpu {
 namespace {
 
 using namespace ov::intel_gpu::ext;
+using namespace ov::op::extension::ve1;
 
 // Work items finding the top-k threshold of one (head, temporal group); TOPK_LOCAL_SIZE of the kernel.
 constexpr size_t kTopkLocalSize = 32;
@@ -198,6 +200,27 @@ bool is_int(const ov::element::Type& t) {
     return t == ov::element::i32 || t == ov::element::i64;
 }
 
+// The geometry rules the operation's shape inference applies (ops/common/draft_block_mask_resolve.hpp), read from a
+// node view. `why` receives the first broken rule.
+bool resolve_view(const NodeView& view, DraftBlockMaskGeometry& g, std::string& why) {
+    DraftBlockMaskInputs in;
+    in.rank = [&](size_t i) {
+        return static_cast<int64_t>(view.inputs.at(i).rank());
+    };
+    in.dim = [&](size_t i, size_t d) {
+        return static_or_dynamic(view.inputs.at(i), d);
+    };
+    in.type = [&](size_t i) {
+        return view.inputs.at(i).type;
+    };
+    return resolve_draft_block_mask(view.attrs.at("k_ring_layout").as<std::string>(),
+                                    in,
+                                    g,
+                                    [&](const std::string& reason) {
+                                        why = reason;
+                                    });
+}
+
 }  // namespace
 
 std::string DraftBlockMaskProvider::content_hash() const {
@@ -229,11 +252,6 @@ bool DraftBlockMaskProvider::validate(const NodeView& view) const {
                      : (k.type != ov::element::f16 || k.rank() != 3)) {
         return false;
     }
-    // The raw cache is one batch slice: its dim 0 selects the slice the pooling stage reads, and the mask is computed once
-    // for batch 1, so a statically batched cache would silently read batch 0 of every later batch.
-    if (c.compressed && is_static_dim(k, 0) && k.static_dim(0) != 1) {
-        return false;
-    }
     if (!is_static_dim(k, 2) || q.type != ov::element::f16) {
         return false;
     }
@@ -246,27 +264,21 @@ bool DraftBlockMaskProvider::validate(const NodeView& view) const {
     if (!is_int(view.inputs[kTopk].type) || !is_int(view.inputs[kValidSlots].type)) {
         return false;
     }
-    return true;
+    // Extent rules that depend on a dynamic dimension are left to shape inference and the run-time dispatch.
+    DraftBlockMaskGeometry g;
+    std::string why;
+    return resolve_view(view, g, why) && (g.data_type.is_dynamic() || g.data_type.is_real());
 }
 
 std::vector<TensorDesc> DraftBlockMaskProvider::infer_outputs(const NodeView& view) const {
     const auto& q = view.inputs.at(kQ);
-    const auto& k = view.inputs.at(kKRing);
-    // Dynamic extents stay dynamic: infer_outputs() propagates the shape it was given and must not throw on a view whose
-    // dimension is unknown.
-    int64_t nk_ring = -1;
-    if (k.rank() == 4) {
-        const int64_t nk_ring_dim = static_or_dynamic(k, 1);
-        const int64_t block_s = static_or_dynamic(q, 1);
-        if (nk_ring_dim >= 0 && q.rank() == 3 && block_s > 0) {
-            nk_ring = nk_ring_dim / block_s;
-        }
-    } else if (k.rank() > 0) {
-        nk_ring = static_or_dynamic(k, 0);
+    DraftBlockMaskGeometry g;
+    std::string why;
+    if (!resolve_view(view, g, why)) {
+        OPENVINO_THROW(view.provider_id, ": the node view does not resolve to a DraftBlockMask geometry: ", why);
     }
-    const int64_t nk_cur = static_or_dynamic(view.inputs.at(kKCur), 0);
-    const int64_t nk = nk_ring >= 0 && nk_cur >= 0 ? nk_ring + nk_cur : -1;
     // One batch slice: the mask is batch-independent, the attention ops broadcast a mask of batch 1.
+    const int64_t nk = g.nk.is_static() ? g.nk.get_length() : -1;
     TensorDesc out{ov::element::u8,  // boolean mask, one byte per element
                    {1, get_config(view).num_heads, static_or_dynamic(q, 0), nk}};
     return {out};
