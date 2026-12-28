@@ -109,6 +109,21 @@ with `ext_provider`, `ext_attr.*` and the fused op names), supports static and d
 `provider_id` + `content_hash` in exported blobs so cached models are rebuilt when the kernels change. The adapter
 `src/gpu/binder/` has no `#if OV_GPU_EXTENSION_SPI_VERSION`: it is built for exactly one SPI.
 
+Every FlashVSR kernel exists twice, with the same arguments: CM (`src/gpu/ve1/kernels/cm/`) and OpenCL C
+(`src/gpu/ve1/kernels/ocl/`, private headers in `ocl/include/`). The providers pick one implementation per device
+(`select_kernel_impl()` in `src/gpu/ve1/providers/cm_provider_utils.hpp`):
+
+| Implementation | Device | Kernels |
+|---|---|---|
+| `cm` (default when available) | CM JIT + systolic arrays | CM, DPAS |
+| `ocl_xmx` | no CM, systolic arrays, Xe-HPC or Xe2+ | OpenCL C, `USE_XMX=1`: DPAS through `cl_intel_subgroup_matrix_multiply_accumulate`, 2D block loads (`cl_intel_subgroup_2d_block_io`), 256 GRF |
+| `ocl` | fp16 | OpenCL C, `USE_XMX=0`: portable subgroups of 16 and scalar FMAs |
+
+The developer variable `OV_EXT_GPU_KERNEL_IMPL=cm|ocl_xmx|ocl` forces an implementation the device supports (A/B
+comparison); it is part of the provider content hash, so a cached model is rebuilt when it changes. On PTL (FlashVSR,
+720p, 33 frames) `ocl_xmx` is bit-exact with `cm` at the same speed; `ocl` is a functional fallback (PSNR 49.8 dB
+against `cm`, about 12x slower).
+
 ## Tests
 
 ```bash

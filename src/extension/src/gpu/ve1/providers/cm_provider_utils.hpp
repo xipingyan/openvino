@@ -6,6 +6,7 @@
 #pragma once
 
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <iomanip>
 #include <locale>
@@ -42,6 +43,55 @@ inline std::string jit_float(float v) {
 inline bool cm_device_supported(const ov::intel_gpu::ext::DeviceCaps& caps) {
     return caps.cm_jit_supported && caps.supports_immad;
 }
+
+/// Kernel implementation of a FlashVSR operation.
+///   CM       the CM kernels (DPAS, Xe1 / Xe2+)
+///   OCL      portable OpenCL C kernels: 16-wide subgroups and fp16 only
+///   OCL_XMX  OpenCL C kernels with DPAS (cl_intel_subgroup_matrix_multiply_accumulate, 16-wide): Xe-HPC, Xe2+
+enum class KernelImpl { CM, OCL, OCL_XMX };
+
+inline bool ocl_device_supported(const ov::intel_gpu::ext::DeviceCaps& caps) {
+    return caps.supports_fp16;
+}
+
+inline bool ocl_xmx_supported(const ov::intel_gpu::ext::DeviceCaps& caps) {
+    using ov::intel_gpu::ext::GpuArch;
+    const auto arch = static_cast<uint32_t>(caps.arch);
+    return ocl_device_supported(caps) && caps.supports_immad &&
+           (caps.arch == GpuArch::XE_HPC || arch >= static_cast<uint32_t>(GpuArch::XE2));
+}
+
+/// CM when it is available, else OCL_XMX, else OCL. The developer variable OV_EXT_GPU_KERNEL_IMPL=cm|ocl|ocl_xmx
+/// forces an implementation (A/B comparison); a choice the device cannot run falls back to the default order.
+inline KernelImpl select_kernel_impl(const ov::intel_gpu::ext::DeviceCaps& caps) {
+    if (const char* env = std::getenv("OV_EXT_GPU_KERNEL_IMPL")) {
+        const std::string v(env);
+        if (v == "ocl" && ocl_device_supported(caps)) {
+            return KernelImpl::OCL;
+        }
+        if (v == "ocl_xmx" && ocl_xmx_supported(caps)) {
+            return KernelImpl::OCL_XMX;
+        }
+    }
+    if (cm_device_supported(caps)) {
+        return KernelImpl::CM;
+    }
+    return ocl_xmx_supported(caps) ? KernelImpl::OCL_XMX : KernelImpl::OCL;
+}
+
+inline bool kernel_device_supported(const ov::intel_gpu::ext::DeviceCaps& caps) {
+    return cm_device_supported(caps) || ocl_device_supported(caps);
+}
+
+/// Content hash suffix of the OV_EXT_GPU_KERNEL_IMPL override: an imported compiled model must have been built with
+/// the same kernel implementation (the stage binaries are restored, the dispatch geometry is recomputed).
+inline std::string kernel_impl_hash_tag() {
+    const char* env = std::getenv("OV_EXT_GPU_KERNEL_IMPL");
+    return env ? std::string(";impl=") + env : std::string();
+}
+
+/// Subgroup size of every OCL kernel.
+inline constexpr size_t kOclSimd = 16;
 
 /// q_step (REG_N of the CM kernels): 16 on Xe2+, 8 on Xe1 (GRF width 512 vs 256 bits).
 inline size_t cm_q_step(const ov::intel_gpu::ext::DeviceCaps& caps) {

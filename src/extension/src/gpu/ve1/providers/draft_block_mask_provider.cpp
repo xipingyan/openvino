@@ -120,18 +120,28 @@ int32_t valid_k_windows_cache(const RuntimeView& view, const Config& c, const Ge
     return static_cast<int32_t>(valid_slots) * static_cast<int32_t>(g.windows_per_slot);
 }
 
-StageSpec make_stage(std::string name, const char* source) {
+// The OCL kernels take the arguments of their CM counterparts in the same order: only the source, the language and
+// the dispatch geometry differ.
+StageSpec make_stage(std::string name, KernelImpl impl, const char* cm_source, const char* ocl_source) {
     StageSpec s;
     s.name = std::move(name);
-    s.language = KernelLanguage::CM;
-    s.source = source;
-    s.build_options = cm_build_options();
+    if (impl == KernelImpl::CM) {
+        s.language = KernelLanguage::CM;
+        s.source = cm_source;
+        s.build_options = cm_build_options();
+    } else {
+        s.language = KernelLanguage::OCL;
+        s.source = ocl_source;
+    }
     return s;
 }
 
-StageSpec pool_stage(const Config& c, const Geometry& g, PoolSource src) {
+StageSpec pool_stage(const Config& c, const Geometry& g, PoolSource src, KernelImpl impl) {
     static const char* names[] = {"pool_q", "pool_k", "pool_k_cur"};
-    auto s = make_stage(names[static_cast<int>(src)], kernels::draft_block_mask_pool_cm);
+    auto s = make_stage(names[static_cast<int>(src)],
+                        impl,
+                        kernels::draft_block_mask_pool_cm,
+                        kernels::draft_block_mask_pool_cl);
     s.defines = {{"NUM_HEADS", std::to_string(g.num_heads)},
                  {"HEAD_DIM", std::to_string(g.head_dim)},
                  {"WINDOW_TOKENS", std::to_string(g.block_s)},
@@ -149,8 +159,11 @@ StageSpec pool_stage(const Config& c, const Geometry& g, PoolSource src) {
     return s;
 }
 
-StageSpec score_softmax_stage(const Geometry& g) {
-    auto s = make_stage("score_softmax", kernels::draft_block_mask_score_softmax_cm);
+StageSpec score_softmax_stage(const Geometry& g, KernelImpl impl) {
+    auto s = make_stage("score_softmax",
+                        impl,
+                        kernels::draft_block_mask_score_softmax_cm,
+                        kernels::draft_block_mask_score_softmax_cl);
     s.defines = {{"NUM_HEADS", std::to_string(g.num_heads)},
                  {"HEAD_DIM", std::to_string(g.head_dim)},
                  {"HAS_CACHE_VALID_MASK", "1"},
@@ -169,8 +182,9 @@ StageSpec score_softmax_stage(const Geometry& g) {
     return s;
 }
 
-StageSpec topk_stage(const Geometry& g) {
-    auto s = make_stage("topk_mask", kernels::draft_block_mask_topk_mask_cm);
+StageSpec topk_stage(const Geometry& g, KernelImpl impl) {
+    auto s =
+        make_stage("topk_mask", impl, kernels::draft_block_mask_topk_mask_cm, kernels::draft_block_mask_topk_mask_cl);
     s.defines = {{"NUM_HEADS", std::to_string(g.num_heads)}, {"TOPK_LOCAL_SIZE", std::to_string(kTopkLocalSize)}};
     s.args = {{ArgKind::INTERNAL, PROBS},
               {ArgKind::OUTPUT, 0},
@@ -195,12 +209,14 @@ std::string DraftBlockMaskProvider::content_hash() const {
     // Provider logic (every source of the library) and kernel sources: a change invalidates cached models that
     // contain the operation.
     return std::string(kernels::sources_hash) + ":" + kernels::draft_block_mask_pool_cm_hash + ";" +
-           kernels::draft_block_mask_score_softmax_cm_hash + ";" + kernels::draft_block_mask_topk_mask_cm_hash;
+           kernels::draft_block_mask_score_softmax_cm_hash + ";" + kernels::draft_block_mask_topk_mask_cm_hash + ";" +
+           kernels::draft_block_mask_pool_cl_hash + ";" + kernels::draft_block_mask_score_softmax_cl_hash + ";" +
+           kernels::draft_block_mask_topk_mask_cl_hash + kernel_impl_hash_tag();
 }
 
 bool DraftBlockMaskProvider::validate(const NodeView& view) const {
     // Fixed arity: [q, k_ring, k_cur, local_mask, topk, valid_slots].
-    if (view.inputs.size() != Input::kInputs || view.outputs.size() != 1 || !cm_device_supported(view.device)) {
+    if (view.inputs.size() != Input::kInputs || view.outputs.size() != 1 || !kernel_device_supported(view.device)) {
         return false;
     }
     const auto c = get_config(view);
@@ -266,11 +282,12 @@ std::vector<uint32_t> DraftBlockMaskProvider::host_read_inputs(const NodeView& /
 std::vector<StageSpec> DraftBlockMaskProvider::make_stages(const NodeView& view) const {
     const auto c = get_config(view);
     const auto g = get_geometry(view, c);
-    return {pool_stage(c, g, PoolSource::QUERY),
-            pool_stage(c, g, PoolSource::KEY_CACHE),
-            pool_stage(c, g, PoolSource::KEY_CUR),
-            score_softmax_stage(g),
-            topk_stage(g)};
+    const auto impl = select_kernel_impl(view.device);
+    return {pool_stage(c, g, PoolSource::QUERY, impl),
+            pool_stage(c, g, PoolSource::KEY_CACHE, impl),
+            pool_stage(c, g, PoolSource::KEY_CUR, impl),
+            score_softmax_stage(g, impl),
+            topk_stage(g, impl)};
 }
 
 std::vector<BufferSpec> DraftBlockMaskProvider::internal_buffers(const RuntimeView& view) const {
@@ -298,25 +315,27 @@ std::vector<uint32_t> DraftBlockMaskProvider::execution_order(const RuntimeView&
 void DraftBlockMaskProvider::dispatch(uint32_t stage_idx, const RuntimeView& view, DispatchSpec& out) const {
     const auto c = get_config(view);
     const auto g = get_geometry(view, c);
+    // OCL: one subgroup (lws kOclSimd along dim 0) per CM thread of the pool / score_softmax stages.
+    const size_t simd = select_kernel_impl(view.device) == KernelImpl::CM ? 1 : kOclSimd;
     out.scalars.clear();
-    out.lws = {1, 1, 1};
+    out.lws = {simd, 1, 1};
 
     switch (stage_idx) {
     case POOL_Q:
-        out.gws = {g.Nq, g.num_heads, 1};
+        out.gws = {g.Nq * simd, g.num_heads, 1};
         return;
     case POOL_K:
-        out.gws = {g.Nk_cache, g.num_heads, 1};
+        out.gws = {g.Nk_cache * simd, g.num_heads, 1};
         if (c.compressed) {
             out.scalars.push_back(Scalar::make_i32(static_cast<int32_t>(g.Nk_cache * g.block_s)));  // lk_cache_raw
         }
         return;
     case POOL_K_CUR:
-        out.gws = {g.Nk_cur, g.num_heads, 1};
+        out.gws = {g.Nk_cur * simd, g.num_heads, 1};
         out.scalars.push_back(Scalar::make_i32(static_cast<int32_t>(g.Nk_cache)));  // out_row_offset
         return;
     case SCORE_SOFTMAX:
-        out.gws = {g.Nq, g.num_heads, 1};
+        out.gws = {g.Nq * simd, g.num_heads, 1};
         out.scalars = {Scalar::make_i32(static_cast<int32_t>(g.Nq)),
                        Scalar::make_i32(static_cast<int32_t>(g.Nk)),
                        Scalar::make_i32(static_cast<int32_t>(g.hw_q)),

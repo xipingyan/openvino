@@ -81,11 +81,13 @@ Because the IR reader walks the XML `<input>` `<port>` list by index and address
 
 Serialization always writes `ve1`: the legacy version is read-only.
 
-## GPU (CM provider `DraftBlockMask@ve1`)
+## GPU (provider `DraftBlockMask@ve1`)
 
 Stages `pool_q`, `pool_k`, `pool_k_cur`, `score_softmax`, `topk_mask`. `topk` / `valid_slots` are read on the host before
 each execution; `pool_k` is skipped while `valid_slots == 0`. The `topk_mask` stage writes the single batch slice.
-Requires CM JIT support, systolic arrays and f16 windows.
+Requires f16 windows. CM kernels when the device has CM JIT support and systolic arrays, else the OpenCL C kernels of
+`src/gpu/ve1/kernels/ocl/` (same arguments; `pool_*` and `score_softmax` run one subgroup of 16 per CM thread, and
+reduce in the CM order so the mask is identical).
 
 ## CPU
 

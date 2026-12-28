@@ -67,10 +67,20 @@ the old XML.
 
 Serialization always writes `ve1`: the legacy version is read-only.
 
-## GPU (CM providers `BlockSparseAttention@ve1`, `DualSourceBlockSparseAttention@ve1`, `BlockSparseAttentionWithCacheWrite@ve1`)
+## GPU (providers `BlockSparseAttention@ve1`, `DualSourceBlockSparseAttention@ve1`, `BlockSparseAttentionWithCacheWrite@ve1`)
 
-- Requires CM JIT support and systolic arrays; f16 query/key/value; `block_size_q == block_size_kv` in {128, 256};
-  `Ev == E`.
+- CM kernels when the device has CM JIT support and systolic arrays, else the OpenCL C kernels of
+  `src/gpu/ve1/kernels/ocl/` (see the GPU section of the [README](../../README.md)); f16 query/key/value;
+  `block_size_q == block_size_kv` in {128, 256}; `Ev == E`; OpenCL: `E % 16 == 0` (`E % 32 == 0` with XMX).
+- OpenCL prefill (`rtext_ocl_bsa_prefill.hpp`, shared by `prefill` and `prefill_multisource`): work-groups of 256
+  queries, one query per work item, subgroups of 16 queries skip the KV blocks their query block masks. Per step of 16
+  keys, online softmax in float with `exp2` (Q pre-scaled by `scale * log2(e)`), P rounded to half for P*V, as in CM.
+  XMX: S = K * Q^T and O = P * V with DPAS, f16 K/V read with 2D block loads (V with the VNNI transform), an int8
+  cache dequantized once per work-group into a double-buffered SLM chunk of 32 tokens. Without XMX every source is
+  staged through SLM and accumulated with scalar FMAs.
+- OpenCL decode: one subgroup per (batch, head, KV partition), then the same finalization as CM. Cache write: one
+  work item per 8 channels (f16), one subgroup per token and head (int8 by token), one work item per channel and 16
+  tokens of a group (int8 by channel).
 - `block_mask` batch `Bm` is `1` (broadcast across `B`: the kernels index the mask with `b_mask = (Bm == 1 ? 0 : b)`) or
   `B`; the heads dimension must be dense (`Hm == Hq`), while the operation and the reference also accept
   `Hm` in `{1, Hkv}`. A node with a head-broadcast mask is valid in the model but is reported as unsupported by the GPU
