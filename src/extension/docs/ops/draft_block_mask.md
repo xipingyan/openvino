@@ -109,14 +109,14 @@ them from the source model; loading and re-saving a legacy IR keeps the 7th port
 
 Serialization always writes `ve1`: the legacy version is read-only.
 
-## GPU (CM provider `DraftBlockMask@ve1`)
+## GPU (provider `DraftBlockMask@ve1`)
 
 Stages `pool_q`, `pool_k`, `pool_k_cur`, `score_softmax`, `topk_mask`, all of them every execution. `topk` is read on the
 host before each execution; `valid_slots` stays in device memory and is read by `pool_k` and `score_softmax` (no host
 synchronization). The ring length is a dispatch scalar, so the stages of a node with a dynamic ring are built once and
 reused for every later shape: `pool_k` writes a zero row for a ring window that holds no history yet, and `score_softmax`
-masks those columns. The `topk_mask` stage writes the single batch slice. Requires CM JIT support, systolic arrays and f16
-windows.
+masks those columns. The `topk_mask` stage writes the single batch slice. Requires f16 windows. The kernels are OpenCL C
+(`src/gpu/ve1/kernels/ocl/`); `pool_*` and `score_softmax` run one subgroup of 16 per (window, head).
 
 ## CPU
 

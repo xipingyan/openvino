@@ -8,16 +8,16 @@
 #include <cmath>
 
 #include "binder/gpu_runtime_kernel_extension.hpp"
-#include "cm_provider_utils.hpp"
 #include "embedded_kernels.hpp"
 #include "ops/common/kv_cache_packing.hpp"
+#include "provider_utils.hpp"
 
 namespace ov::op::extension::gpu {
 namespace {
 
 using namespace ov::intel_gpu::ext;
 
-// Split-KV partition size of block_sparse_attention_decode.cm (its CMFLA_KV_PARTITION_SIZE).
+// Split-KV partition size of block_sparse_attention_decode.cl (its CMFLA_KV_PARTITION_SIZE).
 constexpr size_t kKvPartitionSize = 256;
 
 enum InternalBuffer : uint32_t { EXP_SUMS = 0, MAX_LOGITS = 1, TMP_OUT = 2 };
@@ -65,7 +65,7 @@ Config get_config(const NodeView& view) {
     return c;
 }
 
-// Mirrors resolve_geometry() of the fork's CM implementation: token counts are 0 while dynamic.
+// Token counts are 0 while dynamic.
 struct Geometry {
     size_t B = 0;
     size_t Lq = 0;
@@ -139,15 +139,43 @@ std::vector<std::pair<std::string, std::string>> attention_defines(const Geometr
 StageSpec make_stage(std::string name, const char* source) {
     StageSpec s;
     s.name = std::move(name);
-    s.language = KernelLanguage::CM;
+    s.language = KernelLanguage::OCL;
     s.source = source;
-    s.build_options = cm_build_options();
     return s;
 }
 
-StageSpec prefill_stage(const Geometry& g, const Config& c) {
-    auto s = make_stage("prefill", kernels::block_sparse_attention_prefill_cm);
+// Only the prefill kernels have an XMX variant. Its 2D block loads read 32 channels: other head sizes use plain OCL.
+void set_prefill_variant(StageSpec& s, const DeviceCaps& caps, size_t head_size) {
+    const bool xmx = head_size % 32 == 0 && select_kernel_impl(caps) == KernelImpl::OCL_XMX;
+    s.defines.emplace_back("USE_XMX", xmx ? "1" : "0");
+    if (xmx) {
+        // Q and the output accumulators of 16 queries stay in registers.
+        s.build_options = "-cl-intel-256-GRF-per-thread";
+    }
+}
+
+// Work-group of the prefill kernels: 256 queries (BSA_WG), one query per work item.
+constexpr size_t kPrefillWg = 256;
+
+void dispatch_prefill(const Geometry& g, DispatchSpec& out) {
+    // Dim 1 = query block, dim 2 = (batch, head): consecutive work-groups attend to the same K/V.
+    out.gws = {1, std::max<size_t>(ceil_div(g.Lq, kPrefillWg), 1), g.B * g.Hq * kPrefillWg};
+    out.lws = {1, 1, kPrefillWg};
+}
+
+// Largest power of two <= cap that divides n (n > 0).
+size_t pow2_divisor(size_t n, size_t cap) {
+    size_t l = 1;
+    while (l * 2 <= cap && n % (l * 2) == 0) {
+        l *= 2;
+    }
+    return l;
+}
+
+StageSpec prefill_stage(const Geometry& g, const Config& c, const DeviceCaps& caps) {
+    auto s = make_stage("prefill", kernels::block_sparse_attention_prefill_cl);
     s.defines = attention_defines(g);
+    set_prefill_variant(s, caps, g.head_size);
     s.defines.emplace_back("CMFLA_IS_CAUSAL", c.causal ? "1" : "0");
     s.defines.emplace_back("HAS_ATTN_MASK_INPUT", "0");
     s.defines.emplace_back("SPARSE_BLOCK_SIZE", std::to_string(c.block_size_kv));
@@ -164,7 +192,7 @@ StageSpec prefill_stage(const Geometry& g, const Config& c) {
 }
 
 StageSpec decode_stage(const Geometry& g, const Config& c) {
-    auto s = make_stage("decode", kernels::block_sparse_attention_decode_cm);
+    auto s = make_stage("decode", kernels::block_sparse_attention_decode_cl);
     s.defines = attention_defines(g);
     s.defines.emplace_back("HAS_ATTN_MASK_INPUT", "0");
     s.defines.emplace_back("CMFLA_KV_PARTITION_SIZE", std::to_string(kKvPartitionSize));
@@ -184,7 +212,7 @@ StageSpec decode_stage(const Geometry& g, const Config& c) {
 }
 
 StageSpec decode_finalization_stage(const Geometry& g) {
-    auto s = make_stage("decode_finalization", kernels::block_sparse_attention_decode_finalization_cm);
+    auto s = make_stage("decode_finalization", kernels::block_sparse_attention_decode_finalization_cl);
     s.defines = {{"CMFLA_HEAD_SIZE", std::to_string(g.head_size)}};
     s.args = {{ArgKind::INTERNAL, EXP_SUMS},
               {ArgKind::INTERNAL, MAX_LOGITS},
@@ -194,9 +222,10 @@ StageSpec decode_finalization_stage(const Geometry& g) {
     return s;
 }
 
-StageSpec prefill_multisource_stage(const Geometry& g, const Config& c) {
-    auto s = make_stage("prefill_multisource", kernels::block_sparse_attention_prefill_multisource_cm);
+StageSpec prefill_multisource_stage(const Geometry& g, const Config& c, const DeviceCaps& caps) {
+    auto s = make_stage("prefill_multisource", kernels::block_sparse_attention_prefill_multisource_cl);
     s.defines = attention_defines(g);
+    set_prefill_variant(s, caps, g.head_size);
     s.defines.emplace_back("SPARSE_BLOCK_SIZE", std::to_string(c.block_size_kv));
     if (g.compressed) {
         s.defines.emplace_back("KV_CACHE_COMPRESSION", c.key_cache_by_channel ? "2" : "1");
@@ -216,7 +245,7 @@ StageSpec prefill_multisource_stage(const Geometry& g, const Config& c) {
 }
 
 StageSpec cache_write_stage(const NodeView& view, const Config& c, bool is_key) {
-    auto s = make_stage(is_key ? "cache_write_k" : "cache_write_v", kernels::block_sparse_attention_cache_write_cm);
+    auto s = make_stage(is_key ? "cache_write_k" : "cache_write_v", kernels::block_sparse_attention_cache_write_cl);
     const uint32_t cache_idx = is_key ? 1 : 2;
     const uint32_t updates_idx = is_key ? 3 : 4;
     const auto& cache = view.inputs.at(cache_idx);
@@ -269,7 +298,8 @@ void dispatch_cache_write(const RuntimeView& view, const Config& c, bool is_key,
     const bool compressed = cache.type == ov::element::u8;
     const bool by_channel = compressed && is_key && c.key_cache_by_channel;
     const size_t num_kv_heads = dim_or_zero(cache, 2);
-    // The kernel iterates the batch through the fastest-varying dimension, so one launch writes every batch of the
+    const size_t head_size = logical_head_size(dim_or_zero(cache, 3), compressed, by_channel);
+    // The kernel iterates the batch through the slowest-varying dimension, so one launch writes every batch of the
     // contiguous [B, n_new*tokens_per_group, ...] updates tensor with the write_indices shared by all of them.
     const size_t batch = dim_or_zero(cache, 0);
     OPENVINO_ASSERT(batch > 0 && dim_or_zero(view.inputs.at(updates_idx), 0) == batch,
@@ -279,6 +309,7 @@ void dispatch_cache_write(const RuntimeView& view, const Config& c, bool is_key,
                     ") must match the cache batch (",
                     batch,
                     ")");
+    const size_t rows = n_new * batch;
     if (by_channel) {
         OPENVINO_ASSERT(tokens_per_group % kByChannelGroupSize == 0,
                         view.provider_id,
@@ -286,13 +317,18 @@ void dispatch_cache_write(const RuntimeView& view, const Config& c, bool is_key,
                         tokens_per_group,
                         ") to be a multiple of ",
                         kByChannelGroupSize);
-        out.gws = {num_kv_heads, tokens_per_group / kByChannelGroupSize, n_new * batch};
+        // One work item per (kv_head, channel) of a 16 token group.
+        out.gws = {num_kv_heads * head_size, tokens_per_group / kByChannelGroupSize, rows};
+        out.lws = {pow2_divisor(out.gws[0], 64), 1, 1};
     } else if (compressed) {
-        out.gws = {num_kv_heads, tokens_per_group, n_new * batch};
+        // One subgroup per (kv_head, token) row.
+        out.gws = {num_kv_heads * kOclSimd, tokens_per_group, rows};
+        out.lws = {kOclSimd, 1, 1};
     } else {
-        out.gws = {num_kv_heads * dim_or_zero(cache, 3) / 16, tokens_per_group, n_new * batch};
+        // One work item per 8 halves.
+        out.gws = {num_kv_heads * head_size / 8, tokens_per_group, rows};
+        out.lws = {pow2_divisor(out.gws[0], 64), 1, 1};
     }
-    out.lws = {1, 1, 1};
     out.scalars = {Scalar::make_i32(static_cast<int32_t>(tokens_per_group)),
                    Scalar::make_i32(static_cast<int32_t>(n_new)),
                    Scalar::make_i32(static_cast<int32_t>(dim_or_zero(cache, 1)))};
@@ -336,9 +372,9 @@ std::vector<StageSpec> single_source_stages(const Geometry& g, const Config& c, 
         return {decode_stage(g, c), decode_finalization_stage(g)};
     }
     if (!is_static_lq(view)) {
-        return {decode_stage(g, c), decode_finalization_stage(g), prefill_stage(g, c)};
+        return {decode_stage(g, c), decode_finalization_stage(g), prefill_stage(g, c, view.device)};
     }
-    return {prefill_stage(g, c)};
+    return {prefill_stage(g, c, view.device)};
 }
 
 }  // namespace
@@ -347,11 +383,11 @@ template <BsaVariant variant>
 std::string BlockSparseAttentionProviderImpl<variant>::content_hash() const {
     // Provider logic (every source of the library) and kernel sources: a change invalidates cached models that
     // contain the operation.
-    return std::string(kernels::sources_hash) + ":" + kernels::block_sparse_attention_prefill_cm_hash + ";" +
-           kernels::block_sparse_attention_prefill_multisource_cm_hash + ";" +
-           kernels::block_sparse_attention_decode_cm_hash + ";" +
-           kernels::block_sparse_attention_decode_finalization_cm_hash + ";" +
-           kernels::block_sparse_attention_cache_write_cm_hash;
+    return std::string(kernels::sources_hash) + ":" + kernels::block_sparse_attention_prefill_cl_hash + ";" +
+           kernels::block_sparse_attention_prefill_multisource_cl_hash + ";" +
+           kernels::block_sparse_attention_decode_cl_hash + ";" +
+           kernels::block_sparse_attention_decode_finalization_cl_hash + ";" +
+           kernels::block_sparse_attention_cache_write_cl_hash + kernel_impl_hash_tag();
 }
 
 template <BsaVariant variant>
@@ -360,7 +396,7 @@ bool BlockSparseAttentionProviderImpl<variant>::validate(const NodeView& view) c
     // BlockSparseAttentionWithCacheWrite 8. The op that builds the node already rejects anything else; this covers a
     // node imported from an IR.
     if (view.inputs.size() != expected_inputs(variant) || view.outputs.size() != 1 ||
-        !cm_device_supported(view.device)) {
+        !ocl_device_supported(view.device)) {
         return false;
     }
     const auto c = get_config<variant>(view);
@@ -431,8 +467,8 @@ bool BlockSparseAttentionProviderImpl<variant>::validate(const NodeView& view) c
     if (is_static_dim(v, 3) && q.static_dim(3) != v.static_dim(3) - (compressed ? kByTokenMetaWidth : 0)) {
         return false;
     }
-    // The decode kernel reads head_size in chunks of 16 without a boundary guard.
-    if (!c.multisource && q.static_dim(3) % 16 != 0) {
+    // The kernels read head_size in chunks of 16 without a boundary guard.
+    if (q.static_dim(3) % 16 != 0) {
         return false;
     }
     return true;
@@ -474,7 +510,7 @@ std::vector<StageSpec> BlockSparseAttentionProviderImpl<variant>::make_stages(co
     const auto c = get_config<variant>(view);
     const auto g = get_geometry(view, c);
     if (c.multisource) {
-        std::vector<StageSpec> stages{prefill_multisource_stage(g, c)};
+        std::vector<StageSpec> stages{prefill_multisource_stage(g, c, view.device)};
         if (c.write_to_cache) {
             stages.push_back(cache_write_stage(view, c, true));
             stages.push_back(cache_write_stage(view, c, false));
@@ -532,8 +568,6 @@ void BlockSparseAttentionProviderImpl<variant>::dispatch(uint32_t stage_idx,
                                                          DispatchSpec& out) const {
     const auto c = get_config<variant>(view);
     const auto g = get_geometry(view, c);
-    const size_t q_step = cm_q_step(view.device);
-    constexpr size_t wg_size = 16;
     out.scalars.clear();
 
     if (c.multisource) {
@@ -542,9 +576,7 @@ void BlockSparseAttentionProviderImpl<variant>::dispatch(uint32_t stage_idx,
             return;
         }
         OPENVINO_ASSERT(stage_idx == PREFILL_MS, view.provider_id, ": unexpected stage ", stage_idx);
-        const size_t wg_count = ceil_div(g.Lq, wg_size * q_step);
-        out.gws = {1, g.B * g.Hq, wg_count * wg_size};
-        out.lws = {1, 1, wg_size};
+        dispatch_prefill(g, out);
         out.scalars.push_back(Scalar::make_f32(read_scale(view, c)));
         out.scalars.push_back(Scalar::make_i32(static_cast<int32_t>(g.Lq)));
         out.scalars.push_back(Scalar::make_i32(static_cast<int32_t>(g.Lk_cache)));
@@ -559,9 +591,7 @@ void BlockSparseAttentionProviderImpl<variant>::dispatch(uint32_t stage_idx,
 
     // stage_idx is the position in the stage list make_stages() returned for this node (SingleSourceStage order).
     if (stage_idx == PREFILL) {
-        const size_t wg_count = ceil_div(g.Lq, wg_size * q_step);
-        out.gws = {1, g.B * g.Hq, wg_count * wg_size};
-        out.lws = {1, 1, wg_size};
+        dispatch_prefill(g, out);
         out.scalars.push_back(Scalar::make_f32(read_scale(view, c)));
         out.scalars.push_back(Scalar::make_i32(static_cast<int32_t>(g.Lq)));
         out.scalars.push_back(Scalar::make_i32(static_cast<int32_t>(g.Lk)));
@@ -570,8 +600,9 @@ void BlockSparseAttentionProviderImpl<variant>::dispatch(uint32_t stage_idx,
         return;
     }
     if (stage_idx == DECODE_FINALIZATION) {
-        out.gws = {1, g.B * g.Hq, 1};
-        out.lws = {1, 1, 1};
+        // One subgroup per (batch, head), lanes over head_size.
+        out.gws = {kOclSimd, g.B * g.Hq, 1};
+        out.lws = {kOclSimd, 1, 1};
         out.scalars.push_back(Scalar::make_i32(static_cast<int32_t>(num_partitions)));
         return;
     }
@@ -579,9 +610,7 @@ void BlockSparseAttentionProviderImpl<variant>::dispatch(uint32_t stage_idx,
         if (!is_decode(view, c)) {
             // Index 0 is the only position whose kernel depends on the run-time extent: it is decode in the size-2
             // static list and in a dynamic list, and prefill in the size-1 static prefill list.
-            const size_t wg_count = ceil_div(g.Lq, wg_size * q_step);
-            out.gws = {1, g.B * g.Hq, wg_count * wg_size};
-            out.lws = {1, 1, wg_size};
+            dispatch_prefill(g, out);
             out.scalars.push_back(Scalar::make_f32(read_scale(view, c)));
             out.scalars.push_back(Scalar::make_i32(static_cast<int32_t>(g.Lq)));
             out.scalars.push_back(Scalar::make_i32(static_cast<int32_t>(g.Lk)));
@@ -589,8 +618,9 @@ void BlockSparseAttentionProviderImpl<variant>::dispatch(uint32_t stage_idx,
             out.scalars.push_back(Scalar::make_i32(static_cast<int32_t>(ceil_div(g.Lk, c.block_size_kv))));
             return;
         }
-        out.gws = {1, g.B * g.Hq, num_partitions};
-        out.lws = {1, 1, 1};
+        // One subgroup per (batch, head, partition).
+        out.gws = {kOclSimd, g.B * g.Hq, num_partitions};
+        out.lws = {kOclSimd, 1, 1};
         out.scalars.push_back(Scalar::make_f32(read_scale(view, c)));
         out.scalars.push_back(Scalar::make_i32(static_cast<int32_t>(g.Lk)));
         out.scalars.push_back(Scalar::make_i32(static_cast<int32_t>(ceil_div(g.Lk, c.block_size_kv))));

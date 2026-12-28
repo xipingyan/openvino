@@ -3,7 +3,7 @@
 //
 
 // L2: ve1::BlockSparseAttention / ve1::DualSourceBlockSparseAttention / ve1::BlockSparseAttentionWithCacheWrite /
-// ve1::DraftBlockMask on GPU (CM providers) against the host reference.
+// ve1::DraftBlockMask on GPU against the host reference.
 // Ported from the FlashVSR fork's cldnn unit tests to the public OpenVINO API.
 
 #include <gtest/gtest.h>
@@ -25,7 +25,6 @@
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/relu.hpp"
 #include "openvino/runtime/core.hpp"
-#include "openvino/runtime/intel_gpu/properties.hpp"
 #include "openvino/runtime/properties.hpp"
 #include "ops/reference/block_sparse_attention.hpp"
 #include "ops/reference/draft_block_mask.hpp"
@@ -74,10 +73,6 @@ protected:
         }
         if (!has_gpu) {
             GTEST_SKIP() << "No GPU device available";
-        }
-        const auto caps = m_core->get_property("GPU", ov::device::capabilities);
-        if (std::find(caps.begin(), caps.end(), ov::intel_gpu::capability::HW_MATMUL) == caps.end()) {
-            GTEST_SKIP() << "CM kernels of the FlashVSR operations require a GPU with systolic arrays";
         }
         m_core->add_extension(extension_library());
     }

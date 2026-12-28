@@ -58,25 +58,6 @@ non-empty `retire_target` and the `OpExtension<>` line in `src/extension_entry.c
 | O15 | Extension entry points must be defined by the library that is loaded: a symbol lookup through a library handle also finds the symbols of its dependencies, so `detect_entry_points` compares the object behind the symbol with the library handle (`ov::util::is_address_in_shared_object`). A legacy library that links a runtime extension library is then loaded as a legacy library again, and the dependency's handshake never runs in its place. The legacy `create_extensions` lookup keeps its semantics | `src/common/util/include/openvino/util/shared_object.hpp`, `src/common/util/src/os/{lin,win}/*shared_object_loader.cpp`, `src/core/src/so_extension.cpp` | `RuntimeExtensionHandshake.EntryPointsOfADependencyAreNotTheLibrarysOwn`, `RuntimeExtensionHandshake.ADependencyDoesNotGiveAPlainLibraryEntryPoints` |
 | O16 | GPU SPI dynamic-shape contract: the stages of `make_stages()` are built once for a node with a dynamic dimension and reused for every later shape, so they must not depend on a dynamic dimension (an extent that varies is a runtime scalar of `dispatch()`); `TensorDesc::static_dim()` throws for a dynamic or out-of-range dimension instead of yielding a placeholder. The SPI version is unchanged: `make_stages()` semantics are narrowed, no layout changes | `src/inference/dev_api/openvino/runtime/extension/gpu_extension_api.hpp` | `external_op_stages.static_dim_rejects_a_dynamic_dimension` |
 
-## Forked CM headers
-
-The extension kernels are self-contained and the extension is built against a released OpenVINO, so the plugin-private
-CM headers cannot be included. Two of them are forked into `src/gpu/ve1/kernels/cm/include/`:
-
-| Extension header | Upstream file (`src/plugins/intel_gpu/src/graph/impls/cm/include/`) | Pinned SHA |
-|---|---|---|
-| `rtext_cm_attention_common.hpp` | `cm_attention_common.hpp` | `1abe3a481f` (#38655) |
-| `rtext_cm_sdpa_common.hpp` | `cm_sdpa_common.hpp` | `1abe3a481f` (#38655) |
-
-Each header starts with a provenance block (reason, list of local changes) and a `UPSTREAM-FORK: <path> <sha>
-local-diff=+N/-M` marker. `tools/check_cm_header_drift.py` (ctest `ov_ext_cm_header_drift`) fails when the recorded
-local diff does not match the file. The upstream-side check is not strict, and that matches the ctest registration: the
-test runs the tool **without** `--strict` (`CMakeLists.txt`, ctest `ov_ext_cm_header_drift`), so an upstream file that
-moved on since the pinned SHA — printed as `git log <sha>..HEAD -- <path>` — is a warning (a re-sync candidate) and the
-exit code stays 0; only `--strict` turns it into a failure. The tool is skipped (return code 77, listed in the test's
-`SKIP_RETURN_CODE`) without an OpenVINO git checkout or without the pinned SHA. Follow-up: share the common CM headers
-through the developer package instead of copying them.
-
 ## Released extensions
 
 | OV release | Extension branch | Notes |

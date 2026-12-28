@@ -8,10 +8,10 @@
 #include <numeric>
 #include <cmath>
 
-#include "cm_provider_utils.hpp"
 #include "embedded_kernels.hpp"
 #include "openvino/extension/dev/ops/ve1/draft_block_mask.hpp"
 #include "ops/common/draft_block_mask_resolve.hpp"
+#include "provider_utils.hpp"
 
 namespace ov::op::extension::gpu {
 namespace {
@@ -66,7 +66,7 @@ Config get_config(const NodeView& view) {
 
 // Define-required shape elements must be static: a stage built for a node with a dynamic dimension is reused for every
 // later shape, so the static_dim() reads below turn a -1 into a build-time failure instead of a silent 0.
-// Mirrors resolve_geometry() of the fork's CM implementation: values are 0 while dynamic.
+// Values are 0 while dynamic.
 struct Geometry {
     size_t num_heads = 0;
     size_t Nq = 0;
@@ -122,9 +122,8 @@ Geometry get_geometry(const NodeView& view, const Config& c) {
 StageSpec make_stage(std::string name, const char* source) {
     StageSpec s;
     s.name = std::move(name);
-    s.language = KernelLanguage::CM;
+    s.language = KernelLanguage::OCL;
     s.source = source;
-    s.build_options = cm_build_options();
     return s;
 }
 
@@ -137,7 +136,7 @@ std::vector<std::pair<std::string, std::string>> valid_slots_defines(const NodeV
 
 StageSpec pool_stage(const NodeView& view, const Config& c, const Geometry& g, PoolSource src) {
     static const char* names[] = {"pool_q", "pool_k", "pool_k_cur"};
-    auto s = make_stage(names[static_cast<int>(src)], kernels::draft_block_mask_pool_cm);
+    auto s = make_stage(names[static_cast<int>(src)], kernels::draft_block_mask_pool_cl);
     s.defines = {{"NUM_HEADS", std::to_string(g.num_heads)},
                  {"HEAD_DIM", std::to_string(g.head_dim)},
                  {"WINDOW_TOKENS", std::to_string(g.block_s)},
@@ -165,7 +164,7 @@ StageSpec pool_stage(const NodeView& view, const Config& c, const Geometry& g, P
 }
 
 StageSpec score_softmax_stage(const NodeView& view, const Config& c, const Geometry& g) {
-    auto s = make_stage("score_softmax", kernels::draft_block_mask_score_softmax_cm);
+    auto s = make_stage("score_softmax", kernels::draft_block_mask_score_softmax_cl);
     s.defines = {{"NUM_HEADS", std::to_string(g.num_heads)},
                  {"HEAD_DIM", std::to_string(g.head_dim)},
                  {"HAS_CACHE_VALID_MASK", "1"}};
@@ -187,7 +186,7 @@ StageSpec score_softmax_stage(const NodeView& view, const Config& c, const Geome
 }
 
 StageSpec topk_stage(const Geometry& g) {
-    auto s = make_stage("topk_mask", kernels::draft_block_mask_topk_mask_cm);
+    auto s = make_stage("topk_mask", kernels::draft_block_mask_topk_mask_cl);
     s.defines = {{"NUM_HEADS", std::to_string(g.num_heads)}, {"TOPK_LOCAL_SIZE", std::to_string(kTopkLocalSize)}};
     s.args = {{ArgKind::INTERNAL, PROBS},
               {ArgKind::OUTPUT, 0},
@@ -228,8 +227,8 @@ bool resolve_view(const NodeView& view, DraftBlockMaskGeometry& g, std::string& 
 std::string DraftBlockMaskProvider::content_hash() const {
     // Provider logic (every source of the library) and kernel sources: a change invalidates cached models that
     // contain the operation.
-    return std::string(kernels::sources_hash) + ":" + kernels::draft_block_mask_pool_cm_hash + ";" +
-           kernels::draft_block_mask_score_softmax_cm_hash + ";" + kernels::draft_block_mask_topk_mask_cm_hash;
+    return std::string(kernels::sources_hash) + ":" + kernels::draft_block_mask_pool_cl_hash + ";" +
+           kernels::draft_block_mask_score_softmax_cl_hash + ";" + kernels::draft_block_mask_topk_mask_cl_hash;
 }
 
 bool DraftBlockMaskProvider::validate(const NodeView& view) const {
@@ -237,7 +236,7 @@ bool DraftBlockMaskProvider::validate(const NodeView& view) const {
     // LEGACY WORKAROUND: a node upgraded from a 7-port legacy IR also has the ignored `seqlen` input (kLegacyInputs); no
     // stage binds it.
     if ((view.inputs.size() != Input::kInputs && view.inputs.size() != Input::kLegacyInputs) ||
-        view.outputs.size() != 1 || !cm_device_supported(view.device)) {
+        view.outputs.size() != 1 || !ocl_device_supported(view.device)) {
         return false;
     }
     const auto c = get_config(view);
@@ -340,11 +339,12 @@ void DraftBlockMaskProvider::dispatch(uint32_t stage_idx, const RuntimeView& vie
     const auto c = get_config(view);
     const auto g = get_geometry(view, c);
     out.scalars.clear();
-    out.lws = {1, 1, 1};
+    // One subgroup (kOclSimd along dim 0) per (window, head) of the pool / score_softmax stages.
+    out.lws = {kOclSimd, 1, 1};
 
     switch (stage_idx) {
     case POOL_Q:
-        out.gws = {g.Nq, g.num_heads, 1};
+        out.gws = {g.Nq * kOclSimd, g.num_heads, 1};
         return;
     case POOL_K:
         // The ring length is read by the kernel at run time: the ring dimension may be dynamic on the graph, and the
@@ -354,7 +354,7 @@ void DraftBlockMaskProvider::dispatch(uint32_t stage_idx, const RuntimeView& vie
                         ": ring windows (",
                         g.Nk_cache,
                         ") must be a multiple of num_slots");
-        out.gws = {g.Nk_cache, g.num_heads, 1};
+        out.gws = {g.Nk_cache * kOclSimd, g.num_heads, 1};
         // Slot 0 stays the out_row_offset / lk_cache_raw slot of the other sources of this kernel; the ring length is
         // the extra slot 1.
         out.scalars.push_back(c.compressed ? Scalar::make_i32(static_cast<int32_t>(g.Nk_cache * g.block_s))  // lk_cache_raw
@@ -362,11 +362,11 @@ void DraftBlockMaskProvider::dispatch(uint32_t stage_idx, const RuntimeView& vie
         out.scalars.push_back(Scalar::make_i32(static_cast<int32_t>(g.Nk_cache)));  // slot 1: num_k_windows_cache
         return;
     case POOL_K_CUR:
-        out.gws = {g.Nk_cur, g.num_heads, 1};
+        out.gws = {g.Nk_cur * kOclSimd, g.num_heads, 1};
         out.scalars.push_back(Scalar::make_i32(static_cast<int32_t>(g.Nk_cache)));  // out_row_offset
         return;
     case SCORE_SOFTMAX:
-        out.gws = {g.Nq, g.num_heads, 1};
+        out.gws = {g.Nq * kOclSimd, g.num_heads, 1};
         out.scalars = {Scalar::make_i32(static_cast<int32_t>(g.Nq)),
                        Scalar::make_i32(static_cast<int32_t>(g.Nk)),
                        Scalar::make_i32(static_cast<int32_t>(g.hw_q)),

@@ -2,10 +2,11 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-// Helpers shared by the CM kernel providers (pure functions, testable without a GPU).
+// Helpers shared by the FlashVSR kernel providers (pure functions, testable without a GPU).
 #pragma once
 
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <iomanip>
 #include <locale>
@@ -18,37 +19,50 @@
 
 namespace ov::op::extension::gpu {
 
-/// Register file size used by all FlashVSR CM kernels.
-inline constexpr size_t kCmRegisterFileSize = 256;
-
-inline std::string cm_build_options() {
-    return " -Qxcm_register_file_size=" + std::to_string(kCmRegisterFileSize);
-}
-
-/// Locale independent float literal with full single precision.
-inline std::string format_float(float v) {
+/// Locale independent float JIT constant; 9 significant digits round-trip a float exactly.
+inline std::string jit_float(float v) {
     std::ostringstream ss;
     ss.imbue(std::locale::classic());
     ss << std::setprecision(9) << std::showpoint << v << "f";
     return ss.str();
 }
 
-/// Float JIT constant for CM sources. CM has no as_float(); 9 significant digits round-trip a float exactly.
-inline std::string jit_float(float v) {
-    return format_float(v);
+/// OpenCL C kernel variant of a FlashVSR operation.
+///   OCL      portable fallback: 16-wide subgroups, scalar FMAs, fp16
+///   OCL_XMX  DPAS (cl_intel_subgroup_matrix_multiply_accumulate, 16-wide) and 2D block loads: Xe-HPC, Xe2+
+enum class KernelImpl { OCL, OCL_XMX };
+
+inline bool ocl_device_supported(const ov::intel_gpu::ext::DeviceCaps& caps) {
+    return caps.supports_fp16;
 }
 
-/// CM kernels need DPAS (systolic arrays) and a CM capable compiler, and CM must be allowed by the plugin config.
-inline bool cm_device_supported(const ov::intel_gpu::ext::DeviceCaps& caps) {
-    return caps.cm_jit_supported && caps.supports_immad;
+// Xe-HPG has XMX too, but its DPAS subgroups are 8 wide and it has no 2D block loads: it uses the fallback.
+inline bool ocl_xmx_supported(const ov::intel_gpu::ext::DeviceCaps& caps) {
+    using ov::intel_gpu::ext::GpuArch;
+    const auto arch = static_cast<uint32_t>(caps.arch);
+    return ocl_device_supported(caps) && caps.supports_immad &&
+           (caps.arch == GpuArch::XE_HPC || arch >= static_cast<uint32_t>(GpuArch::XE2));
 }
 
-/// q_step (REG_N of the CM kernels): 16 on Xe2+, 8 on Xe1 (GRF width 512 vs 256 bits).
-inline size_t cm_q_step(const ov::intel_gpu::ext::DeviceCaps& caps) {
-    const bool xe1 = static_cast<uint32_t>(caps.arch) <= static_cast<uint32_t>(ov::intel_gpu::ext::GpuArch::XE_HPC);
-    const size_t cm_grf_width = xe1 ? 256 : 512;
-    return cm_grf_width / 32;
+/// OCL_XMX when the device supports it, else OCL. The developer variable OV_EXT_GPU_KERNEL_IMPL=ocl forces the
+/// fallback (A/B comparison).
+inline KernelImpl select_kernel_impl(const ov::intel_gpu::ext::DeviceCaps& caps) {
+    const char* env = std::getenv("OV_EXT_GPU_KERNEL_IMPL");
+    if (env && std::string(env) == "ocl") {
+        return KernelImpl::OCL;
+    }
+    return ocl_xmx_supported(caps) ? KernelImpl::OCL_XMX : KernelImpl::OCL;
 }
+
+/// Content hash suffix of the OV_EXT_GPU_KERNEL_IMPL override: an imported compiled model must have been built with
+/// the same kernel variant.
+inline std::string kernel_impl_hash_tag() {
+    const char* env = std::getenv("OV_EXT_GPU_KERNEL_IMPL");
+    return env ? std::string(";impl=") + env : std::string();
+}
+
+/// Subgroup size of every kernel.
+inline constexpr size_t kOclSimd = 16;
 
 inline bool is_static_dim(const ov::intel_gpu::ext::TensorDesc& t, size_t idx) {
     return t.rank() > idx && !t.is_dynamic(idx);

@@ -43,8 +43,8 @@ endif()
 # build time and regenerates the build system when a file is added or removed.
 #
 file(GLOB_RECURSE OV_EXT_SOURCES CONFIGURE_DEPENDS ${OV_EXT_ROOT}/src/*.cpp)
-file(GLOB_RECURSE OV_EXT_KERNELS CONFIGURE_DEPENDS ${OV_EXT_ROOT}/src/gpu/*/kernels/ocl/*.cl ${OV_EXT_ROOT}/src/gpu/*/kernels/cm/*.cm)
-# Private kernel headers (e.g. src/gpu/ve1/kernels/cm/include) are inlined into the kernels that include them. They are
+file(GLOB_RECURSE OV_EXT_KERNELS CONFIGURE_DEPENDS ${OV_EXT_ROOT}/src/gpu/*/kernels/ocl/*.cl)
+# Private kernel headers (e.g. src/gpu/ve1/kernels/ocl/include) are inlined into the kernels that include them. They are
 # part of src/, so they contribute to kernels::sources_hash as well.
 file(GLOB_RECURSE OV_EXT_KERNEL_HEADERS CONFIGURE_DEPENDS ${OV_EXT_ROOT}/src/gpu/*/kernels/*/include/*.hpp)
 set(embed_include_args)
@@ -288,11 +288,9 @@ add_test(NAME ov_ext_exports
          COMMAND ${Python3_EXECUTABLE} ${OV_EXT_ROOT}/tools/check_exports.py --lib $<TARGET_FILE:${TARGET_NAME}>)
 add_test(NAME ov_ext_embed_kernels_hash
          COMMAND ${Python3_EXECUTABLE} ${OV_EXT_ROOT}/tools/test_embed_kernels.py)
-add_test(NAME ov_ext_cm_header_drift
-         COMMAND ${Python3_EXECUTABLE} ${OV_EXT_ROOT}/tools/check_cm_header_drift.py)
 set_tests_properties(ov_ext_op_completeness ov_ext_op_completeness_unit ov_ext_purity_ext_includes ov_ext_purity_dev_api
                      ov_ext_purity_ov_tree ov_ext_purity_interface_libs ov_ext_purity_public_api ov_ext_embed_kernels_hash
-                     ov_ext_cm_header_drift ov_ext_version_script ov_ext_exports
+                     ov_ext_version_script ov_ext_exports
                      PROPERTIES LABELS OV_EXT)
 # The gates that need this source tree (or a git checkout) and are therefore not installed: they run in the build tree
 # after the build, in CI by `ctest -L OV_EXT_SOURCE` (job_build_linux.yml). The installed package only runs the gates
@@ -303,9 +301,8 @@ set_property(TEST ov_ext_op_completeness ov_ext_op_completeness_unit ov_ext_puri
              ov_ext_purity_ov_tree
              ov_ext_purity_public_api
              ov_ext_purity_interface_libs ov_ext_version_script ov_ext_exports ov_ext_embed_kernels_hash
-             ov_ext_cm_header_drift
              APPEND PROPERTY LABELS OV_EXT_SOURCE)
-set_tests_properties(ov_ext_version_script ov_ext_exports ov_ext_cm_header_drift PROPERTIES SKIP_RETURN_CODE 77)
+set_tests_properties(ov_ext_version_script ov_ext_exports PROPERTIES SKIP_RETURN_CODE 77)
 set_tests_properties(ov_ext_purity_public_api PROPERTIES SKIP_RETURN_CODE 77)
 
 if(ENABLE_TESTS OR OV_EXT_STANDALONE)

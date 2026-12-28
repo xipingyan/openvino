@@ -111,6 +111,19 @@ the operation type (`"<Op>@ve<N>"`, from which the provider identity is derived)
 cached models are rebuilt when the kernels change. The adapter `src/gpu/binder/` has no version conditional: it is
 built for exactly the SPI of this tree.
 
+The FlashVSR kernels are OpenCL C (`src/gpu/ve1/kernels/ocl/`, private headers in `ocl/include/`). The attention
+prefill kernels have two variants, picked per device (`select_kernel_impl()` in
+`src/gpu/ve1/providers/provider_utils.hpp`); the other kernels have one:
+
+| Variant | Device | Prefill kernels |
+|---|---|---|
+| `ocl_xmx` | systolic arrays, Xe-HPC or Xe2+, `head_size % 32 == 0` | `USE_XMX=1`: DPAS through `cl_intel_subgroup_matrix_multiply_accumulate`, 2D block loads (`cl_intel_subgroup_2d_block_io`), 256 GRF |
+| `ocl` (fallback) | any other fp16 device | `USE_XMX=0`: portable subgroups of 16 and scalar FMAs |
+
+Xe-HPG (DG2) has XMX but no 16-wide DPAS or 2D block loads, so it runs the fallback. The developer variable
+`OV_EXT_GPU_KERNEL_IMPL=ocl` forces the fallback (A/B comparison); it is part of the provider content hash, so a
+cached model is rebuilt when it changes.
+
 ## Tests
 
 ```bash

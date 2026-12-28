@@ -9,7 +9,7 @@
 namespace ov::op::extension::gpu {
 
 /**
- * @brief CM provider of ve1::DraftBlockMask (ported from the FlashVSR OpenVINO fork).
+ * @brief GPU provider of ve1::DraftBlockMask (ported from the FlashVSR OpenVINO fork).
  *
  * Stages: 0 pool_q, 1 pool_k (ring/cache K), 2 pool_k_cur, 3 score_softmax, 4 topk_mask, all of them every execution
  * except pool_k, which execution_order() skips for an empty ring (Nk_ring == 0).

@@ -15,7 +15,7 @@ namespace ov::op::extension::ve1 {
 ///
 /// Computes as if query attended to `concat(key_cache, key_cur)` / `concat(value_cache, value_cur)` along the
 /// sequence axis -- the sources are never physically concatenated (see
-/// `src/gpu/ve1/kernels/cm/block_sparse_attention_prefill_multisource.cm`). Same semantics, layouts and block mask
+/// `src/gpu/ve1/kernels/ocl/block_sparse_attention_prefill_multisource.cl`). Same semantics, layouts and block mask
 /// conventions as `BlockSparseAttention`; this op never writes its inputs and has no compressed-cache mode (the
 /// in-place write-back and the int8 cache belong to `BlockSparseAttentionWithCacheWrite`).
 ///

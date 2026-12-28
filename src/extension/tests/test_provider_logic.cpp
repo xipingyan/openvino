@@ -458,8 +458,7 @@ NodeView make_bsa_view(size_t n_inputs,
         OPENVINO_THROW("make_bsa_view: unsupported arity ", n_inputs);
     }
     v.outputs = {TensorDesc{ov::element::f16, {1, 256, 2, E}}};
-    v.device.cm_jit_supported = true;
-    v.device.supports_immad = true;
+    v.device.supports_fp16 = true;
     return v;
 }
 
@@ -552,8 +551,7 @@ NodeView make_dbm_view(int64_t num_slots = 2,
     }
     v.inputs.resize(n_inputs);
     v.outputs = {TensorDesc{ov::element::u8, {1, 2, 4, 6}}};
-    v.device.cm_jit_supported = true;
-    v.device.supports_immad = true;
+    v.device.supports_fp16 = true;
     return v;
 }
 
@@ -891,8 +889,8 @@ TEST(BlockSparseAttentionProviderLogic, ExecutionOrderPerVariant) {
 //                    run-time Lq > 1  order {2}: 2 -> prefill
 //                    run-time Lq == 1 order {0, 1}: 0 -> decode, 1 -> decode_finalization
 // The kernel is identified by its scalar count (5 prefill, 3 decode, 1 finalization) and by its work size: the prefill
-// grid is [1, B*Hq, ceil(Lq / 128) * 16] with lws [1, 1, 16], both decode stages are [1, B*Hq, partitions] /
-// [1, B*Hq, 1] with lws [1, 1, 1].
+// grid is [1, ceil(Lq / 256), B*Hq * 256] with lws [1, 1, 256], both decode stages are [16, B*Hq, partitions] /
+// [16, B*Hq, 1] with lws [16, 1, 1].
 TEST(BlockSparseAttentionProviderLogic, DispatchFollowsTheStageLayout) {
     BlockSparseAttentionProvider provider;
     const auto expect_dispatch = [](const IGpuKernelProvider& p,
@@ -905,8 +903,8 @@ TEST(BlockSparseAttentionProviderLogic, DispatchFollowsTheStageLayout) {
         ASSERT_NO_THROW(p.dispatch(stage_idx, rv, d)) << what << ": stage " << stage_idx;
         ASSERT_EQ(d.scalars.size(), scalars) << what << ": stage " << stage_idx;
         EXPECT_EQ(d.gws, gws) << what << ": stage " << stage_idx;
-        const std::array<size_t, 3> lws = scalars == kPrefillScalars ? std::array<size_t, 3>{1, 1, 16}
-                                                                     : std::array<size_t, 3>{1, 1, 1};
+        const std::array<size_t, 3> lws =
+            scalars == kPrefillScalars ? std::array<size_t, 3>{1, 1, 256} : std::array<size_t, 3>{16, 1, 1};
         EXPECT_EQ(d.lws, lws) << what << ": stage " << stage_idx;
         // gws is a multiple of lws (the plugin requirement).
         for (size_t i = 0; i < 3; ++i) {
@@ -915,14 +913,14 @@ TEST(BlockSparseAttentionProviderLogic, DispatchFollowsTheStageLayout) {
     };
 
     // Geometry of make_bsa_view(5): B = 1, Hq = 2, Lk = 256 -> one split-KV partition.
-    const std::array<size_t, 3> bh{1, 2, 1};
+    const std::array<size_t, 3> bh{16, 2, 1};
 
-    // Static Lq > 1 (the 256-token prompt): one stage, index 0 is prefill. 256 tokens / (16 * 8 per q_step 8) = 2 work
-    // groups of 16 work items.
+    // Static Lq > 1 (the 256-token prompt): one stage, index 0 is prefill. One work group of 256 queries per (batch,
+    // head).
     {
         const auto rv = make_bsa_runtime(make_bsa_view(5), 4, 1.0f);
         ASSERT_EQ(provider.make_stages(rv).size(), 1u);
-        expect_dispatch(provider, 0, rv, kPrefillScalars, {1, 2, 2 * 16}, "static Lq > 1");
+        expect_dispatch(provider, 0, rv, kPrefillScalars, {1, 1, 2 * 256}, "static Lq > 1");
     }
 
     // Static Lq == 1: two stages, index 0 decode then index 1 decode_finalization.
@@ -947,15 +945,16 @@ TEST(BlockSparseAttentionProviderLogic, DispatchFollowsTheStageLayout) {
         DispatchSpec d;
         ASSERT_NO_THROW(provider.dispatch(kPrefill, rv, d));
         EXPECT_EQ(d.scalars.size(), kPrefillScalars);
-        EXPECT_EQ(d.lws, (std::array<size_t, 3>{1, 1, 16}));
+        EXPECT_EQ(d.lws, (std::array<size_t, 3>{1, 1, 256}));
 
-        // A concrete run-time prefill: 128 tokens -> one work group of 16.
+        // A concrete run-time prefill: 128 tokens -> one work group.
         const auto prefill_128 = with_runtime_lq(rv, 128);
-        expect_dispatch(provider, kPrefill, prefill_128, kPrefillScalars, {1, 2, 16}, "dynamic Lq, run-time Lq > 1");
-        // Index 0 at run time Lq > 1 is the prefill kernel as well: that is the same position of the size-1 static list.
-        expect_dispatch(provider, kDecode, prefill_128, kPrefillScalars, {1, 2, 16}, "dynamic Lq, run-time Lq > 1");
-        // 300 tokens -> three work groups of 16.
-        expect_dispatch(provider, kPrefill, with_runtime_lq(rv, 300), kPrefillScalars, {1, 2, 3 * 16},
+        const std::array<size_t, 3> one_wg{1, 1, 2 * 256};
+        expect_dispatch(provider, kPrefill, prefill_128, kPrefillScalars, one_wg, "dynamic Lq, run-time Lq > 1");
+        // Index 0 at run time Lq > 1 is the prefill kernel as well: the same position of the size-1 static list.
+        expect_dispatch(provider, kDecode, prefill_128, kPrefillScalars, one_wg, "dynamic Lq, run-time Lq > 1");
+        // 600 tokens -> three work groups.
+        expect_dispatch(provider, kPrefill, with_runtime_lq(rv, 600), kPrefillScalars, {1, 3, 2 * 256},
                         "dynamic Lq, run-time Lq > 1");
     }
 
@@ -976,8 +975,8 @@ TEST(BlockSparseAttentionProviderLogic, DispatchFollowsTheStageLayout) {
         // 300 KV tokens -> two partitions.
         auto rv_300 = rv;
         set_dim(rv_300.inputs[1], 1, 300);
-        expect_dispatch(provider, kDecode, rv_300, kDecodeScalars, {1, 2, 2}, "dynamic Lq, run-time Lq == 1");
-        expect_dispatch(provider, kDecodeFinalization, rv_300, kDecodeFinalizationScalars, {1, 2, 1},
+        expect_dispatch(provider, kDecode, rv_300, kDecodeScalars, {16, 2, 2}, "dynamic Lq, run-time Lq == 1");
+        expect_dispatch(provider, kDecodeFinalization, rv_300, kDecodeFinalizationScalars, {16, 2, 1},
                         "dynamic Lq, run-time Lq == 1");
         // The finalization kernel's only scalar is the partition count of the run-time Lk.
         DispatchSpec d;
@@ -1026,7 +1025,7 @@ TEST(BlockSparseAttentionWithCacheWriteProviderLogic, DeclaresTheCacheWritesInou
     }
 }
 
-// The cache write of a batched node iterates the batch through the fastest-varying work item, so one launch covers every
+// The cache write of a batched node folds the batch into the last dimension, so one launch covers every
 // batch: updates is [B, n_new*tokens_per_group, Hkv, E], and write_indices ([n_new]) is shared by all batches.
 TEST(BlockSparseAttentionWithCacheWriteProviderLogic, CacheWriteDispatchCoversEveryBatch) {
     BlockSparseAttentionWithCacheWriteProvider provider;
@@ -1041,6 +1040,33 @@ TEST(BlockSparseAttentionWithCacheWriteProviderLogic, CacheWriteDispatchCoversEv
         provider.dispatch(stage, rv, d);
         EXPECT_EQ(d.gws[2], 2 * n_new) << "stage " << stage;
     }
+}
+
+// Prefill has an XMX variant on Xe-HPC / Xe2+ with a head size its 2D block loads can read, else the plain one.
+TEST(BlockSparseAttentionProviderLogic, PrefillUsesXmxOnlyWhereTheDeviceAndHeadSizeAllowIt) {
+    if (std::getenv("OV_EXT_GPU_KERNEL_IMPL")) {
+        GTEST_SKIP() << "the variant is forced by OV_EXT_GPU_KERNEL_IMPL";
+    }
+    const auto use_xmx = [](const NodeView& view) {
+        const auto stages = BlockSparseAttentionProvider().make_stages(view);
+        for (const auto& define : stages.at(0).defines) {
+            if (define.first == "USE_XMX") {
+                return define.second;
+            }
+        }
+        return std::string();
+    };
+    auto view = make_bsa_view(5);
+    EXPECT_EQ(use_xmx(view), "0");
+    view.device.supports_immad = true;
+    view.device.arch = ov::intel_gpu::ext::GpuArch::XE_HPG;
+    EXPECT_EQ(use_xmx(view), "0");
+    view.device.arch = ov::intel_gpu::ext::GpuArch::XE3;
+    EXPECT_EQ(use_xmx(view), "1");
+    for (const size_t i : {0u, 1u, 2u}) {
+        set_dim(view.inputs[i], 3, 48);
+    }
+    EXPECT_EQ(use_xmx(view), "0");
 }
 
 TEST(BlockSparseAttentionProviderLogic, ReadOnlyFormsNeverWriteTheirInputs) {

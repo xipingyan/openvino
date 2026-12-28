@@ -17,7 +17,7 @@ enum class BsaVariant {
 };
 
 /**
- * @brief CM provider of the ve1 attention ops (ported from the FlashVSR OpenVINO fork).
+ * @brief GPU provider of the ve1 attention ops (ported from the FlashVSR OpenVINO fork).
  *
  * Stages (fixed per op variant so that indices stay valid after a compiled model is imported). A stage index is the
  * position in the list returned by make_stages(); the kernel at a position is the same for every form:
