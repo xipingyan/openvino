@@ -24,6 +24,7 @@
 #include "intel_gpu/plugin/simple_math.hpp"
 
 #include "intel_gpu/primitives/dynamic_quantize.hpp"
+#include "intel_gpu/primitives/external_op.hpp"
 #include "intel_gpu/primitives/grouped_matmul.hpp"
 #include "intel_gpu/primitives/fully_connected.hpp"
 #include "intel_gpu/primitives/kv_cache.hpp"
@@ -82,11 +83,16 @@ std::optional<std::chrono::microseconds> extract_start_time_from_intervals(
 
 namespace ov::intel_gpu {
 
-Graph::Graph(std::shared_ptr<ov::Model> model, const RemoteContextImpl::Ptr& context, const ExecutionConfig& config, uint16_t stream_id, ov::internal::WeightSharingCtxPtr weight_sharing_ctx)
+Graph::Graph(std::shared_ptr<ov::Model> model,
+             const RemoteContextImpl::Ptr& context,
+             const ExecutionConfig& config,
+             uint16_t stream_id,
+             ov::internal::WeightSharingCtxPtr weight_sharing_ctx,
+             ExtensionContext ext_ctx)
     : m_context(context)
     , m_config(config)
     , m_stream_id(stream_id) {
-    auto program_builder = std::make_shared<ProgramBuilder>(model, get_engine(), config, weight_sharing_ctx);
+    auto program_builder = std::make_shared<ProgramBuilder>(model, get_engine(), config, weight_sharing_ctx, std::move(ext_ctx));
     m_config = program_builder->get_config();
 
     build(program_builder->get_compiled_program());
@@ -100,7 +106,11 @@ Graph::Graph(std::shared_ptr<ov::Model> model, const RemoteContextImpl::Ptr& con
     m_weight_sharing_source_buffers = program_builder->get_weight_sharing_source_buffers();
 }
 
-Graph::Graph(cldnn::BinaryInputBuffer &ib, const RemoteContextImpl::Ptr& context, const ExecutionConfig& config, uint16_t stream_id)
+Graph::Graph(cldnn::BinaryInputBuffer& ib,
+             const RemoteContextImpl::Ptr& context,
+             const ExecutionConfig& config,
+             uint16_t stream_id,
+             ExtensionContext ext_ctx)
     : m_context(context)
     , m_config(config)
     , m_stream_id(stream_id) {
@@ -141,7 +151,7 @@ Graph::Graph(cldnn::BinaryInputBuffer &ib, const RemoteContextImpl::Ptr& context
     m_config.set_user_property({ov::hint::model(std::shared_ptr<const ov::Model>(nullptr))});
     m_config.finalize(context.get(), nullptr);
 
-    auto imported_prog = std::make_shared<cldnn::program>(get_engine(), m_config);
+    auto imported_prog = std::make_shared<cldnn::program>(get_engine(), m_config, std::move(ext_ctx));
     // Not passing MODEL_PTR through m_config because values in m_config are immutable after config finalization.
     imported_prog->load(ib, config.get_model(), config.get_weightless_attr());
     build(imported_prog);
@@ -494,7 +504,39 @@ std::shared_ptr<ov::Model> Graph::get_runtime_model(std::vector<cldnn::primitive
         info[ov::exec_model_info::IMPL_TYPE] = prim_info.kernel_id;
         info[ov::exec_model_info::RUNTIME_PRECISION] = ov::element::Type(prim_info.runtime_precision).get_type_name();
 
+        // Operations implemented by runtime extension kernel providers share one generic primitive: report the
+        // extension operation itself (type, provider, attributes) instead of the generic primitive name.
+        std::shared_ptr<const cldnn::external_op> ext_prim;
+        if (prim_info.type_id == "external_op" && get_network()->get_program()->has_node(prim_info.original_id)) {
+            const auto& node = get_network()->get_primitive(prim_info.original_id)->get_node();
+            if (node.is_type<cldnn::external_op>()) {
+                ext_prim = std::static_pointer_cast<const cldnn::external_op>(node.get_primitive());
+                info[ov::exec_model_info::LAYER_TYPE] = ext_prim->origin_op_type_name;
+                info["ext_provider"] = ext_prim->provider_id;
+                for (const auto& attr : ext_prim->attrs) {
+                    // bool is printed as "true"/"false"; all other canonical attribute types (integers, floating point
+                    // values and vectors of them) print through their stream operator instead of ov::Any::as<std::string>().
+                    std::string value;
+                    if (attr.second.is<bool>()) {
+                        value = attr.second.as<bool>() ? "true" : "false";
+                    } else {
+                        std::stringstream ss;
+                        attr.second.print(ss);
+                        value = ss.str();
+                    }
+                    info["ext_attr." + attr.first] = value;
+                }
+            }
+        }
+
         std::vector<std::string> originalNames{find_origin_layers(prim_info.original_id)};
+        if (ext_prim) {
+            for (const auto& name : ext_prim->fused_names) {
+                if (std::find(originalNames.begin(), originalNames.end(), name) == originalNames.end()) {
+                    originalNames.push_back(name);
+                }
+            }
+        }
         for (const auto& fused_id : prim_info.c_fused_ids) {
             for (auto& origin_id : find_origin_layers(fused_id)) {
                 if (std::find(originalNames.begin(), originalNames.end(), origin_id) == originalNames.end()) {
