@@ -169,6 +169,14 @@ read it with `TensorDesc::static_dim()` where it must be known (it throws instea
 of yielding 0 for a `-1`). A provider that cannot work shape-agnostically returns
 `false` from `validate()` for that view.
 
+Dynamic shapes: for a node with a dynamic dimension the plugin builds the
+stages of `make_stages()` once and reuses them for every later shape. Kernel
+sources, JIT defines, build options and `args` must therefore not depend on a
+dynamic dimension: pass such an extent as a runtime scalar from `dispatch()` and
+read it with `TensorDesc::static_dim()` where it must be known (it throws instead
+of yielding 0 for a `-1`). A provider that cannot work shape-agnostically returns
+`false` from `validate()` for that view.
+
 Rules (R4, R10): providers only see `NodeView`/`RuntimeView` (serializable, so
 the impl can be rebuilt on cache import); no global mutable state; keep
 geometry/dispatch math in pure functions so it is testable without a GPU.
@@ -230,8 +238,10 @@ out.scalars = {Scalar::make_u32(n)};
 Kernel rules:
 - The kernel function must be named `KERNEL_NAME` (the plugin defines it as a
   unique entry point; the embed script fails the build otherwise, R8).
-- Self-contained: no `#include "..."`; a quoted include fails the build (the
-  embed script does not inline headers).
+- Self-contained after embedding: a quoted `#include "..."` is inlined from the
+  including file's directory or `src/gpu/<ve>/kernels/<lang>/include/` (private
+  headers, `rtext_*.hpp`); an unresolved quoted include fails the build (R8).
+  Do not include plugin-private headers.
 - Tensors are dense, planar (bfyx-like); no padding, no layout reorders to
   handle.
 - Constants (dtype, attributes, tile sizes) are JIT `defines`; format floats
@@ -243,7 +253,8 @@ Kernel rules:
   conversion or padding, and ordered sibling readers, and at inference rejects a bound tensor it has to copy (use a
   remote tensor or a USM host tensor of the same context). Declare it as `ArgKind::INOUT` — the released SPI always has
   it, so no version conditional is needed (R9). See `src/plugins/intel_gpu/tests/unit/passes/external_op_inout_test.cpp`
-  for the plugin-side contract of an `INOUT` input.
+  for the plugin-side contract of an `INOUT` input. The reference FlashVSR example is `BlockSparseAttentionWithCacheWriteProvider`
+  (`src/gpu/ve1/providers/`).
 - Different dtype needs `half` pragma (`cl_khr_fp16`) and `validate()` must check
   `device.supports_fp16`.
 - Only OpenCL C kernels are built and tested in this tree: `KernelLanguage` of the SPI has `OCL` only, there is no CM

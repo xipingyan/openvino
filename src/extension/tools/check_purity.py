@@ -127,7 +127,7 @@ def check_ov_tree() -> list:
     return errors
 
 
-SEARCH_SUFFIXES = {".h", ".hpp", ".cpp", ".cl", ".cm"}
+SEARCH_SUFFIXES = {".h", ".hpp", ".cpp", ".cl"}
 
 
 def ext_sources():

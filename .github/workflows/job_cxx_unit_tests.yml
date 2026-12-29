@@ -308,9 +308,9 @@ jobs:
       # works in its directory.
       # The source-level gates (op completeness, purity, public API, version-script link, sources_hash coverage) need the
       # OpenVINO tree and run in the build job (job_build_linux.yml, label OV_EXT_SOURCE).
-      # One ctest run is the whole extension matrix: every test binary installed next to the gates (functional, unit, prev
-      # SPI, and UT-DEVAPI when a developer API operation header is built) is registered there with the OV_EXT label, so
-      # the JUnit report of the run is the report of all of them: no test binary is run outside ctest.
+      # One ctest run is the whole extension matrix: every test binary installed next to the gates (functional, unit,
+      # FlashVSR, and UT-DEVAPI when a developer API operation header is built) is registered there with the OV_EXT label,
+      # so the JUnit report of the run is the report of all of them: no test binary is run outside ctest.
       # Every platform that builds the extension runs the gates, so a missing Testfile is a failure, not a skip: the
       # platforms that leave the option off do not reach this step (runtime-extension-enabled=false, passed by the caller
       # workflow from the configuration that builds the package). --no-tests=error fails a lost label the same way.

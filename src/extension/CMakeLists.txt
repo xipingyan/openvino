@@ -44,6 +44,19 @@ endif()
 #
 file(GLOB_RECURSE OV_EXT_SOURCES CONFIGURE_DEPENDS ${OV_EXT_ROOT}/src/*.cpp)
 file(GLOB_RECURSE OV_EXT_KERNELS CONFIGURE_DEPENDS ${OV_EXT_ROOT}/src/gpu/*/kernels/ocl/*.cl)
+# Private kernel headers (e.g. src/gpu/ve1/kernels/ocl/include) are inlined into the kernels that include them. They are
+# part of src/, so they contribute to kernels::sources_hash as well.
+file(GLOB_RECURSE OV_EXT_KERNEL_HEADERS CONFIGURE_DEPENDS ${OV_EXT_ROOT}/src/gpu/*/kernels/*/include/*.hpp)
+set(embed_include_args)
+set(embed_include_dirs)
+foreach(header IN LISTS OV_EXT_KERNEL_HEADERS)
+    get_filename_component(header_dir ${header} DIRECTORY)
+    list(APPEND embed_include_dirs ${header_dir})
+endforeach()
+list(REMOVE_DUPLICATES embed_include_dirs)
+foreach(dir IN LISTS embed_include_dirs)
+    list(APPEND embed_include_args --include-dir ${dir})
+endforeach()
 # Every file of the library (sources, headers, kernels) contributes to kernels::sources_hash.
 file(GLOB_RECURSE OV_EXT_HASH_INPUTS CONFIGURE_DEPENDS ${OV_EXT_ROOT}/src/* ${OV_EXT_ROOT}/include/*)
 
@@ -62,6 +75,7 @@ add_custom_command(
     COMMAND ${Python3_EXECUTABLE} ${OV_EXT_ROOT}/cmake/embed_kernels.py
             --out ${OV_EXT_EMBEDDED_HEADER}
             --namespace ov::op::extension::gpu::kernels
+            ${embed_include_args}
             --hash-dir ${OV_EXT_ROOT}/src
             --hash-dir ${OV_EXT_ROOT}/include
             ${OV_EXT_KERNELS}
@@ -242,8 +256,19 @@ if(OV_EXT_STANDALONE)
     enable_testing()
 endif()
 set(OV_EXT_PUBLIC_API_BASE "auto" CACHE STRING "Git revision the R11 public API check compares with ('auto': merge-base with master)")
+# The legacy_retire_in dates of ops.yaml are compared with the version of the build: in the installed package
+# (<ov package>/tests/tests) the OpenVINO tree is not next to the script, so the version is passed explicitly. The script
+# falls back to the same version header when it runs from the source tree (a plain `python3 tools/...` invocation).
+if(DEFINED OpenVINO_VERSION AND NOT OpenVINO_VERSION STREQUAL "")
+    set(OV_EXT_OP_COMPLETENESS_VERSION_ARG --ov-version "${OpenVINO_VERSION}")
+else()
+    set(OV_EXT_OP_COMPLETENESS_VERSION_ARG)
+endif()
 add_test(NAME ov_ext_op_completeness
-         COMMAND ${Python3_EXECUTABLE} ${OV_EXT_ROOT}/tools/check_op_completeness.py)
+         COMMAND ${Python3_EXECUTABLE} ${OV_EXT_ROOT}/tools/check_op_completeness.py ${OV_EXT_OP_COMPLETENESS_VERSION_ARG})
+# RT-7: the legacy retirement rule of the checker, unit tested (the cases a rewrite of check_op_completeness.py breaks).
+add_test(NAME ov_ext_op_completeness_unit
+         COMMAND ${Python3_EXECUTABLE} ${OV_EXT_ROOT}/tools/test_check_op_completeness.py)
 add_test(NAME ov_ext_purity_ext_includes
          COMMAND ${Python3_EXECUTABLE} ${OV_EXT_ROOT}/tools/check_purity.py --ext-includes)
 add_test(NAME ov_ext_purity_dev_api
@@ -263,16 +288,17 @@ add_test(NAME ov_ext_exports
          COMMAND ${Python3_EXECUTABLE} ${OV_EXT_ROOT}/tools/check_exports.py --lib $<TARGET_FILE:${TARGET_NAME}>)
 add_test(NAME ov_ext_embed_kernels_hash
          COMMAND ${Python3_EXECUTABLE} ${OV_EXT_ROOT}/tools/test_embed_kernels.py)
-set_tests_properties(ov_ext_op_completeness ov_ext_purity_ext_includes ov_ext_purity_dev_api ov_ext_purity_ov_tree
-                     ov_ext_purity_interface_libs ov_ext_purity_public_api ov_ext_embed_kernels_hash ov_ext_version_script
-                     ov_ext_exports
+set_tests_properties(ov_ext_op_completeness ov_ext_op_completeness_unit ov_ext_purity_ext_includes ov_ext_purity_dev_api
+                     ov_ext_purity_ov_tree ov_ext_purity_interface_libs ov_ext_purity_public_api ov_ext_embed_kernels_hash
+                     ov_ext_version_script ov_ext_exports
                      PROPERTIES LABELS OV_EXT)
 # The gates that need this source tree (or a git checkout) and are therefore not installed: they run in the build tree
 # after the build, in CI by `ctest -L OV_EXT_SOURCE` (job_build_linux.yml). The installed package only runs the gates
 # that a package can satisfy (ctest -L OV_EXT in <package>/tests/tests). The public API gate (R11) is one of them, so it
 # carries both labels: a bare OV_EXT run and the CI source run both execute it here and skip it (77) where its base
 # cannot be resolved.
-set_property(TEST ov_ext_op_completeness ov_ext_purity_ext_includes ov_ext_purity_dev_api ov_ext_purity_ov_tree
+set_property(TEST ov_ext_op_completeness ov_ext_op_completeness_unit ov_ext_purity_ext_includes ov_ext_purity_dev_api
+             ov_ext_purity_ov_tree
              ov_ext_purity_public_api
              ov_ext_purity_interface_libs ov_ext_version_script ov_ext_exports ov_ext_embed_kernels_hash
              APPEND PROPERTY LABELS OV_EXT_SOURCE)
@@ -289,7 +315,8 @@ endif()
 foreach(ov_ext_test_entry
         "ov_ext_functional_tests:ov_runtime_extension_tests"
         "ov_ext_unit_tests:ov_runtime_extension_unit_tests"
-        "ov_ext_devapi_tests:ov_runtime_extension_devapi_tests")
+        "ov_ext_devapi_tests:ov_runtime_extension_devapi_tests"
+        "ov_ext_flashvsr_tests:ov_runtime_extension_flashvsr_tests")
     string(REPLACE ":" ";" ov_ext_test_entry ${ov_ext_test_entry})
     list(GET ov_ext_test_entry 0 ov_ext_test_name)
     list(GET ov_ext_test_entry 1 ov_ext_test_target)

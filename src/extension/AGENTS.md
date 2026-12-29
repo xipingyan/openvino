@@ -12,9 +12,9 @@ Scope: everything under `src/extension/`. Read [README.md](README.md) and
 | R3 | The extension includes only public `openvino/**` headers and the `openvino::core::dev` / `openvino::runtime::dev` dev API (incl. `openvino/runtime/extension/*`). Never plugin internal headers. | `check_purity.py --ext-includes` |
 | R4 | GPU providers work only on `NodeView` / `RuntimeView` and never see `ov::Node`. The plugin reads the operation attributes through `visit_attributes` (`ov::read_attributes`), never `dynamic_cast`; their canonical types are defined once in `openvino/runtime/extension/op_attributes.hpp`. | review + cache round-trip test |
 | R5 | Shared op helpers (attributes, shape inference) are header-only and depend on `openvino/core/**` only. | `check_purity.py --ext-includes` |
-| R6 | Every op registered in [ops.yaml](ops.yaml) has a header, sources, a public-op test and, if it has a GPU provider, provider logic and GPU tests. The registry may be empty (`ops: []`): the library then ships the framework only, which is the state of PR #30. | `python3 src/extension/tools/check_op_completeness.py` |
+| R6 | Every op registered in [ops.yaml](ops.yaml) has a header, sources, a public-op test and, if it has a GPU provider, provider logic and GPU tests. The registry may be empty (`ops: []`): the library then ships the framework only, which is the state of PR #30. `compat_bridge:` entries are the POC bridge of [docs/upstream_ledger.md](docs/upstream_ledger.md) (`RMS`, `RoPE`): they need `status: deprecated` and a non-empty `retire_target`, are only required to be registered with `OpExtension<>` in `src/extension_entry.cpp`, and are exempt from the `ve<N>` / `OPENVINO_OP` and provider checks. An entry with `legacy_aliases:` (the legacy IR versions it reads) must also declare `legacy_retire_in: MAJOR.MINOR[.PATCH]`, the first OpenVINO release in which those readers are removed: the check compares it with the release under test (`--ov-version`, default the version of the tree) and fails once it is reached, so the aliases are removed in that release instead of being rescheduled silently. | `python3 src/extension/tools/check_op_completeness.py [--ov-version X.Y.Z]` |
 | R7 | Never change semantics of existing OpenVINO ops or core passes. Use a new `ve<N>` op, a plugin-side pass, or an upstream PR. | review |
-| R8 | Kernel sources handed to the plugin are self-contained (a quoted `#include` fails the build) and name the kernel `KERNEL_NAME`. | `cmake/embed_kernels.py` fails the build |
+| R8 | Kernel sources handed to the plugin are self-contained and name the kernel `KERNEL_NAME`. Quoted `#include "..."` directives are resolved against the including file's directory, then the `--include-dir` directories (private headers live in `src/gpu/<ve>/kernels/<lang>/include/`, e.g. `rtext_*.hpp`), and inlined once per file; an unresolved quoted include fails the build. System includes (`<cm/cm.h>`) are kept. | `cmake/embed_kernels.py` fails the build; `tools/test_embed_kernels.py` |
 | R9 | No OpenVINO version conditionals (`#if OPENVINO_VERSION...`, `OV_EXT_SDK_AT_LEAST`): every source of the tree (`include/`, `src/`, `tests/` included) is written against exactly one SPI, the one of this OpenVINO tree. The GPU SPI has no version macro, so no source, production or test, selects a branch on it. Where a released SPI lacks a type or a field a source needs, no source carries a version conditional for it: the extension of that release is built against the SDK of that release (see [docs/release_maintenance.md](docs/release_maintenance.md)). | `check_purity.py --all` (R9 is one of its rules) |
 | R10 | Providers and passes hold no global mutable state (several `ov::Core` objects may coexist). | review + lifecycle tests |
 | R12 | Developer API headers (`include/openvino/extension/dev/**`) include only OpenVINO public `openvino/**` headers and other developer API headers of the extension; their signatures show only `openvino/**` types. Experimental: guaranteed for the current OpenVINO release and N-1 only. | `check_purity.py --dev-api`, `UT-HDR` |
@@ -30,9 +30,10 @@ commit with no extension-specific code and record it in
 
 ## Adding or changing an op
 
-The library of PR #30 ships the framework only (`ops.yaml` is empty, `src/gpu/binder/` binds no provider and no pass);
-the sample operation used by the tests lives in `tests/mocks/sample/` and is never installed. Adding an op to the
-library means adding it to `ops.yaml`, to `src/extension_entry.cpp` and to the binder, as described below.
+The library ships the FlashVSR operations (`ops.yaml`: `BlockSparseAttention`, `DualSourceBlockSparseAttention`,
+`BlockSparseAttentionWithCacheWrite`, `DraftBlockMask`) plus legacy-`"extension"`-IR readers; the sample operation used by the framework tests lives in
+`tests/mocks/sample/` and is never installed. Adding an op to the library means adding it to `ops.yaml`, to
+`src/extension_entry.cpp` and to the binder, as described below.
 
 Follow [docs/add_new_op.md](docs/add_new_op.md); the full step by step workflow
 (op class, GPU provider, OCL kernel, tests) is the skill
@@ -90,8 +91,8 @@ python3 src/extension/tools/check_op_completeness.py
 ```
 
 `ov_runtime_extension_devapi_tests` (UT-DEVAPI) and the header compile tests (UT-HDR) are built only when a developer
-API operation header exists under `include/openvino/extension/dev/`; in PR #30 there is none (`visibility.hpp` is not
-an operation header), so both are skipped by design.
+API operation header exists under `include/openvino/extension/dev/` (`visibility.hpp` is not an operation header).
+`ov_runtime_extension_flashvsr_tests` (`ov_ext_flashvsr_tests`) covers the ve1 operations without a device and on GPU.
 
 Release work (new OV release, backports): see
 [docs/release_maintenance.md](docs/release_maintenance.md).

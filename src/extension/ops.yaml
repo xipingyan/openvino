@@ -1,7 +1,90 @@
 # Registry of runtime extension operations (source of truth for tools/check_op_completeness.py).
 # Flat format: one "- type:" entry per op, "key: value" pairs, lists as [a, b].
 #
-# PR #30 ships the framework only: the library has no operation of its own, so the list is empty. An operation is added
-# here together with its header, sources, spec and tests (see docs/add_new_op.md); the test-only sample operation used
-# by src/extension/tests/ is not listed, it is not part of the library.
-ops: []
+# `compat_bridge:` entries are the POC compatibility bridge: op types the library reregisters although the classes live
+# in libopenvino (ie_internal_opset). They are governed differently from `ops:` entries (see docs/upstream_ledger.md):
+# the check requires status: deprecated and a non-empty retire_target, requires the OpExtension<> registration in
+# src/extension_entry.cpp, and skips the ve<N> / OPENVINO_OP header and GPU provider checks.
+#
+# `legacy_aliases:` (the legacy IR versions the op reads through create_from_legacy) obliges the entry to state when
+# the reader retires: `legacy_retire_in: MAJOR.MINOR[.PATCH]` is the first OpenVINO release in which the aliases are
+# gone. tools/check_op_completeness.py reads the version of the tree (or --ov-version) and fails once it reaches the
+# declared release, so a legacy reader cannot outlive its plan silently.
+ops:
+  - type: BlockSparseAttention
+    ve: 1
+    base: ov::op::Op
+    min_ov: 2027.0
+    legacy_aliases: [extension]
+    legacy_retire_in: "2028.0"
+    devices: [GPU]
+    status: flashvsr
+    header: include/openvino/extension/dev/ops/ve1/block_sparse_attention.hpp
+    source: src/ops/ve1/block_sparse_attention.cpp
+    gpu_provider: src/gpu/ve1/providers/block_sparse_attention_provider.cpp
+    spec: docs/ops/block_sparse_attention.md
+    tests: [tests/test_flashvsr_ops.cpp, tests/test_flashvsr_ops_gpu.cpp]
+  - type: DualSourceBlockSparseAttention
+    ve: 1
+    base: ov::op::Op
+    min_ov: 2027.0
+    devices: [GPU]
+    status: flashvsr
+    header: include/openvino/extension/dev/ops/ve1/dual_source_block_sparse_attention.hpp
+    source: src/ops/ve1/dual_source_block_sparse_attention.cpp
+    gpu_provider: src/gpu/ve1/providers/block_sparse_attention_provider.cpp
+    spec: docs/ops/block_sparse_attention.md
+    tests: [tests/test_flashvsr_ops.cpp, tests/test_flashvsr_ops_gpu.cpp]
+  - type: BlockSparseAttentionWithCacheWrite
+    ve: 1
+    base: ov::op::Op
+    min_ov: 2027.0
+    legacy_aliases: [extension]
+    legacy_retire_in: "2028.0"
+    devices: [GPU]
+    status: flashvsr
+    header: include/openvino/extension/dev/ops/ve1/block_sparse_attention_cache_write.hpp
+    source: src/ops/ve1/block_sparse_attention_cache_write.cpp
+    gpu_provider: src/gpu/ve1/providers/block_sparse_attention_provider.cpp
+    spec: docs/ops/block_sparse_attention.md
+    tests: [tests/test_flashvsr_ops.cpp, tests/test_flashvsr_ops_gpu.cpp]
+  - type: DraftBlockMask
+    ve: 1
+    base: ov::op::Op
+    min_ov: 2027.0
+    legacy_aliases: [extension]
+    legacy_retire_in: "2028.0"
+    devices: [GPU]
+    status: flashvsr
+    header: include/openvino/extension/dev/ops/ve1/draft_block_mask.hpp
+    source: src/ops/ve1/draft_block_mask.cpp
+    gpu_provider: src/gpu/ve1/providers/draft_block_mask_provider.cpp
+    spec: docs/ops/draft_block_mask.md
+    tests: [tests/test_flashvsr_ops.cpp, tests/test_flashvsr_ops_gpu.cpp]
+
+# POC compatibility bridge: read-side registration of two ie_internal_opset ops whose classes live in libopenvino.
+# Owner: runtime extension maintainers. Prerequisite: B3 (RoPE cos_sin_ndims, docs/upstream_ledger.md) — an IR carrying
+# `RMS` / `RoPE` is only read faithfully once B3 is released. Retire when host-side GPU / IR-frontend read support for
+# ie_internal_opset lands, or when the ops migrate to ve1 / ve2 (a new type version owned by this library): then delete
+# these entries and the matching ov::OpExtension<> lines in src/extension_entry.cpp.
+compat_bridge:
+  - type: ov::op::internal::RMS
+    ve: ie_internal_opset
+    base: ov::op::Op
+    min_ov: 2027.0
+    devices: []
+    status: deprecated
+    retire_target: "host-side GPU / IR-frontend read support for ie_internal_opset, or migrate to ve1/ve2"
+    source: src/extension_entry.cpp
+    spec: docs/upstream_ledger.md
+    tests: [tests/test_flashvsr_ops.cpp]
+  - type: ov::op::internal::RoPE
+    ve: ie_internal_opset
+    base: ov::op::Op
+    min_ov: 2027.0
+    devices: []
+    status: deprecated
+    retire_target: "host-side GPU / IR-frontend read support for ie_internal_opset, or migrate to ve1/ve2"
+    source: src/extension_entry.cpp
+    spec: docs/upstream_ledger.md
+    tests: [tests/test_flashvsr_ops.cpp]

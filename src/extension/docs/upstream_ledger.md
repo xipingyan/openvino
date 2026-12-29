@@ -9,8 +9,34 @@ is an independent, extension-agnostic upstream candidate.
 |---|---|---|---|---|
 | B1 | GPU program import: `If` / `Loop` body programs are created with the configuration of the outermost imported program instead of a default `ExecutionConfig` | `intel_gpu/graph/serialization/binary_buffer.hpp`, `primitives/{condition,loop}.hpp`, `src/graph/program.cpp` (`program::load`) | `PairExtensionGpu.{If,Loop}BodyModelCacheRoundTrip` | open, no upstream PR yet |
 | B2 | `program::apply_needed_padding`: for `input_layout` / `mutable_data` producers the reorder reads the output port the consumer is connected to and its layout (wrong result for output port >= 1) | `src/graph/program.cpp` | `PairExtensionGpu.SecondOutputFeedsPaddedConvolution` | open, no upstream PR yet; **not fixed on this dev branch** (`program.cpp` carries the extension plumbing only, `apply_needed_padding` is untouched, so the test guards the current behaviour) |
+| B3 | `RoPE::visit_attributes` misses `cos_sin_ndims` (silently lost on IR round trip) | `src/common/transformations/src/ov_ops/rotary_positional_embeddings.cpp` | `src/common/transformations/tests/ov_ops/rope_attributes_test.cpp` | **landed on this dev branch** (`d98a753445`, `1367930dce`); independent upstream PR still pending |
 | B4 | `assign` CPU impl: returns early with no copy when the variable already owns the producer's buffer (building on the upstream #39378 in-order-queue skip) | `src/plugins/intel_gpu/src/graph/impls/cpu/assign.cpp` (`execute_impl`) | Pre-existing `variable_multi_state_test.*`, `variable_test_common.*` (`ov_gpu_unit_tests`) | **landed on this dev branch** (`a7b45c52f8`); generic GPU mainline change, no extension-specific code; independent upstream PR pending |
 | B5 | `check_cm_jit_support`: the per-device CM JIT probe (compiles a throwaway kernel through IGC) held one process-wide mutex for the whole probe, so concurrent compilations of other devices serialized behind it. The cache is now read and written under a short-lived lock and the probe runs outside it (a concurrent probe of the same device repeats the work; the result is still cached, failures included) | `src/plugins/intel_gpu/src/graph/impls/ocl/kernel_selector_helper.cpp` (`check_cm_jit_support`) | CM kernel paths of `ov_gpu_unit_tests` (e.g. `fully_connected_cm_woq_u2.*`, skipped without CM JIT support) | **landed on this dev branch** (`10e6bfe570`; comment follow-up `9dfa38db19`); generic GPU mainline change, no extension-specific code; independent upstream PR pending |
+
+FlashVSR IRs contain `RoPE` serialized with `cos_sin_ndims` and therefore depend on B3: on a released
+OpenVINO without B3 the extension loads but such IRs lose that attribute on read. B3 is fixed on this dev branch, so it
+works against the tree it is built from, but it must be upstreamed and released before FlashVSR can run on an unmodified
+OpenVINO release: the dev-branch fix is not a substitute for the upstream PR. The GPU `Assign` variable layout
+is already synchronized by `update_shape()` on master (#40118), so no upstream PR is needed for it.
+
+`RMS` and `RoPE` (`ov::op::internal`, type version `ie_internal_opset`) are registered in `make_extensions()`
+(`src/extension_entry.cpp`) although the classes live in libopenvino: `ie_internal_opset` is not a core opset, the GPU
+plugin registers no read-side extension, and CPU plugin extensions reach a Core only after the CPU plugin is loaded, so a
+GPU-only Core could not read FlashVSR IRs otherwise. Registering a type that the CPU plugin also registers is harmless
+(the IR frontend keeps the first entry per type); `FlashVsrOpsIr.InternalOpsNeedTheExtensionToBeRead` covers it. The IR
+contract of these two ops (attribute set and serialization) follows OpenVINO internals and is not owned by the
+extension: for `RoPE` it depends on B3 above, and any later change of the internal op's serialization must be
+re-checked against FlashVSR IRs.
+
+**This registration is a POC compatibility bridge, not a supported extension surface.** It is recorded as
+`compat_bridge:` in [ops.yaml](../ops.yaml) (`status: deprecated`, `retire_target`), and
+`tools/check_op_completeness.py` keeps it apart from the `ops:` registry: it requires the `status: deprecated` marker, a
+non-empty `retire_target` and the `OpExtension<>` line in `src/extension_entry.cpp`, and it skips the
+`ve<N>` / `OPENVINO_OP` header and GPU provider checks (the classes are not ours and have no `ve<N>` version).
+
+| Bridge item | Owner | Prerequisite | Retirement condition |
+|---|---|---|---|
+| `ov::op::internal::RMS`, `ov::op::internal::RoPE` read-side registration | runtime extension maintainers | B3 (RoPE `cos_sin_ndims`) released upstream | Retire when host-side GPU / IR-frontend read support for `ie_internal_opset` lands: a GPU-only Core (no CPU plugin loaded) can then `read_model` a FlashVSR IR without this registration, **or** when the ops migrate to `ve1` / `ve2` (a type version owned by this library). Then delete the two `compat_bridge` entries and the matching `ov::OpExtension<>` lines in `make_extensions()`. |
 
 ## O — infrastructure (extension SPI)
 
@@ -30,7 +56,7 @@ is an independent, extension-agnostic upstream candidate.
 | O13 | GPU extension SPI layout: one `GpuExtension::bind()` (RTTI version string `gpu_spi_1`) that receives an `IGpuExtensionRegistry` — kernel providers and passes together — `ArgKind::INOUT`, PRE only. The SPI carries no version macro and no `struct_size` / `version` field: a mismatch is refused by the C ABI handshake before any SPI type is used, so no source of the extension has a version conditional | `src/inference/dev_api/openvino/runtime/extension/gpu_extension_api.hpp` |
 | O14 | `ArgKind::INOUT`: an input a kernel also writes in place. The plugin stores the INOUT input indices in `external_op` (hash, compare, serialization) and enforces the three layers recorded in `AGENTS.md` | `gpu_extension_api.hpp`, `intel_gpu/primitives/external_op.hpp`, `intel_gpu/src/plugin/ops/external_op.cpp`, `intel_gpu/src/graph/impls/ocl_v2/external_op.cpp`, `intel_gpu/src/plugin/sync_infer_request.cpp`, `intel_gpu/tests/unit/passes/external_op_inout_test.cpp` |
 | O15 | Extension entry points must be defined by the library that is loaded: a symbol lookup through a library handle also finds the symbols of its dependencies, so `detect_entry_points` compares the object behind the symbol with the library handle (`ov::util::is_address_in_shared_object`). A legacy library that links a runtime extension library is then loaded as a legacy library again, and the dependency's handshake never runs in its place. The legacy `create_extensions` lookup keeps its semantics | `src/common/util/include/openvino/util/shared_object.hpp`, `src/common/util/src/os/{lin,win}/*shared_object_loader.cpp`, `src/core/src/so_extension.cpp` | `RuntimeExtensionHandshake.EntryPointsOfADependencyAreNotTheLibrarysOwn`, `RuntimeExtensionHandshake.ADependencyDoesNotGiveAPlainLibraryEntryPoints` |
-| O16 | GPU SPI dynamic-shape contract: the stages of `make_stages()` are built once for a node with a dynamic dimension and reused for every later shape, so they must not depend on a dynamic dimension (an extent that varies is a runtime scalar of `dispatch()`); `TensorDesc::static_dim()` throws for a dynamic or out-of-range dimension instead of yielding a placeholder. `make_stages()` semantics are narrowed, no layout changes | `src/inference/dev_api/openvino/runtime/extension/gpu_extension_api.hpp` | `external_op_stages.static_dim_rejects_a_dynamic_dimension` |
+| O16 | GPU SPI dynamic-shape contract: the stages of `make_stages()` are built once for a node with a dynamic dimension and reused for every later shape, so they must not depend on a dynamic dimension (an extent that varies is a runtime scalar of `dispatch()`); `TensorDesc::static_dim()` throws for a dynamic or out-of-range dimension instead of yielding a placeholder. The SPI version is unchanged: `make_stages()` semantics are narrowed, no layout changes | `src/inference/dev_api/openvino/runtime/extension/gpu_extension_api.hpp` | `external_op_stages.static_dim_rejects_a_dynamic_dimension` |
 
 ## Released extensions
 

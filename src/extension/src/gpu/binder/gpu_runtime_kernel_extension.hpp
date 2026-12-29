@@ -15,7 +15,10 @@
 
 namespace ov::op::extension::gpu {
 
-/// @brief The GpuExtension exported by the runtime extension library: registers its kernel providers and passes.
+/// @brief GpuExtension exported by the runtime extension library: registers the GPU kernel providers and passes it
+/// ships.
+///
+/// The FlashVSR operations (ve1::*) bind their providers here; see src/gpu/ve1/registrations.hpp.
 class GpuRuntimeKernelExtension final : public ov::intel_gpu::ext::GpuExtension {
 public:
     const char* content_hash() const noexcept override;
