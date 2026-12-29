@@ -9,6 +9,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -33,6 +34,7 @@
 #include "intel_gpu/runtime/internal_properties.hpp"
 #include "intel_gpu/runtime/itt.hpp"
 #include "intel_gpu/runtime/profiling.hpp"
+#include "mp/communication_backend.hpp"
 #include "openvino/core/any.hpp"
 #include "openvino/core/deprecated.hpp"
 #include "openvino/core/weights_prefetch.hpp"
@@ -41,12 +43,14 @@
 #include "openvino/pass/visualize_tree.hpp"
 #include "openvino/runtime/device_id_parser.hpp"
 #include "openvino/runtime/intel_gpu/properties.hpp"
+#include "openvino/util/log.hpp"
 #include "openvino/runtime/internal_properties.hpp"
 #include "openvino/runtime/make_tensor.hpp"
 #include "openvino/runtime/performance_heuristics.hpp"
 #include "openvino/runtime/plugin_config.hpp"
 #include "openvino/runtime/properties.hpp"
 #include "openvino/runtime/shared_buffer.hpp"
+#include "openvino/util/container_util.hpp"
 #include "openvino/util/env_util.hpp"
 #include "openvino/util/file_util.hpp"
 #include "openvino/util/mmap_object.hpp"
@@ -55,6 +59,7 @@
 #include "transformations/init_node_info.hpp"
 #include "transformations/rt_info/fused_names_attribute.hpp"
 #include "transformations/utils/utils.hpp"
+#include "openvino/runtime/mp/collective_contract.hpp"
 
 #ifdef OV_GPU_MLIR_BACKEND_LINKED
 #    include "transformations/mlir/interface/gpu_runtime.hpp"
@@ -82,6 +87,13 @@ ov::internal::WeightSharingCtxPtr extract_weight_sharing_context(ov::AnyMap& con
     auto ctx = property_it->second.as<ov::internal::WeightSharingCtxPtr>();
     config.erase(property_it);
     return ctx;
+}
+
+// Operations served by a runtime extension kernel provider always need the new shape inference.
+void allow_new_shape_infer_for_extension_ops(ExecutionConfig& config, const ov::Model& model, const ExtensionContext& ext_ctx) {
+    if (model_has_extension_op(model, ext_ctx)) {
+        config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    }
 }
 
 constexpr auto hsm_magic = ov::runtime::hsm::BlobMagic::single.value;
@@ -227,9 +239,12 @@ void create_weightless_cache_attributes(const std::shared_ptr<const ov::Model>& 
 }
 }  // namespace
 
-void Plugin::transform_model(std::shared_ptr<ov::Model>& model, const ExecutionConfig& config, const std::shared_ptr<RemoteContextImpl>& context) {
+void Plugin::transform_model(std::shared_ptr<ov::Model>& model,
+                             const ExecutionConfig& config,
+                             const std::shared_ptr<RemoteContextImpl>& context,
+                             const ExtensionContext& ext_ctx) {
     OV_ITT_SCOPED_TASK(itt::domains::intel_gpu_plugin, "Plugin::transform_model");
-    TransformationsPipeline transformations(config, context);
+    TransformationsPipeline transformations(config, context, ext_ctx);
 
     auto start = Time::now();
     transformations.apply(model);
@@ -238,7 +253,8 @@ void Plugin::transform_model(std::shared_ptr<ov::Model>& model, const ExecutionC
 
 std::shared_ptr<ov::Model> Plugin::clone_and_transform_model(const std::shared_ptr<const ov::Model>& model,
                                                              ExecutionConfig& config,
-                                                             const std::shared_ptr<RemoteContextImpl>& context) {
+                                                             const std::shared_ptr<RemoteContextImpl>& context,
+                                                             const ExtensionContext& ext_ctx) {
     OV_ITT_SCOPED_TASK(itt::domains::intel_gpu_plugin, "Plugin::clone_and_transform_model");
     GPU_DEBUG_DEFINE_MEM_LOGGER("Plugin::clone_and_transform_model");
 
@@ -283,7 +299,7 @@ std::shared_ptr<ov::Model> Plugin::clone_and_transform_model(const std::shared_p
             set_weightless_cache_attributes(cloned_model);
         }
     }
-    transform_model(cloned_model, config_copy, context);
+    transform_model(cloned_model, config_copy, context, ext_ctx);
 
     // Transformations for some reason may drop output tensor names, so here we copy those from the original model
     auto new_results = cloned_model->get_results();
@@ -355,6 +371,34 @@ Plugin::Plugin() {
     m_compiled_model_runtime_properties["OV_VERSION"] = ov_version.buildNumber;
 }
 
+ExtensionContext Plugin::get_extension_context() const {
+    auto core = get_core();
+    if (!core) {
+        return {};
+    }
+    std::lock_guard<std::mutex> lock(m_extension_registry_mutex);
+    const auto epoch = core->get_extensions_epoch();
+    if (epoch != m_extension_registry_epoch) {
+        m_extension_registry_error.clear();
+        m_extension_registry_pass_error.clear();
+        m_extension_registry = GpuExtensionRegistry::create(core->get_extensions_copy(),
+                                                            &m_extension_registry_error,
+                                                            &m_extension_registry_pass_error);
+        if (!m_extension_registry_error.empty()) {
+            OPENVINO_WARN("[GPU] Runtime extension binding failed: ", m_extension_registry_error);
+        }
+        m_extension_registry_epoch = epoch;
+    }
+    // Copied under the same lock as the snapshot, so they always describe the same binding attempt. A runtime extension
+    // that cannot be bound does not fail this call (the binding failure is logged via OPENVINO_WARN once per epoch);
+    // callers check validate_extension_registry() once the user properties are applied.
+    return {m_extension_registry, m_extension_registry_error, m_extension_registry_pass_error};
+}
+
+ExecutionConfig Plugin::get_config_for_device(const std::string& device_id) const {
+    return m_configs_map.at(device_id);
+}
+
 std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<const ov::Model>& model, const ov::AnyMap& orig_config) const {
     OV_ITT_SCOPED_TASK(itt::domains::intel_gpu_plugin, "Plugin::compile_model");
     std::string device_id = get_device_id(orig_config);
@@ -363,13 +407,16 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
 
     OPENVINO_ASSERT(m_configs_map.find(device_id) != m_configs_map.end(), "[GPU] compile_model: Couldn't find config for GPU with id ", device_id);
 
-    ExecutionConfig config = m_configs_map.at(device_id);
+    ExecutionConfig config = get_config_for_device(device_id);
+    const auto ext_ctx = get_extension_context();
     auto user_config = orig_config;
     auto weight_sharing_context = extract_weight_sharing_context(user_config);
     set_gpu_user_properties(config, std::move(user_config));
+    validate_extension_registry(config, ext_ctx);
 
-    auto transformed_model = clone_and_transform_model(model, config, context);
+    auto transformed_model = clone_and_transform_model(model, config, context, ext_ctx);
 
+    allow_new_shape_infer_for_extension_ops(config, *transformed_model, ext_ctx);
     config.finalize(context.get(), transformed_model.get());
 
     if (config.get_offload_ratio() > 0) {
@@ -380,7 +427,7 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
 
     {
         OV_ITT_SCOPED_TASK(itt::domains::intel_gpu_plugin, "Plugin::compile_model::CreateCompiledModel");
-        return std::make_shared<CompiledModel>(transformed_model, shared_from_this(), context, config, weight_sharing_context);
+        return std::make_shared<CompiledModel>(transformed_model, shared_from_this(), context, config, ext_ctx, weight_sharing_context);
     }
 }
 
@@ -395,13 +442,19 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
 
     OPENVINO_ASSERT(m_configs_map.find(device_id) != m_configs_map.end(), "[GPU] compile_model: Couldn't find config for GPU with id ", device_id);
 
-    ExecutionConfig config = m_configs_map.at(device_id);
+    ExecutionConfig config = get_config_for_device(device_id);
+    const auto ext_ctx = get_extension_context();
     auto user_config = orig_config;
     auto weight_sharing_context = extract_weight_sharing_context(user_config);
     set_gpu_user_properties(config, std::move(user_config));
+    if (const auto& communicator = context_impl->get_mp_communicator()) {
+        config.set_property(ov::intel_gpu::mp_communication_backend(communicator->backend()));
+    }
+    validate_extension_registry(config, ext_ctx);
 
-    auto transformed_model = clone_and_transform_model(model, config, context_impl);
+    auto transformed_model = clone_and_transform_model(model, config, context_impl, ext_ctx);
 
+    allow_new_shape_infer_for_extension_ops(config, *transformed_model, ext_ctx);
     config.finalize(context_impl.get(), transformed_model.get());
 
     if (config.get_offload_ratio() > 0) {
@@ -411,14 +464,131 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
     }
 
 
-    return std::make_shared<CompiledModel>(transformed_model, shared_from_this(), context_impl, config, weight_sharing_context);
+    return std::make_shared<CompiledModel>(transformed_model, shared_from_this(), context_impl, config, ext_ctx, weight_sharing_context);
 }
 
 ov::SoPtr<ov::IRemoteContext> Plugin::create_context(const ov::AnyMap& remote_properties) const {
     if (remote_properties.empty()) {
         return get_default_context(m_default_device_id);
     }
+    if (remote_properties.count(ov::mp::internal::device_group.name()) != 0) {
+        return create_mp_context(remote_properties);
+    }
     return std::make_shared<RemoteContextImpl>(get_default_contexts(), remote_properties);
+}
+
+namespace {
+
+/// Removes `property` from `params` and returns its value, if it was there.
+template <typename T, ov::PropertyMutability M>
+std::optional<T> take(ov::AnyMap& params, const ov::Property<T, M>& property) {
+    auto it = params.find(property.name());
+    if (it == params.end()) {
+        return std::nullopt;
+    }
+    auto value = it->second.template as<T>();
+    params.erase(it);
+    return value;
+}
+
+}  // namespace
+
+cldnn::mp::DeviceGroup Plugin::describe_mp_device_group(const std::vector<std::string>& names,
+                                                        std::vector<std::string>& ids) const {
+    cldnn::mp::DeviceGroup group;
+    group.names = names;
+    ids.clear();
+    for (const auto& name : names) {
+        ov::DeviceIDParser parser(name);
+        if (parser.get_device_name() != get_device_name()) {
+            group.problem = "device " + name + " of the device group is not a " + get_device_name() + " device";
+            return group;
+        }
+        auto id = parser.get_device_id().empty() ? m_default_device_id : parser.get_device_id();
+        if (m_device_map.count(id) == 0) {
+            group.problem = "device " + name + " of the device group does not exist";
+            return group;
+        }
+        if (ov::util::contains(ids, id)) {
+            group.problem = "device " + name + " appears in the device group more than once";
+            return group;
+        }
+        ids.push_back(std::move(id));
+    }
+    for (const auto& id : ids) {
+        group.devices.push_back(m_device_map.at(id));
+    }
+    return group;
+}
+
+ov::Any Plugin::query_mp_collectives(const std::string& name, const ov::AnyMap& arguments) const {
+    const auto group_it = arguments.find(ov::mp::internal::device_group.name());
+    OPENVINO_ASSERT(group_it != arguments.end(),
+                    "[GPU][MP] ", name, " needs the device group as argument ", ov::mp::internal::device_group.name());
+    std::vector<std::string> ids;
+    const auto group = describe_mp_device_group(group_it->second.as<std::vector<std::string>>(), ids);
+    if (name == ov::mp::internal::communication_backends.name()) {
+        return decltype(ov::mp::internal::communication_backends)::value_type{cldnn::mp::supported_backends(group)};
+    }
+    const auto backend_it = arguments.find(ov::mp::internal::communication_backend.name());
+    const auto backend =
+        backend_it == arguments.end() ? std::string{ov::mp::auto_backend} : backend_it->second.as<std::string>();
+    return decltype(ov::mp::internal::communication_support)::value_type{cldnn::mp::backend_support(group, backend)};
+}
+
+std::shared_ptr<RemoteContextImpl> Plugin::create_mp_context(const ov::AnyMap& params) const {
+    ov::AnyMap rest = params;
+    const auto group_names = take(rest, ov::mp::internal::device_group).value();
+    const auto groups = take(rest, ov::mp::internal::groups);
+    OPENVINO_ASSERT(groups.has_value(), "[GPU][MP] ", ov::mp::internal::groups.name(), " is required with ",
+                    ov::mp::internal::device_group.name());
+    OPENVINO_ASSERT(groups->size() == 1 && groups->count(0) == 1,
+                    "[GPU][MP] only collective group 0 is supported, got ", groups->size(), " group(s)");
+    const auto& group = groups->at(0);
+    OPENVINO_ASSERT(group.exchange != nullptr, "[GPU][MP] collective group 0 has no exchange endpoint");
+
+    const auto channels = take(rest, ov::mp::internal::channels).value_or(1);
+    const auto communication_buffer_size = take(rest, ov::mp::internal::communication_buffer_size).value_or(0);
+    const auto timeout_ms = take(rest, ov::mp::internal::communication_timeout_ms).value_or(int64_t{5000});
+    OPENVINO_ASSERT(timeout_ms >= 0, "[GPU][MP] ", ov::mp::internal::communication_timeout_ms.name(),
+                    " must not be negative, got ", timeout_ms);
+    const auto own_id = take(rest, ov::device::id).value_or(m_default_device_id);
+    OPENVINO_ASSERT(m_configs_map.count(own_id) != 0, "[GPU][MP] unknown device id ", own_id);
+
+    // What remains tunes the collectives; anything else is a mistake.
+    for (const auto& entry : rest) {
+        OPENVINO_ASSERT(entry.first.rfind("GPU_MP_", 0) == 0,
+                        "[GPU][MP] unsupported parameter of an MP context: ", entry.first);
+    }
+    ExecutionConfig config = m_configs_map.at(own_id);
+    try {
+        config.set_user_property(rest, OptionVisibility::ANY);
+    } catch (const ov::Exception& e) {
+        OPENVINO_THROW("[GPU][MP] the options of the MP context cannot be applied; the GPU_MP_* debug options exist "
+                       "only in builds with ENABLE_GPU_DEBUG_CAPS: ", e.what());
+    }
+
+    const auto world_size = group.exchange->world_size();
+    const auto rank = group.exchange->rank();
+    OPENVINO_ASSERT(group_names.size() == world_size,
+                    "[GPU][MP] the device group lists ", group_names.size(), " devices for ", world_size, " ranks");
+    OPENVINO_ASSERT(rank < world_size, "[GPU][MP] invalid rank ", rank, " of ", world_size);
+
+    std::vector<std::string> ids;
+    const auto device_group = describe_mp_device_group(group_names, ids);
+    // Resolving the name is the binding support check: an unusable group or name fails here.
+    const auto& backend = cldnn::mp::resolve_backend(device_group, group.backend);
+    OPENVINO_ASSERT(ids[rank] == own_id,
+                    "[GPU][MP] rank ", rank, " runs on ", group_names[rank],
+                    " by the group, but its context is created on ", get_device_name(), ".", own_id);
+
+    // Applies the environment (OV_GPU_MP_*) on top of what was set.
+    config.finalize(get_default_context(own_id).get(), nullptr);
+    auto communicator = backend.create_communicator(
+        device_group,
+        cldnn::mp::RankSetup{group.exchange, channels, std::chrono::milliseconds{timeout_ms}, communication_buffer_size},
+        config);
+    return std::make_shared<RemoteContextImpl>(get_default_contexts(), std::move(communicator));
 }
 
 std::shared_ptr<RemoteContextImpl> Plugin::get_default_context(const std::string& device_id, bool initialize) const {
@@ -505,20 +675,23 @@ ov::SupportedOpsMap Plugin::query_model(const std::shared_ptr<const ov::Model>& 
 
     auto ctx = get_default_context(device_id);
 
-    ExecutionConfig config = m_configs_map.at(device_id);
+    ExecutionConfig config = get_config_for_device(device_id);
+    const auto ext_ctx = get_extension_context();
     set_gpu_user_properties(config, orig_config);
+    validate_extension_registry(config, ext_ctx);
+    allow_new_shape_infer_for_extension_ops(config, *model, ext_ctx);
     config.finalize(ctx.get(), model.get());
 
-    ProgramBuilder prog(ctx->get_engine(), config);
+    ProgramBuilder prog(ctx->get_engine(), config, ext_ctx);
 
     float query_model_ratio = config.get_query_model_ratio();
 
     auto supported = ov::get_supported_nodes(
         model,
-        [&config, &ctx](std::shared_ptr<ov::Model>& model) {
+        [&config, &ctx, &ext_ctx](std::shared_ptr<ov::Model>& model) {
             std::map<std::string, ov::PartialShape> shapes;
             std::map<std::string, std::pair<int64_t, int64_t>> batch_dim;
-            transform_model(model, config, ctx);
+            transform_model(model, config, ctx, ext_ctx);
         },
         [&prog](std::shared_ptr<ov::Node> node) {
             return prog.is_op_supported(node);
@@ -545,7 +718,8 @@ std::shared_ptr<CompiledModel> import_blob(std::istream* model,
                                            const ov::Tensor* blob,
                                            const ov::SoPtr<ov::IRemoteContext>& context,
                                            ov::AnyMap config_properties,
-                                           const std::map<std::string, ExecutionConfig>& configs,
+                                           const std::function<ExecutionConfig(const std::string&)>& get_config,
+                                           const ExtensionContext& ext_ctx,
                                            const std::shared_ptr<const ov::IPlugin>& plugin) {
     OV_ITT_SCOPED_TASK(itt::domains::intel_gpu_plugin, "Plugin::ImportNetwork");
 
@@ -565,8 +739,15 @@ std::shared_ptr<CompiledModel> import_blob(std::istream* model,
 
     config_properties.erase(ov::hint::compiled_blob.name());
     auto weight_sharing_context = extract_weight_sharing_context(config_properties);
-    ExecutionConfig config = configs.at(device_id);
+    ExecutionConfig config = get_config(device_id);
     set_gpu_user_properties(config, std::move(config_properties));
+    if (const auto& communicator = context_impl->get_mp_communicator()) {
+        config.set_property(ov::intel_gpu::mp_communication_backend(communicator->backend()));
+    }
+
+    validate_extension_registry(config, ext_ctx);
+    config.apply_weightless_options();
+    const auto program_config = std::make_shared<const ExecutionConfig>(config);
 
     const auto encryption_callbacks = config.get_cache_encryption_callbacks();
 
@@ -580,7 +761,7 @@ std::shared_ptr<CompiledModel> import_blob(std::istream* model,
     if (model == nullptr) {
         auto reader = ov::runtime::hsm::Reader::open(static_cast<const std::byte*>(blob->data()), blob->get_byte_size());
         OPENVINO_ASSERT(reader, "[GPU] Cannot import compiled blob: invalid HSM container.");
-        hsm_reader.emplace(*reader, engine);
+        hsm_reader.emplace(*reader, engine, ext_ctx, program_config);
         ib = &hsm_reader->open_model(*blob, encryption_callbacks);
     } else if (blob == nullptr) {
         auto* source = model->rdbuf();
@@ -597,7 +778,7 @@ std::shared_ptr<CompiledModel> import_blob(std::istream* model,
         } else if (is_hsm) {
             auto reader = ov::runtime::hsm::Reader::open(*model);
             OPENVINO_ASSERT(reader, "[GPU] Cannot import compiled blob: invalid HSM container.");
-            hsm_reader.emplace(*reader, engine);
+            hsm_reader.emplace(*reader, engine, ext_ctx, program_config);
             ib = &hsm_reader->open_model(*model, start, encryption_callbacks);
         }
     }
@@ -612,8 +793,8 @@ std::shared_ptr<CompiledModel> import_blob(std::istream* model,
         }
         const auto* tensor_base = blob != nullptr ? static_cast<const size_t*>(blob->data()) : nullptr;
         ib_ptr = encryption_callbacks.decrypt
-            ? std::make_unique<cldnn::EncryptedBinaryInputBuffer>(*model, engine, encryption_callbacks.decrypt)
-            : std::make_unique<cldnn::BinaryInputBuffer>(*model, engine, tensor_base);
+            ? std::make_unique<cldnn::EncryptedBinaryInputBuffer>(*model, engine, encryption_callbacks.decrypt, ext_ctx, program_config)
+            : std::make_unique<cldnn::BinaryInputBuffer>(*model, engine, tensor_base, false, ext_ctx, program_config);
         ib = ib_ptr.get();
         *ib >> cldnn::make_data(&loaded_cache_mode, sizeof(ov::CacheMode));
     }
@@ -656,7 +837,7 @@ std::shared_ptr<CompiledModel> import_blob(std::istream* model,
 std::shared_ptr<ov::ICompiledModel> Plugin::import_model(std::istream& model,
                                                          const ov::SoPtr<ov::IRemoteContext>& context,
                                                          const ov::AnyMap& orig_config) const {
-    return import_blob(&model, nullptr, context, orig_config, m_configs_map, shared_from_this());
+    return import_blob(&model, nullptr, context, orig_config, [this](const std::string& id) { return get_config_for_device(id); }, get_extension_context(), shared_from_this());
 }
 
 std::shared_ptr<ov::ICompiledModel> Plugin::import_model(const ov::Tensor& model,
@@ -671,7 +852,7 @@ std::shared_ptr<ov::ICompiledModel> Plugin::import_model(const ov::Tensor& model
                                                          const ov::AnyMap& config) const {
     std::shared_ptr<CompiledModel> compiled_model;
     if (has_hsm_magic(model.data(), model.get_byte_size())) {
-        compiled_model = import_blob(nullptr, &model, context, config, m_configs_map, shared_from_this());
+        compiled_model = import_blob(nullptr, &model, context, config, [this](const std::string& id) { return get_config_for_device(id); }, get_extension_context(), shared_from_this());
     } else {
         std::unique_ptr<std::streambuf> buf;
         const bool use_prefetch = ov::intel_gpu::PrefetchStreamBuf::is_supported(model);
@@ -682,7 +863,7 @@ std::shared_ptr<ov::ICompiledModel> Plugin::import_model(const ov::Tensor& model
             buf = std::make_unique<ov::intel_gpu::PrefetchStreamBuf>(model);
         }
         std::istream stream(buf.get());
-        compiled_model = import_blob(&stream, &model, context, config, m_configs_map, shared_from_this());
+        compiled_model = import_blob(&stream, &model, context, config, [this](const std::string& id) { return get_config_for_device(id); }, get_extension_context(), shared_from_this());
     }
 
     // Ensure the tensor stays alive as long as the compiled model
@@ -713,6 +894,9 @@ ov::Any Plugin::get_property(const std::string& name, const ov::AnyMap& options)
     }
     if (name == ov::internal::caching_properties) {
         return decltype(ov::internal::caching_properties)::value_type(get_caching_properties());
+    }
+    if (name == ov::mp::internal::communication_backends.name() || name == ov::mp::internal::communication_support.name()) {
+        return query_mp_collectives(name, options);
     }
 
     ov::AnyMap actual_runtime_info;
@@ -888,28 +1072,40 @@ ov::Any Plugin::get_metric(const std::string& name, const ov::AnyMap& options) c
         return decltype(ov::range_for_streams)::value_type {range};
     }
     if (name == ov::intel_gpu::memory_statistics) {
-        const auto& ctx = get_default_context(device_id, false);
-        if (!ctx->is_initialized()) {
-            decltype(ov::intel_gpu::memory_statistics)::value_type res;
-            auto add_zero_mem_usage = [&res](auto alloc_type) {
-                std::ostringstream oss;
-                oss << alloc_type;
-                res[oss.str()] = 0;
-            };
-            add_zero_mem_usage(cldnn::allocation_type::unknown);
-            add_zero_mem_usage(cldnn::allocation_type::cl_mem);
-            add_zero_mem_usage(cldnn::allocation_type::usm_host);
-            add_zero_mem_usage(cldnn::allocation_type::usm_shared);
-            add_zero_mem_usage(cldnn::allocation_type::usm_device);
-            return res;
+        // Device-wide: every context on the device, MP and user contexts included.
+        return decltype(ov::intel_gpu::memory_statistics)::value_type{
+            cldnn::engine::get_device_memory_statistics(device)};
+    }
+    if (name == ov::mp::internal::device_memory.name()) {
+        const auto statistics = cldnn::engine::get_device_memory_statistics(device);
+        auto in_use = [&](const char* type) -> uint64_t {
+            const auto it = statistics.find(type);
+            return it == statistics.end() ? 0 : it->second;
+        };
+        ov::mp::internal::DeviceMemory memory;
+        memory.total = device_info.max_global_mem_size;
+        memory.used = in_use("usm_device") + in_use("cl_mem");
+        if (device_info.dev_type == cldnn::device_type::integrated_gpu) {
+            memory.used += in_use("usm_host");
         }
-        return decltype(ov::intel_gpu::memory_statistics)::value_type{ctx->get_engine().get_memory_statistics()};
+        memory.max_allocation = device_info.max_alloc_mem_size;
+        return decltype(ov::mp::internal::device_memory)::value_type{memory};
     }
     if (name == ov::max_batch_size) {
         return decltype(ov::max_batch_size)::value_type {get_max_batch_size(options)};
     }
     if (name == ov::intel_gpu::runtime_type) {
         return decltype(ov::intel_gpu::runtime_type)::value_type {std::string(cldnn::get_runtime_cache_tag())};
+    }
+    if (name == ov::intel_gpu::runtime_extension_pass_fingerprint) {
+        // Empty unless the extension passes are enabled (in the options or the device config) and the loaded runtime
+        // extensions provide some, so compilations without the passes keep their cache keys unchanged.
+        const auto enabled_it = options.find(ov::internal::enable_runtime_extension_passes.name());
+        const bool passes_enabled = enabled_it != options.end() ? enabled_it->second.as<bool>()
+                                                                : m_configs_map.at(iter->first).get_enable_runtime_extension_passes();
+        const auto registry = get_extension_context().registry;
+        return decltype(ov::intel_gpu::runtime_extension_pass_fingerprint)::value_type{
+            passes_enabled && registry ? registry->pass_fingerprint() : std::string{}};
     }
     if (name == ov::intel_gpu::driver_version) {
         return decltype(ov::intel_gpu::driver_version)::value_type {device_info.driver_version};
@@ -968,7 +1164,9 @@ std::vector<ov::PropertyName> Plugin::get_caching_properties() {
         ov::PropertyName{ov::hint::dynamic_quantization_group_size.name(), PropertyMutability::RW},
         ov::PropertyName{ov::hint::activations_scale_factor.name(), PropertyMutability::RW},
         ov::PropertyName{ov::hint::kv_cache_precision.name(), PropertyMutability::RW},
+        ov::PropertyName{ov::internal::enable_runtime_extension_passes.name(), PropertyMutability::RW},
         ov::PropertyName{ov::intel_gpu::runtime_type.name(), PropertyMutability::RO},
+        ov::PropertyName{ov::intel_gpu::runtime_extension_pass_fingerprint.name(), PropertyMutability::RO},
         // Separate legacy and HSM cache entries.
         ov::PropertyName{ov::intel_gpu::export_hsm_format.name(), PropertyMutability::RW},
     };
@@ -1049,7 +1247,10 @@ std::vector<ov::PropertyName> Plugin::get_supported_internal_properties() {
         ov::PropertyName{ov::internal::query_model_ratio.name(), PropertyMutability::RW},
         ov::PropertyName{ov::internal::caching_with_mmap.name(), PropertyMutability::RO},
         ov::PropertyName{ov::internal::cache_header_alignment.name(), PropertyMutability::RO},
-        ov::PropertyName{ov::internal::device_id_map.name(), ov::PropertyMutability::WO}};
+        ov::PropertyName{ov::internal::device_id_map.name(), ov::PropertyMutability::WO},
+        ov::PropertyName{ov::mp::internal::communication_backends.name(), ov::PropertyMutability::RO},
+        ov::PropertyName{ov::mp::internal::communication_support.name(), ov::PropertyMutability::RO},
+        ov::PropertyName{ov::mp::internal::device_memory.name(), ov::PropertyMutability::RO}};
     return supported_internal_properties;
 }
 
@@ -1083,7 +1284,7 @@ uint32_t Plugin::get_max_batch_size(const ov::AnyMap& options) const {
     auto context = get_default_contexts().at(device_id);
     GPU_DEBUG_SET_ACTIVE_LUID(context->get_device().get_info().luid);
     const auto& device_info = context->get_device().get_info();
-    auto config = m_configs_map.at(device_id);
+    auto config = get_config_for_device(device_id);
     config.set_property(ov::intel_gpu::partial_build_program(true));
     uint32_t n_streams = static_cast<uint32_t>(config.get_num_streams());
     uint64_t occupied_device_mem = 0;
@@ -1142,6 +1343,9 @@ uint32_t Plugin::get_max_batch_size(const ov::AnyMap& options) const {
     // Initialize the context before use
     context->initialize();
 
+    const auto ext_ctx = get_extension_context();
+    validate_extension_registry(config, ext_ctx);
+    allow_new_shape_infer_for_extension_ops(config, *model, ext_ctx);
     config.finalize(context.get(), model.get());
 
     size_t base_batch_size = 16; // empirically decided for DG1
@@ -1203,9 +1407,9 @@ uint32_t Plugin::get_max_batch_size(const ov::AnyMap& options) const {
             return static_cast<uint32_t>(max_batch_size);
         }
 
-        TransformationsPipeline transformations(config, context);
+        TransformationsPipeline transformations(config, context, ext_ctx);
         transformations.apply(cloned_model);
-        program = std::make_shared<ProgramBuilder>(cloned_model, engine, config);
+        program = std::make_shared<ProgramBuilder>(cloned_model, engine, config, ext_ctx);
         std::pair<int64_t, int64_t> device_memory_usage = program->get_compiled_program()->get_estimated_device_mem_usage();
         if (device_memory_usage.first == static_cast<int64_t>(-1L) && device_memory_usage.second == static_cast<int64_t>(-1L)) {
             return static_cast<uint32_t>(max_batch_size);
@@ -1266,8 +1470,10 @@ uint32_t Plugin::get_optimal_batch_size(const ov::AnyMap& options) const {
     context->initialize();
 
     float L3_cache_size = static_cast<float>(device_info.max_global_cache_size);
-    auto config = m_configs_map.at(device_id);
-    auto cloned_model = clone_and_transform_model(model, config, context);
+    auto config = get_config_for_device(device_id);
+    const auto ext_ctx = get_extension_context();
+    validate_extension_registry(config, ext_ctx);
+    auto cloned_model = clone_and_transform_model(model, config, context, ext_ctx);
     ov::MemBandwidthPressure memPressure = ov::mem_bandwidth_pressure_tolerance(cloned_model, L3_cache_size);
     uint32_t batch = 1;
     if (memPressure.max_mem_tolerance != ov::MemBandwidthPressure::UNKNOWN) {

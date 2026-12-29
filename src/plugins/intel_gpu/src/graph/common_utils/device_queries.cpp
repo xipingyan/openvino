@@ -90,16 +90,28 @@ bool query_register_file_size_option_supported(cldnn::engine& e, const cldnn::Ex
 }
 
 bool check_cm_jit_support(cldnn::engine& e, const cldnn::ExecutionConfig& config) {
+#ifndef ENABLE_CM_FOR_GPU
+    // Without CM support compiled in there are no CM kernels to run, so there is nothing to probe. This also keeps
+    // the CM probe kernel away from kernel builders that cannot compile CM at all, such as the NVIDIA one.
+    (void)e;
+    (void)config;
+    return false;
+#else
     // Even though CM frontend is a component of Intel GPU driver on Windows, the version
     // may still be incompatible to existing CM kernels.
     auto* device = e.get_device().get();
 
+    // Result per device, successful or not: probing never changes the outcome, so it is done once per process and
+    // the hot callers only pay the lookup. Concurrent probes on the same device repeat the work instead of holding
+    // a global lock.
     static std::mutex m;
-    std::lock_guard<std::mutex> lock(m);
-
     static std::map<cldnn::device*, bool> cache;
-    if (cache.find(device) != cache.end()) {
-        return cache.at(device);
+    {
+        std::lock_guard<std::mutex> lock(m);
+        const auto it = cache.find(device);
+        if (it != cache.end()) {
+            return it->second;
+        }
     }
 
     auto kernel_string = std::make_shared<cldnn::kernel_string>();
@@ -133,16 +145,22 @@ bool check_cm_jit_support(cldnn::engine& e, const cldnn::ExecutionConfig& config
     auto timestamp = std::chrono::high_resolution_clock::now().time_since_epoch().count();
     kernel_string->options += " -DSEED=" + std::to_string(timestamp);
 
+    bool supported = false;
     try {
         cldnn::kernel_impl_params dummy_params;
         auto _kernels_cache_device_query = std::unique_ptr<cldnn::kernels_cache>(new cldnn::kernels_cache(e, config, 0));
         _kernels_cache_device_query->add_kernels_source(dummy_params, {kernel_string}, false);
         _kernels_cache_device_query->build_all();
-        cache[device] = true;
+        supported = true;
     } catch (std::exception&) {
-        cache[device] = false;
+        supported = false;
     }
-    return cache.at(device);
+    {
+        std::lock_guard<std::mutex> lock(m);
+        cache[device] = supported;
+    }
+    return supported;
+#endif  // ENABLE_CM_FOR_GPU
 }
 
 bool query_microkernels_supported(cldnn::engine& e, const cldnn::ExecutionConfig& config) {

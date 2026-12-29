@@ -6,6 +6,8 @@
 
 #include <sys/types.h>
 
+#include "openvino/runtime/mp/collective_contract.hpp"
+
 #include <algorithm>
 #include <limits>
 #include <pugixml.hpp>
@@ -111,16 +113,19 @@ std::shared_ptr<ov::threading::ITaskExecutor> create_task_executor(const std::sh
                                                                                                        false,
                                                                                                        false});
 }
+
 }  // namespace
 
 CompiledModel::CompiledModel(std::shared_ptr<ov::Model> model,
                              const std::shared_ptr<const ov::IPlugin>& plugin,
                              RemoteContextImpl::Ptr context,
                              const ExecutionConfig& config,
+                             ExtensionContext ext_ctx,
                              ov::internal::WeightSharingCtxPtr weightSharingContext)
     : ov::ICompiledModel(model, plugin, context, create_task_executor(plugin, config), nullptr),
       m_context(context),
       m_config(config),
+      m_ext_ctx(std::move(ext_ctx)),
       m_wait_executor(std::make_shared<ov::threading::CPUStreamsExecutor>(
           ov::threading::IStreamsExecutor::Config{"Intel GPU plugin wait executor"})),
       m_model_name(model->get_friendly_name()),
@@ -129,7 +134,7 @@ CompiledModel::CompiledModel(std::shared_ptr<ov::Model> model,
       m_loaded_from_cache(false),
       m_weight_sharing_context(std::move(weightSharingContext)) {
     m_runtime_requirements = build_runtime_requirements(m_context->get_engine().get_device_info());
-    auto graph_base = std::make_shared<Graph>(model, m_context, m_config, 0, m_weight_sharing_context);
+    auto graph_base = std::make_shared<Graph>(model, m_context, m_config, m_ext_ctx, 0, m_weight_sharing_context);
     m_weight_sharing_source_buffers = graph_base->get_weight_sharing_source_buffers();
     for (uint16_t n = 0; n < m_config.get_num_streams(); n++) {
         auto graph = n == 0 ? graph_base : std::make_shared<Graph>(graph_base, n);
@@ -150,6 +155,7 @@ CompiledModel::CompiledModel(cldnn::BinaryInputBuffer& ib,
                          nullptr)
     , m_context(context)
     , m_config(config)
+    , m_ext_ctx(ib.get_extension_context())
     , m_wait_executor(std::make_shared<ov::threading::CPUStreamsExecutor>(ov::threading::IStreamsExecutor::Config{"Intel GPU plugin wait executor"}))
     , m_loaded_from_cache(loaded_from_cache)
     , m_weight_sharing_context(std::move(weightSharingContext)) {
@@ -339,8 +345,7 @@ void CompiledModel::export_model(std::ostream& model) const {
     // Compatibility-descriptor block (see blob format above).
     const uint64_t requirements_magic = runtime_requirements_magic;
     ob << requirements_magic;
-    const uint32_t requirements_version = runtime_requirements_version;
-    ob << requirements_version;
+    ob << runtime_requirements_version;
     ob << m_runtime_requirements;
 
     export_payload(ob);
@@ -486,6 +491,9 @@ ov::Any CompiledModel::get_property(const std::string& name) const {
     }
     if (name == ov::runtime_requirements) {
         return decltype(ov::runtime_requirements)::value_type{m_runtime_requirements};
+    }
+    if (name == ov::mp::internal::cache_groups.name()) {
+        return decltype(ov::mp::internal::cache_groups)::value_type{get_graph(0)->get_cache_groups(m_inputs)};
     }
 
     return m_config.get_property(name, OptionVisibility::RELEASE);

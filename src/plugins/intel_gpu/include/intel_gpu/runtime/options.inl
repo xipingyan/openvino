@@ -49,6 +49,7 @@ OV_CONFIG_RELEASE_OPTION(ov::intel_gpu::hint, enable_kernels_reuse, false, "Enab
 OV_CONFIG_RELEASE_OPTION(ov, weights_path, "", "Path to the model weights file used for weightless caching")
 OV_CONFIG_RELEASE_OPTION(ov::hint, activations_scale_factor, -1.0f, "Scalar floating point value that is used for runtime activation tensor scaling with fp16 inference precision")
 OV_CONFIG_RELEASE_OPTION(ov::internal, enable_lp_transformations, false, "Enable/Disable Low precision transformations set")
+OV_CONFIG_RELEASE_OPTION(ov::internal, enable_runtime_extension_passes, false, "Enable/Disable transformation passes provided by runtime extensions")
 OV_CONFIG_RELEASE_OPTION(ov::intel_gpu, config_file, "", "Path to custom layers config file")
 OV_CONFIG_RELEASE_OPTION(ov::hint, model, nullptr, "Shared pointer to the ov::Model")
 OV_CONFIG_RELEASE_OPTION(ov::internal, key_cache_quant_mode, ov::internal::CacheQuantMode::BY_CHANNEL, "AUTO or BY_CHANNEL or BY_TOKEN")
@@ -148,3 +149,18 @@ OV_CONFIG_DEBUG_OPTION(ov::intel_gpu, force_fp32_layer_types, std::vector<std::s
 OV_CONFIG_DEBUG_OPTION(ov::intel_gpu, force_fp32_layer_names, std::vector<std::string>{}, "Space separated list of layer name substrings to force FP32 precision (AND with layer_types if both set)")
 OV_CONFIG_DEBUG_OPTION(ov::intel_gpu, qsa_ocl_disable_xmx, false, "QSA OCL: route every stage to the scalar kernels, as on a device without XMX")
 OV_CONFIG_RELEASE_INTERNAL_OPTION(ov::intel_gpu, qsa_score_budget_bytes, 0, "QSA OCL: override the BLOCK_SCORES scratch budget (bytes) shared by the decode and prefill scorers, to force the multi-chunk path with small shapes; 0 keeps the default")
+
+// ---- Model parallel (MP) collectives ----
+// Collectives of the ranks of an MP compiled model. Read when an MP context is created: from the device's
+// configuration, the context parameters and the environment, e.g. OV_GPU_MP_TP_ENABLE_HALVING. Their log
+// follows OV_VERBOSE.
+OV_CONFIG_RELEASE_INTERNAL_OPTION(ov::intel_gpu, mp_tp_enable_halving, true, "Use recursive halving/doubling instead of the ring for small payloads on power-of-two world sizes")
+OV_CONFIG_RELEASE_INTERNAL_OPTION(ov::intel_gpu, mp_tp_halving_max_bytes, uint64_t{256 * 1024}, "Payload ceiling in bytes above which halving falls back to the ring")
+OV_CONFIG_RELEASE_INTERNAL_OPTION(ov::intel_gpu, mp_communication_backend, std::string{}, "Resolved communication backend of the MP context a model is compiled for; set by the plugin, empty without an MP context")
+
+OV_CONFIG_DEBUG_OPTION(ov::intel_gpu, mp_profiling, ov::intel_gpu::MPProfilingMode::NONE, "Measurement of the collectives. Values: NONE, HOST, DEVICE, ALL")
+OV_CONFIG_DEBUG_OPTION(ov::intel_gpu, mp_dump_period, uint64_t{0}, "Inferences per report of the collectives; each report covers only its own inferences. 0 means one report per inference")
+OV_CONFIG_DEBUG_OPTION(ov::intel_gpu, mp_dump_profiling_data_path, std::string{}, "Directory for a CSV with a row per AllReduce call and rank of what GPU_MP_PROFILING measures")
+OV_CONFIG_DEBUG_OPTION(ov::intel_gpu, mp_force_sync_collective, false, "Run the collectives on the synchronous fallback, their own queue after a full drain, instead of splicing them into the model queue")
+OV_CONFIG_DEBUG_OPTION(ov::intel_gpu, mp_skip_collective, false, "DANGEROUS: return from every AllReduce and Gather without doing anything. Output buffers keep whatever they held")
+OV_CONFIG_DEBUG_OPTION(ov::intel_gpu, mp_tp_validate_allreduce_output, false, "After every AllReduce, compare a checksum of each rank's output across the ranks and report any difference. Drains the queue at every collective")

@@ -19,6 +19,8 @@ struct Context;
 
 namespace ov {
 
+class IAttentionCache;
+
 namespace internal {
 /**
  * @brief Read-only property to get a std::vector<PropertyName> of supported internal properties.
@@ -111,6 +113,17 @@ static constexpr Property<float, PropertyMutability::RW> query_model_ratio{"QUER
  * @ingroup ov_dev_api_plugin_api
  */
 static constexpr Property<bool, PropertyMutability::RW> enable_lp_transformations{"LP_TRANSFORMS_MODE"};
+
+/**
+ * @brief Allow a plugin to run the transformation passes provided by runtime extensions (default: false).
+ *
+ * Only the plugin passes are gated by this property. Operations and kernel providers of a runtime extension are always
+ * available once the extension is loaded in an ov::Core. Passes rewrite models, so they run only for a compilation
+ * that asks for them with this property. The value is part of the compiled model cache key.
+ * @ingroup ov_dev_api_plugin_api
+ */
+static constexpr Property<bool, PropertyMutability::RW> enable_runtime_extension_passes{
+    "ENABLE_RUNTIME_EXTENSION_PASSES"};
 
 /**
  * @brief Read-only property to get plugin specific needed alignment for cache header
@@ -261,5 +274,13 @@ using WeightSharingCtxPtr = std::shared_ptr<const weight_sharing::Context>;
  * for further sharing of weights between models.
  */
 inline constexpr Property<WeightSharingCtxPtr, PropertyMutability::RW> model_sharing_context{"MODEL_SHARING_CONTEXT"};
+
+/**
+ * @brief Read-only compiled-model property: the attention cache the plugin manages (ov::IAttentionCache).
+ * A plugin that manages one lists it in ov::internal::supported_properties; ov::AttentionCache::from_compiled_model()
+ * wraps it.
+ * @ingroup ov_dev_api_plugin_api
+ */
+static constexpr Property<std::shared_ptr<IAttentionCache>, PropertyMutability::RO> attention_cache{"ATTENTION_CACHE"};
 }  // namespace internal
 }  // namespace ov

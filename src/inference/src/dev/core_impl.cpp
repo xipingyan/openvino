@@ -4,10 +4,12 @@
 
 #include "core_impl.hpp"
 
+#include <cstring>
 #include <filesystem>
 #include <memory>
 #include <optional>
 #include <system_error>
+#include <utility>
 #include <variant>
 
 #include "check_network_batchable.hpp"
@@ -48,6 +50,14 @@
 #endif
 
 ov::ICore::~ICore() = default;
+
+std::vector<ov::Extension::Ptr> ov::ICore::get_extensions_copy() const {
+    return {};
+}
+
+uint64_t ov::ICore::get_extensions_epoch() const {
+    return 0;
+}
 
 namespace {
 
@@ -389,11 +399,13 @@ std::filesystem::path get_cache_model_path(const ov::AnyMap& config) {
 }
 
 std::vector<ov::Extension::Ptr> try_get_extensions(std::shared_ptr<void>& so) {
-    try {
-        return ov::detail::load_extensions(so);
-    } catch (const std::runtime_error&) {
+    // A plugin that does not export any extension entry point is expected: it simply has no extensions. Decided before
+    // loading, so that any failure load_extensions() reports comes from the loading itself (e.g. a runtime extension
+    // handshake or validation error) and is never silently reduced to "no extensions".
+    if (!so || !ov::detail::has_extension_entry_points(so)) {
         return {};
     }
+    return ov::detail::load_extensions(so);
 }
 
 std::string get_blob_id_or_compute(const ov::AnyMap& user_config, std::function<std::string()>&& calculate_blob_id) {
@@ -468,7 +480,7 @@ bool ov::is_config_applicable(const std::string& user_device_name, const std::st
 
 bool ov::is_virtual_device(const std::string& device_name) {
     return (device_name.find("AUTO") == 0 || device_name.find("MULTI") == 0 || device_name.find("HETERO") == 0 ||
-            device_name.find("BATCH") == 0);
+            device_name.find("BATCH") == 0 || device_name.substr(0, device_name.find(':')) == "MP");
 };
 
 namespace {
@@ -1160,6 +1172,9 @@ ov::Plugin ov::CoreImpl::get_plugin_impl(const std::string& plugin_name, const s
         } else {
             ext = try_get_extensions(so);
         }
+        if (!ext.empty()) {
+            ++m_extensions_epoch;
+        }
         std::move(ext.begin(), ext.end(), std::back_inserter(m_plugin_registry.at(device_name).m_extensions));
 
         return m_plugins.emplace(instance_key, plugin).first->second;
@@ -1618,6 +1633,9 @@ void ov::CoreImpl::set_property(const std::string& device_name, const AnyMap& pr
     OPENVINO_ASSERT(device_name.find("BATCH:") != 0,
                     "set_property is supported only for BATCH itself (without devices). "
                     "You can configure the devices with set_property before creating the BATCH on top.");
+    OPENVINO_ASSERT(device_name.find("MP:") != 0,
+                    "set_property is supported only for MP itself (without devices). "
+                    "You can configure the devices with set_property before creating the MP on top.");
 
     // unsupport to set ov::device::properties to HW device through this function
     auto devices = get_registered_devices();
@@ -1663,6 +1681,9 @@ ov::Any ov::CoreImpl::get_property(const std::string& device_name,
     OPENVINO_ASSERT(device_name.find("BATCH:") != 0,
                     "You can only get_property of the BATCH itself (without devices). "
                     "get_property is also possible for the individual devices before creating the BATCH on top.");
+    OPENVINO_ASSERT(device_name.find("MP:") != 0,
+                    "You can only get_property of the MP itself (without devices). "
+                    "get_property is also possible for the individual devices before creating the MP on top.");
 
     auto parsed = parse_device_name_into_config(device_name, options);
 
@@ -1703,6 +1724,7 @@ void ov::CoreImpl::unload_plugin(const std::string& device_name) {
         // probe, so enumerating it never constructs a winner. An unknown name still throws below.
         m_dispatch_map.erase(device_name);
         reg_it->second.m_extensions.clear();
+        ++m_extensions_epoch;
         return;
     }
 
@@ -1711,6 +1733,7 @@ void ov::CoreImpl::unload_plugin(const std::string& device_name) {
         OPENVINO_THROW("Device with \"", device_name, "\" name is not registered in the OpenVINO Runtime");
     }
     m_plugin_registry[device_name].m_extensions.clear();
+    ++m_extensions_epoch;
     m_plugins.erase(device_name);
 }
 
@@ -1888,17 +1911,35 @@ void ov::CoreImpl::set_property_for_device(const ov::AnyMap& config, const std::
     }
 }
 void ov::CoreImpl::add_extensions_unsafe(const std::vector<ov::Extension::Ptr>& exts) const {
+    // Registered once per core, by identity of the underlying extension object: the process-wide runtime extension
+    // registry returns the same ov::Extension objects on every load of a module, so adding the same library again
+    // (through add_extension, or to several cores) is idempotent. A legacy `create_extensions` library builds new
+    // objects on every load, so its extensions are never deduplicated. Plain (non-SO) extensions are deduplicated by
+    // their own pointer.
+    bool added = false;
     for (const auto& ext : exts) {
-        m_extensions.emplace_back(ext);
         auto ext_obj = ext;
-        if (auto so_ext = std::dynamic_pointer_cast<ov::detail::SOExtension>(ext_obj))
+        if (auto so_ext = std::dynamic_pointer_cast<ov::detail::SOExtension>(ext_obj)) {
             ext_obj = so_ext->extension();
+        }
+        if (!m_registered_extensions.emplace(ext_obj.get()).second) {
+            continue;
+        }
+        m_extensions.emplace_back(ext);
+        added = true;
         if (auto op_base_ext = std::dynamic_pointer_cast<ov::BaseOpExtension>(ext_obj)) {
             for (const auto& attached_ext : op_base_ext->get_attached_extensions()) {
                 m_extensions.emplace_back(attached_ext);
             }
         }
     }
+    if (added) {
+        ++m_extensions_epoch;
+    }
+}
+
+uint64_t ov::CoreImpl::get_extensions_epoch() const {
+    return m_extensions_epoch.load();
 }
 
 std::vector<ov::Extension::Ptr> ov::CoreImpl::get_extensions_copy() const {
@@ -2155,6 +2196,11 @@ ov::AnyMap ov::CoreImpl::create_compile_config(const ov::Plugin& plugin, const o
         property_config[ov::device::id.name()] = plugin.get_property(ov::device::id, {});
     }
 
+    auto ext_passes_it = user_config.find(ov::internal::enable_runtime_extension_passes.name());
+    if (ext_passes_it != user_config.end()) {
+        property_config[ext_passes_it->first] = ext_passes_it->second;
+    }
+
     // 2. Extract config keys which affect compilation process
     auto caching_props = plugin.get_property(ov::internal::caching_properties, property_config);
     OPENVINO_ASSERT(!caching_props.empty(),
@@ -2308,6 +2354,12 @@ std::map<std::string, ov::Version> ov::CoreImpl::get_versions(const std::string&
                 deviceNames = {ov::DeviceIDParser::get_batch_device(device_name.substr(pos + 1))};
             }
             deviceNames.push_back("BATCH");
+        } else if (device_name.substr(0, device_name.find(':')) == "MP") {
+            auto pos = device_name.find_first_of(":");
+            if (pos != std::string::npos) {
+                deviceNames = ov::DeviceIDParser::get_multi_devices(device_name.substr(pos + 1));
+            }
+            deviceNames.push_back("MP");
         } else {
             deviceNames.push_back(device_name);
         }
